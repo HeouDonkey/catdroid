@@ -37,7 +37,7 @@ catdroid despawn --alias hunt1 --json
 ## Install
 
 ```bash
-git clone <repo> catdroid && cd catdroid/cli
+git clone https://github.com/HeouDonkey/catdroid.git catdroid && cd catdroid/cli
 uv sync                 # runtime + dev deps (mcp, typer, rich, pydantic, cryptography)
 uv run catdroid doctor  # toolchain + agent DEX + devices
 ```
