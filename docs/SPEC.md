@@ -1,0 +1,89 @@
+# CatDroid Technical Specification (v0.1)
+
+**CatDroid** is an AI-Agent-native, CLI-first dynamic security probe for **non-rooted Android devices (Android 10–17 / API 29–37)**. It runs IPC, Binder, filesystem, and in-memory DEX probes from a **real zero-permission third-party app sandbox** (`untrusted_app`), paired with host-side ADB observation and instant binary-rewritten probe spawning (`spawn`).
+
+---
+
+## 1. Scope & Non-Goals
+
+CatDroid focuses strictly on **device-side sandbox execution + host-side observation**:
+- **Does**: Zero-permission sandbox execution (`env`, `vis`, `fs`, `activity`, `broadcast`, `provider`, `service`, `binder`, in-memory `dex`, passive `sink`, active `bait`), instant manifest morphing (`spawn`), and host-side `surface` + `--observe` evidence capture.
+- **Does NOT**:
+  - Static analysis / decompilation (no bundled JADX or apktool).
+  - Server-side runtime hooking (does not replace Frida or `binder-trace`).
+  - Standalone SRC submission PoC APK generator (though `dex run` entrypoints are clean Java).
+
+---
+
+## 2. Dual-Perspective Architecture
+
+1. **Execution Layer (100% Zero-Permission `untrusted_app` Sandbox)**
+   - Every probe/exploit action executes inside the installed CatDroid agent process.
+   - `adb shell` (`uid=2000`) NEVER impersonates the attacker for component/Binder/filesystem probes, preserving real SELinux, package visibility, and permission enforcement results.
+   - Default probe APK requests **zero `<uses-permission>`** (not even `INTERNET`).
+
+2. **Host ADB Control & Observation Layer**
+   - Manages device selection (`-s/--serial` / `CATDROID_SERIAL`), `adb forward` socket tunnels, and silent process wakeup via `BootstrapProvider`.
+   - `surface <pkg>`: Parses `adb shell dumpsys package <pkg>` (shell view) and optionally merges zero-permission `vis.package` (sandbox view) to highlight visibility and export gaps.
+   - `--observe`: Captures bounded time-window `logcat` exceptions, SELinux `avc: denied` lines, top Activity transitions, and target PID crash/restart status.
+
+---
+
+## 3. Pure-Python `spawn` Engine
+
+- **Zero Gradle / Zero `R.java`**: The Java agent uses zero external dependencies and zero Android resources (`resources.arsc`), referencing all components by absolute class name under `dev.catdroid.agent.*`.
+- **Static `agent-classes.dex`**: Precompiled with `javac --release 11` + `d8 --min-api 29` and bundled in `catdroid/assets/agent-classes.dex`.
+- **Binary Manifest Synthesis**: Pure Python compiles `ManifestSpec` directly into binary AXML (`UTF-16LE` string pool, `0x0180` resource ID map, `android:attr` IDs strictly sorted ascending per element for `ResXMLParser` binary search, strongly typed int/bool/ref attributes, auto `exported="true"` when `<intent-filter>` is present and `targetSdk >= 31`).
+- **APK Packaging & Signing**:
+  - 4-byte-aligned `classes.dex` (`ZIP_STORED`) + compressed `AndroidManifest.xml` (`ZIP_DEFLATED`).
+  - Pure-Python **APK Signature Scheme v2** (`RSASSA-PKCS1-v1_5` SHA-256, `0x0103`), compatible with Android 7–17 (`targetSdk >= 30` compliant).
+  - Persistent per-machine signing key at `~/.config/catdroid/keys/default.pem` (`0600`) for fast `-r` upgrades, with `--fresh-key` to test signature changes.
+- **Multi-Persona Isolation (`--alias`)**:
+  - Each spawned probe binds its own socket (`localabstract:catdroid_<pkg>`) and authorities (`<pkg>.catdroid.bootstrap`, `<pkg>.catdroid.sink`), allowing multiple identities (e.g., `default`, `legacy` with `targetSdk=27`, `spoof`) to coexist simultaneously.
+  - Low `targetSdk` installations on Android 14–17 automatically pass `--bypass-low-target-sdk-block`.
+
+---
+
+## 4. Zero-Perm Communication, Security & NDJSON Protocol
+
+1. **Dual-Channel Wakeup**:
+   - **Default Silent Wakeup**: `adb -s <serial> shell content call --uri content://<pkg>.catdroid.bootstrap --method wakeup` unfreezes Cached App Freezer / OEM tombstones in ~40ms with no UI flash.
+   - **Foreground Trampoline (M2)**: Two-phase `TrampolineActivity` (`@android:style/Theme.Translucent.NoTitleBar`, no `screenOrientation`) bypasses Android 10+ BAL (`--mode trampoline|direct`).
+
+2. **Peer UID Gate (Closing Drozer's Local Hijack Flaw)**:
+   - `BootstrapProvider` enforces `Binder.getCallingUid() ∈ {2000 (SHELL), 0 (ROOT), Process.myUid()}`.
+   - `LocalServerSocket("catdroid_" + pkg)` enforces `client.getPeerCredentials().getUid() ∈ {2000, 0, Process.myUid()}` before reading any byte.
+
+3. **NDJSON Framing & `ok` vs `outcome` Semantics**:
+   - Request: `{"id":"req_01","op":"<op>","timeout_ms":5000,"params":{...}}\n`
+   - Event (optional streaming, e.g. `broadcast.listen`): `{"id":"req_01","type":"event","ts":...,"data":{...}}\n`
+   - Result:
+     ```json
+     {
+       "id": "req_01",
+       "type": "result",
+       "ok": true,
+       "outcome": "allowed|denied|target_exception|target_died|timeout|not_found|error",
+       "epoch": "a1b2c3d4",
+       "pid": 12345,
+       "duration_ms": 12,
+       "data": {},
+       "error": null
+     }
+     ```
+   - `ok: false` is strictly for tool/protocol/argument errors; target `SecurityException` or crashes return `ok: true` with structured `outcome` and extracted `missing_permission`, keeping `--json` exit code `0` for AI agents.
+   - Process `epoch` scopes `HandleRegistry` Binder/ServiceConnection handles across restarts (`ERR_STALE_HANDLE`).
+
+---
+
+## 5. v0.1 Milestone Roadmap (M1–M4)
+
+All four v0.1 milestones are complete; the current release is **v0.1.0**.
+
+- **M1 (done)**: Monorepo skeleton, zero-Gradle `build_agent.py`, pure-Python `spawn` (AXML + Sig v2 + multi-alias), `BootstrapProvider` + `LocalServerSocket` UID-gated NDJSON channel, `doctor`, `devices`, `env`, `vis`, `fs` (via `android.system.Os`), `surface`, `--observe`, and Android 17 `HiddenApiBypass` spike.
+- **M2 (done)**: 4-component IPC (`TrampolineActivity` 2-phase BAL bypass + `for_result` + `auto_read_uri`, `broadcast` ordered/dynamic listen with `RECEIVER_EXPORTED`, `provider` `UnstableClient`, `service` start/bind/Messenger) + passive `sink` ring buffer + active `bait` (`ProbeProvider`/`ProbeActivity`).
+- **M3 (done)**: Pure-Java `HiddenApiBypass` + `ServiceManager` + declarative `Parcel` (`binder transact` with common `Parcelable`s & shared `HandleRegistry`) + `LocalSocket` UNIX/abstract socket probing + in-memory `dex run` (`javac + d8` -> `InMemoryDexClassLoader`, dual `(Context, JSONObject)` and `ProbeContext` entrypoints).
+- **M4 (done)**: Release polish — stable Python SDK (`CatDroidSession`, `ManifestSpec`, typed errors, `dex_run_java`, `install_timeout`), thin stdio MCP server (`catdroid mcp`, 11 token-budgeted tools with `truncate_for_llm`), agent `SKILL.md`, README/LICENSE/examples, and an automated regression suite (`cli/tests/`).
+
+Post-0.1 candidates (not in scope): vendor-ART hidden-API fallbacks, richer `Parcelable`
+coverage, and MCP resources/prompts around captured evidence.

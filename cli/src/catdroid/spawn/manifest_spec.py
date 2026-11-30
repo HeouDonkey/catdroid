@@ -1,0 +1,174 @@
+"""Structured manifest specification and CLI DSL parsers for `catdroid spawn`."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class DataSpec(BaseModel):
+    scheme: str | None = None
+    host: str | None = None
+    port: str | None = None
+    path: str | None = None
+    path_prefix: str | None = None
+    path_pattern: str | None = None
+    path_suffix: str | None = None
+    path_advanced_pattern: str | None = None
+    ssp: str | None = None
+    ssp_prefix: str | None = None
+    ssp_pattern: str | None = None
+    mime_type: str | None = None
+
+
+class IntentFilterSpec(BaseModel):
+    actions: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    data: list[DataSpec] = Field(default_factory=list)
+    priority: int | None = None
+    auto_verify: bool = False
+
+
+class MetaDataSpec(BaseModel):
+    name: str
+    value: str | None = None
+    resource: int | None = None
+
+
+class CustomPermissionSpec(BaseModel):
+    name: str
+    protection_level: str = "normal"
+
+
+class ManifestSpec(BaseModel):
+    package_name: str = "dev.catdroid.agent"
+    version_code: int = 1
+    version_name: str = "0.1.0"
+    min_sdk: int = 29
+    target_sdk: int = 35
+    label: str = "CatDroid"
+    debuggable: bool = False
+    shared_user_id: str | None = None
+
+    permissions: list[str] = Field(default_factory=list)
+    custom_permissions: list[CustomPermissionSpec] = Field(default_factory=list)
+
+    queries_packages: list[str] = Field(default_factory=list)
+    queries_actions: list[str] = Field(default_factory=list)
+    queries_authorities: list[str] = Field(default_factory=list)
+
+    meta_data: list[MetaDataSpec] = Field(default_factory=list)
+
+    activity_filters: list[IntentFilterSpec] = Field(default_factory=list)
+    receiver_filters: list[IntentFilterSpec] = Field(default_factory=list)
+    service_filters: list[IntentFilterSpec] = Field(default_factory=list)
+
+    sink_authority: str | None = None
+    sink_exported: bool = True
+    sink_grant_uri_permissions: bool = True
+
+    @field_validator("package_name")
+    @classmethod
+    def _validate_package_name(cls, v: str) -> str:
+        parts = v.split(".")
+        if len(parts) < 2 or any(not p or not (p[0].isalpha() or p[0] == "_") for p in parts):
+            raise ValueError(f"Invalid Android package name: {v!r}")
+        for part in parts:
+            if not all(ch.isalnum() or ch == "_" for ch in part):
+                raise ValueError(f"Invalid Android package name segment: {part!r}")
+        return v
+
+    @property
+    def bootstrap_authority(self) -> str:
+        return f"{self.package_name}.catdroid.bootstrap"
+
+    @property
+    def effective_sink_authority(self) -> str:
+        return self.sink_authority or f"{self.package_name}.catdroid.sink"
+
+
+def parse_intent_filter_spec(raw: str, *, default_category: bool = False) -> IntentFilterSpec:
+    """Parse compact CLI intent-filter DSL.
+
+    Example:
+        "action=dev.catdroid.TEST,category=android.intent.category.DEFAULT,scheme=catdroid,host=open"
+    """
+    actions: list[str] = []
+    categories: list[str] = []
+    data_kwargs: dict[str, str] = {}
+    priority: int | None = None
+    auto_verify = False
+    suppress_default_cat = False
+
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError(f"Expected key=value in intent-filter spec, got {token!r}")
+        k, v = token.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "action":
+            actions.append(v)
+        elif k == "category":
+            categories.append(v)
+        elif k == "noDefault" and v.lower() in {"1", "true", "yes"}:
+            suppress_default_cat = True
+        elif k == "priority":
+            priority = int(v)
+        elif k == "autoVerify":
+            auto_verify = v.lower() in {"1", "true", "yes"}
+        elif k in {
+            "scheme",
+            "host",
+            "port",
+            "path",
+            "mimeType",
+            "pathPrefix",
+            "pathPattern",
+            "pathSuffix",
+            "pathAdvancedPattern",
+            "ssp",
+            "sspPrefix",
+            "sspPattern",
+        }:
+            key_map = {
+                "mimeType": "mime_type",
+                "pathPrefix": "path_prefix",
+                "pathPattern": "path_pattern",
+                "pathSuffix": "path_suffix",
+                "pathAdvancedPattern": "path_advanced_pattern",
+                "sspPrefix": "ssp_prefix",
+                "sspPattern": "ssp_pattern",
+            }
+            data_kwargs[key_map.get(k, k)] = v
+        else:
+            raise ValueError(f"Unsupported key {k!r} in intent-filter spec")
+
+    if default_category and not categories and not suppress_default_cat:
+        categories.append("android.intent.category.DEFAULT")
+
+    data_list = [DataSpec(**data_kwargs)] if data_kwargs else []
+    return IntentFilterSpec(
+        actions=actions,
+        categories=categories,
+        data=data_list,
+        priority=priority,
+        auto_verify=auto_verify,
+    )
+
+
+def parse_meta_data_spec(raw: str) -> MetaDataSpec:
+    """Parse 'name=value' into MetaDataSpec."""
+    if "=" not in raw:
+        raise ValueError(f"Expected name=value for meta-data, got {raw!r}")
+    name, value = raw.split("=", 1)
+    return MetaDataSpec(name=name.strip(), value=value)
+
+
+def parse_custom_permission_spec(raw: str) -> CustomPermissionSpec:
+    """Parse 'name[:protectionLevel]' into CustomPermissionSpec."""
+    if ":" in raw:
+        name, level = raw.rsplit(":", 1)
+        return CustomPermissionSpec(name=name.strip(), protection_level=level.strip())
+    return CustomPermissionSpec(name=raw.strip())

@@ -1,0 +1,240 @@
+"""M3 CLI surfaces: binder, UNIX-domain socket, and in-memory DEX commands."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import typer
+
+from catdroid.protocol.typed import parse_extras, parse_json_object, parse_parcel_arg
+
+binder_app = typer.Typer(help="Enumerate services, ping binders, and transact declarative Parcels.")
+socket_app = typer.Typer(help="Probe abstract or filesystem UNIX-domain sockets from the sandbox.")
+dex_app = typer.Typer(help="Compile and run Java DEX snippets in memory through InMemoryDexClassLoader.")
+
+
+@binder_app.command("list")
+def binder_list(
+    ctx: typer.Context,
+    filter_str: str = typer.Option("", "--filter", help="Substring filter on service name"),
+    probe: bool = typer.Option(False, "--probe", "--probe-reachability", help="Probe reachability and interface descriptors"),
+    limit: int = typer.Option(200, "--limit", help="Maximum services returned"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """List ServiceManager services, optionally probing SELinux find reachability."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).binder_list(
+            filter_str=filter_str, probe_reachability=probe, limit=limit
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Binder Services")
+
+
+@binder_app.command("ping")
+def binder_ping(
+    ctx: typer.Context,
+    service: str = typer.Option("", "--service", help="ServiceManager service name"),
+    handle_id: str = typer.Option("", "--handle", "-H", help="Existing b_ handle id"),
+    cache_handle: bool = typer.Option(False, "--cache-handle", help="Store the binder as a b_ handle"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Ping a service binder or a cached handle and read its interface descriptor."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).binder_ping(
+            service=service, handle_id=handle_id, cache_handle=cache_handle
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Binder Ping")
+
+
+@binder_app.command("transact")
+def binder_transact(
+    ctx: typer.Context,
+    service: str = typer.Option("", "--service", help="ServiceManager service name"),
+    handle_id: str = typer.Option("", "--handle", "-H", help="Existing b_ handle id"),
+    code: str = typer.Option("PING", "--code", help="Numeric code or PING/INTERFACE/DUMP/SHELL/FIRST"),
+    interface_token: str = typer.Option("", "--interface-token", help="Explicit writeInterfaceToken value"),
+    auto_token: bool = typer.Option(
+        True, "--auto-token/--no-auto-token", help="Auto-write binder.getInterfaceDescriptor()"
+    ),
+    arg: list[str] = typer.Option([], "--arg", help="Typed Parcel arg, e.g. token:android.app.IActivityManager (repeatable)"),
+    reply: list[str] = typer.Option([], "--reply", "--reply-spec", help="Ordered reply type, e.g. str or i32 (repeatable)"),
+    oneway: bool = typer.Option(False, "--oneway", help="Send with FLAG_ONEWAY (no reply)"),
+    read_exception: bool = typer.Option(
+        True, "--read-exception/--no-read-exception", help="Call Parcel.readException() before decoding"
+    ),
+    max_reply_bytes: int = typer.Option(4096, "--max-reply-bytes", help="Reply preview cap"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    observe: bool = typer.Option(False, "--observe"),
+    observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Perform a raw Binder transact with declarative Parcel arguments and reply decoding."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        args = [parse_parcel_arg(raw) for raw in arg]
+        return _session_from(opts).binder_transact(
+            service=service,
+            handle_id=handle_id,
+            code=code,
+            interface_token=interface_token,
+            auto_token=auto_token,
+            args=args,
+            reply_spec=list(reply),
+            oneway=oneway,
+            read_exception=read_exception,
+            max_reply_bytes=max_reply_bytes,
+            observe=opts["observe"],
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Binder Transact")
+
+
+@socket_app.command("probe")
+def socket_probe(
+    ctx: typer.Context,
+    address: str = typer.Argument(..., help="Socket name or filesystem path"),
+    namespace: str = typer.Option("", "--namespace", help="abstract | filesystem | reserved (auto by leading /)"),
+    sock_type: str = typer.Option("stream", "--type", "--sock-type", help="stream | dgram | seqpacket"),
+    text: str | None = typer.Option(None, "--text", "--send-text", help="UTF-8 payload to send"),
+    data_b64: str | None = typer.Option(None, "--b64", "--send-b64", help="Base64 payload to send"),
+    shutdown_output: bool = typer.Option(False, "--shutdown-output", help="Half-close after sending"),
+    read_bytes: int = typer.Option(4096, "--read-bytes", help="Maximum bytes to read"),
+    timeout_ms: int = typer.Option(2000, "--timeout-ms", help="Read timeout in milliseconds"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    observe: bool = typer.Option(False, "--observe"),
+    observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Connect to a UNIX-domain socket, optionally send bytes, and capture the reply."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).socket_probe(
+            address,
+            namespace=namespace,
+            sock_type=sock_type,
+            send_text=text,
+            send_b64=data_b64,
+            shutdown_output=shutdown_output,
+            read_bytes=read_bytes,
+            timeout_ms=timeout_ms,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Socket Probe")
+
+
+@dex_app.command("run")
+def dex_run(
+    ctx: typer.Context,
+    code: str | None = typer.Option(None, "--code", help="Inline Java source"),
+    file: Path | None = typer.Option(None, "--file", exists=True, dir_okay=False, help="Java source file"),
+    dex_file: Path | None = typer.Option(None, "--dex", "--dex-file", exists=True, dir_okay=False, help="Precompiled .dex file"),
+    class_name: str | None = typer.Option(None, "--class", "--class-name", help="Fully-qualified entrypoint class"),
+    method_name: str = typer.Option("run", "--method", "--method-name", help="Static entrypoint method name"),
+    arg: list[str] = typer.Option([], "--arg", help="Typed key=value entrypoint arg (repeatable)"),
+    args_json: str = typer.Option("", "--args-json", help="Entrypoint args as a JSON object"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the SHA-256 DEX compile cache"),
+    exempt_hidden_api: bool = typer.Option(
+        False, "--exempt-hidden-api", help="Apply HiddenApiBypass before loading the DEX"
+    ),
+    capture_stdout: bool = typer.Option(
+        True, "--capture-stdout/--no-capture-stdout", help="Capture per-thread stdout/stderr"
+    ),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    observe: bool = typer.Option(False, "--observe"),
+    observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compile Java on the host and run a static entrypoint from an in-memory DEX."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        provided = [value is not None for value in (code, file, dex_file)]
+        if sum(provided) != 1:
+            raise ValueError("dex run requires exactly one of --code, --file, or --dex")
+
+        parsed_args = parse_json_object(args_json, what="--args-json") or {}
+        parsed_args.update(parse_extras(arg))
+
+        return _session_from(opts).dex_run_java(
+            code=code,
+            file=file,
+            dex_file=dex_file,
+            class_name=class_name,
+            method_name=method_name,
+            args=parsed_args,
+            use_cache=not no_cache,
+            capture_stdout=capture_stdout,
+            exempt_hidden_api=exempt_hidden_api,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="DEX Run")

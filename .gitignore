@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Java / Android build artifacts
+*.class
+*.apk
+*.idsig
+*.keystore
+*.jks
+
+# Runtime / Local state
+.catdroid/
+.DS_Store
+*.swp
+*.swo
