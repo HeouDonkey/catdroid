@@ -57,11 +57,26 @@ def test_state_store_roundtrip(tmp_path: Path) -> None:
     state.record_spawn(
         "SER1",
         "legacy",
-        {"package_name": "dev.catdroid.legacy", "target_sdk": 27, "min_sdk": 26},
+        {
+            "package_name": "dev.catdroid.legacy",
+            "target_sdk": 27,
+            "min_sdk": 26,
+            "permissions": ["android.permission.INTERNET"],
+            "manifest_spec": {
+                "package_name": "dev.catdroid.legacy",
+                "target_sdk": 27,
+                "min_sdk": 26,
+                "permissions": ["INTERNET"],
+            },
+        },
         path=st_path,
     )
     assert state.resolve_package("SER1", alias="legacy", path=st_path) == "dev.catdroid.legacy"
     assert state.resolve_package("SER1", path=st_path) == "dev.catdroid.agent"
+    rec = state.get_probe_record("SER1", alias="legacy", path=st_path)
+    assert rec is not None
+    assert rec["manifest_spec"]["permissions"] == ["INTERNET"]
+    assert state.get_probe_record("SER1", pkg="dev.catdroid.legacy", path=st_path) is not None
     with pytest.raises(KeyError):
         state.resolve_package("SER1", alias="missing", path=st_path)
 
@@ -159,7 +174,7 @@ def test_install_apk_detects_interactive_installer_ui(monkeypatch: pytest.Monkey
     monkeypatch.setattr(client, "run", fake_run)
 
     with pytest.raises(AdbError) as exc_info:
-        client.install_apk(b"fake-apk", target_sdk=35)
+        client.install_apk(b"fake-apk", target_sdk=35, auto_confirm=False)
     assert exc_info.value.code == "ERR_INSTALL_BLOCKED_BY_UI"
     assert exc_info.value.details["blocking_activity"] == (
         "com.oplus.appdetail/.modelv2.parsing.PackageParsingV2Activity"

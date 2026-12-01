@@ -11,6 +11,7 @@ import dev.catdroid.agent.handlers.DexHandler;
 import dev.catdroid.agent.handlers.EnvHandler;
 import dev.catdroid.agent.handlers.FsHandler;
 import dev.catdroid.agent.handlers.Outcome;
+import dev.catdroid.agent.handlers.PermissionHandler;
 import dev.catdroid.agent.handlers.ProviderHandler;
 import dev.catdroid.agent.handlers.ServiceHandler;
 import dev.catdroid.agent.handlers.SinkHandler;
@@ -96,6 +97,11 @@ public final class CommandRouter {
                     return fromOutcome(id, startNs, ActivityHandler.prepare(runtime, params));
                 case "activity.await":
                     return fromOutcome(id, startNs, ActivityHandler.await(runtime, params));
+
+                case "perm.prepare":
+                    return fromOutcome(id, startNs, PermissionHandler.prepare(runtime, params));
+                case "perm.await":
+                    return fromOutcome(id, startNs, PermissionHandler.await(runtime, params));
 
                 case "broadcast.send":
                     return fromOutcome(id, startNs, BroadcastHandler.send(runtime, params));

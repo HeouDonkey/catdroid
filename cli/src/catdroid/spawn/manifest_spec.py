@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field, field_validator
 
+from catdroid.spawn.permissions import expand_permission_tokens, normalize_permission_name
+
 
 class DataSpec(BaseModel):
     scheme: str | None = None
@@ -65,6 +67,18 @@ class ManifestSpec(BaseModel):
     sink_authority: str | None = None
     sink_exported: bool = True
     sink_grant_uri_permissions: bool = True
+
+    @field_validator("permissions")
+    @classmethod
+    def _normalize_permissions(cls, v: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for token in expand_permission_tokens(v):
+            norm = normalize_permission_name(token)
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+        return out
 
     @field_validator("package_name")
     @classmethod

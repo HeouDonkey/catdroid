@@ -36,18 +36,39 @@ Safety rules that are never optional:
 
 ## The hunting loop
 
-### 1. Identify and spawn a probe
+### 1. Identify and spawn (or install) a probe
 
 ```bash
 catdroid spawn --alias hunt1 --target-sdk 35 --json
-# optional manifest morphing to reach more of the target:
-catdroid spawn --alias hunt1 --queries-pkg com.target.app \
-  --queries-action android.intent.action.VIEW --json
+# optional manifest morphing & composable permissions:
+catdroid spawn --alias hunt1 --perm-preset network,contacts --perm CAMERA --grant \
+  --queries-pkg com.target.app --queries-action android.intent.action.VIEW --json
+# install any standalone target/PoC APK with auto-confirm & conflict recovery:
+catdroid install ./target.apk --grant --reinstall-on-conflict --json
 ```
 
 `spawn` synthesizes a binary AXML manifest in pure Python, signs with APK Signature v2, installs
-with `-r`, and pings the probe. If an OEM install dialog blocks it, retry with a longer
-`--install-timeout` (e.g. `--install-timeout 60`) and approve on the device.
+with `-r` (auto-retrying signature/downgrade conflicts when `--reinstall-on-conflict` is active
+and auto-tapping safe OEM/Play Protect confirm prompts unless `--no-auto-confirm` is set), and
+pings the probe. Password/PIN confirmation prompts always abort with `ERR_INSTALL_REQUIRES_AUTH`.
+
+### 1b. Dynamic & composable permissions (`catdroid perm`)
+
+```bash
+catdroid perm presets --json                              # 15 presets + AppOps mappings
+catdroid perm status --alias hunt1 --json                 # declared/granted/denied/appops
+catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --json     # hot pm grant/appops, or auto-morphs
+catdroid perm revoke READ_CONTACTS --json                 # hot revoke (or morph if install-time)
+catdroid perm set --preset zero --json                    # converge to exact permission combo
+catdroid perm request READ_CONTACTS --json                # real TrampolineActivity runtime prompt
+catdroid ui confirm --kind auto --json                    # wake + auto-tap visible confirm UI
+```
+
+Notes:
+- Shorthands (`CAMERA`) expand to `android.permission.CAMERA`; dotted names stay verbatim.
+- Restricted OEM ROMs (ColorOS/OnePlus/MIUI) may deny `adb shell` `pm grant`/`revoke` (`shell_denied`): `spawn --grant` / `perm grant` automatically fall back to `perm request` UI confirmation when `--auto-confirm` is enabled, and `perm revoke` / `perm set` cleanly uninstall+reinstall to clear cached OEM grants.
+- `SYSTEM_ALERT_WINDOW` and other special permissions are toggled via `appops set` and reported under `appops_allowed` (even when `checkSelfPermission` stays `denied`).
+- On `targetSdk >= 36` / Android 17, requesting `INTERNET` causes the system to also synthesize `ACCESS_LOCAL_NETWORK` into `declared`; `perm set --preset zero` strips both cleanly.
 
 ### 2. Reconnaissance
 
@@ -222,24 +243,26 @@ catdroid mcp        # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Eleven token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
+Twelve token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
 returned as JSON, never raised, and large payloads are trimmed with `_truncated: true`):
 
-`catdroid_devices`, `catdroid_spawn`, `catdroid_recon`, `catdroid_activity`,
-`catdroid_broadcast`, `catdroid_provider`, `catdroid_service`, `catdroid_binder`,
-`catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`.
+`catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn`), `catdroid_perm`,
+`catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
+`catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
+`catdroid_dex_run`.
 
 The usual agent loop is:
-`catdroid_devices` → `catdroid_spawn` → `catdroid_recon(mode="surface")` → component tools →
-`catdroid_dex_run` → `catdroid_spawn(action="despawn")`.
+`catdroid_devices` → `catdroid_spawn` → (`catdroid_perm`) → `catdroid_recon(mode="surface")` →
+component tools → `catdroid_dex_run` → `catdroid_spawn(action="despawn")`.
 
 ## Limitations
 
-- No root, no Frida, no runtime hooking, no static decompilation: results are what a
-  zero-permission app observes and can invoke.
+- No root, no Frida, no runtime hooking, no static decompilation: results reflect the probe's
+  real app sandbox.
 - Hidden-API access uses a pure-Java `HiddenApiBypass`; vendor ART forks may need
   `--exempt-hidden-api` and may still refuse.
-- The agent stays at **zero permissions, zero JNI, DEX <= 180 KB** — do not add permissions to
-  "make a probe work"; report the denial instead.
+- Default baseline stays at **zero permissions, zero JNI, DEX <= 180 KB**; use `--perm` /
+  `--perm-preset` / `catdroid perm` intentionally for differential testing rather than masking
+  unrelated denials.
 - Long-lived handles (`b_*`, `sc_*`) are epoch-scoped; a target restart invalidates them
   (`ERR_STALE_HANDLE`). Re-bind and retry.

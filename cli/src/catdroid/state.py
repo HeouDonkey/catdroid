@@ -42,7 +42,7 @@ def record_spawn(serial: str, alias: str, meta: dict[str, Any], path: Path | Non
     for k in stale_aliases:
         del dev[k]
 
-    record = {
+    record: dict[str, Any] = {
         "alias": alias,
         "package_name": pkg,
         "target_sdk": meta.get("target_sdk"),
@@ -52,9 +52,35 @@ def record_spawn(serial: str, alias: str, meta: dict[str, Any], path: Path | Non
         "cert_sha256": meta.get("cert_sha256"),
         "spawned_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    if isinstance(meta.get("manifest_spec"), dict):
+        record["manifest_spec"] = meta["manifest_spec"]
     dev[alias] = record
     _save_raw(data, path)
     return record
+
+
+def get_probe_record(
+    serial: str,
+    *,
+    alias: str | None = None,
+    pkg: str | None = None,
+    path: Path | None = None,
+) -> dict[str, Any] | None:
+    data = _load_raw(path)
+    dev = data["devices"].get(serial, {})
+    if alias:
+        rec = dev.get(alias)
+        if isinstance(rec, dict) and (pkg is None or rec.get("package_name") == pkg):
+            return dict(rec)
+    if pkg:
+        for rec in dev.values():
+            if isinstance(rec, dict) and rec.get("package_name") == pkg:
+                return dict(rec)
+        return None
+    if alias:
+        return None
+    rec = dev.get("default")
+    return dict(rec) if isinstance(rec, dict) else None
 
 
 def remove_probe(serial: str, *, alias: str | None = None, pkg: str | None = None, path: Path | None = None) -> dict[str, Any] | None:

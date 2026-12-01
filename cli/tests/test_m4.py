@@ -26,6 +26,7 @@ from catdroid.protocol.client import format_tool_error
 EXPECTED_TOOLS = {
     "catdroid_devices",
     "catdroid_spawn",
+    "catdroid_perm",
     "catdroid_recon",
     "catdroid_activity",
     "catdroid_broadcast",
@@ -125,9 +126,9 @@ def registered_tools() -> dict[str, Any]:
     return {tool.name: tool for tool in tools}
 
 
-def test_registers_exactly_eleven_tools(registered_tools: dict[str, Any]) -> None:
+def test_registers_exactly_twelve_tools(registered_tools: dict[str, Any]) -> None:
     assert set(registered_tools) == EXPECTED_TOOLS
-    assert len(registered_tools) == 11
+    assert len(registered_tools) == 12
 
 
 def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any]) -> None:
@@ -325,6 +326,10 @@ def test_mcp_spawn_despawn(monkeypatch: pytest.MonkeyPatch) -> None:
             recorded["spawn"] = kwargs
             return {"ok": True, "outcome": "allowed", "data": {"pkg": spec.package_name}}
 
+        def install_apk(self, apk_path: str, **kwargs: Any) -> dict[str, Any]:
+            recorded["install_apk"] = {"apk_path": apk_path, **kwargs}
+            return {"ok": True, "outcome": "allowed", "data": {}}
+
         def despawn(self, **kwargs: Any) -> dict[str, Any]:
             recorded["despawn"] = kwargs
             return {"ok": True, "outcome": "allowed", "data": {}}
@@ -335,17 +340,60 @@ def test_mcp_spawn_despawn(monkeypatch: pytest.MonkeyPatch) -> None:
         pkg="dev.catdroid.x",
         alias="x",
         target_sdk=35,
+        perm_presets=["network"],
+        permissions=["CAMERA"],
+        grant_permissions=True,
         receiver_filters=["action=com.x.action.TEST"],
         install_timeout=41.0,
     )
     assert payload["ok"] is True
     assert recorded["spec"].package_name == "dev.catdroid.x"
+    assert "android.permission.INTERNET" in recorded["spec"].permissions
+    assert "android.permission.CAMERA" in recorded["spec"].permissions
     assert recorded["spec"].receiver_filters[0].actions == ["com.x.action.TEST"]
+    assert recorded["spawn"]["grant_permissions"] is True
     assert recorded["spawn"]["install_timeout"] == 41.0
+
+    mcp_server_module.catdroid_spawn(
+        "install_apk",
+        apk_path="/tmp/app.apk",
+        grant_permissions=True,
+        reinstall_on_conflict=True,
+    )
+    assert recorded["install_apk"]["apk_path"] == "/tmp/app.apk"
+    assert recorded["install_apk"]["grant_permissions"] is True
+    assert recorded["install_apk"]["reinstall_on_conflict"] is True
 
     mcp_server_module.catdroid_spawn("despawn", pkg="dev.catdroid.y", alias="y")
     assert recorded["despawn"]["pkg"] == "dev.catdroid.y"
     assert recorded["despawn"]["alias"] == "y"
+
+
+def test_mcp_perm_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    presets_payload = mcp_server_module.catdroid_perm("presets")
+    assert presets_payload["ok"] is True
+    assert "contacts" in presets_payload["data"]["presets"]
+
+    fake = _FakeSession()
+    monkeypatch.setattr(fake, "perm_status", lambda **kw: fake._record("perm_status", kw), raising=False)
+    monkeypatch.setattr(fake, "perm_grant", lambda *a, **kw: fake._record("perm_grant", {"perms": a, **kw}), raising=False)
+    monkeypatch.setattr(fake, "perm_revoke", lambda *a, **kw: fake._record("perm_revoke", {"perms": a, **kw}), raising=False)
+    monkeypatch.setattr(fake, "perm_set", lambda *a, **kw: fake._record("perm_set", {"perms": a, **kw}), raising=False)
+    monkeypatch.setattr(fake, "perm_request", lambda *a, **kw: fake._record("perm_request", {"perms": a, **kw}), raising=False)
+    monkeypatch.setattr(mcp_server_module, "_session", lambda *a, **k: fake)
+
+    assert mcp_server_module.catdroid_perm("status")["ok"] is True
+    assert mcp_server_module.catdroid_perm("grant", permissions=["CAMERA"], presets=["network"])["ok"] is True
+    assert mcp_server_module.catdroid_perm("revoke", revoke_all=True)["ok"] is True
+    assert mcp_server_module.catdroid_perm("set", presets=["zero"], grant=True)["ok"] is True
+    assert mcp_server_module.catdroid_perm("request", permissions=["READ_CONTACTS"])["ok"] is True
+    assert [name for name, _ in fake.calls["calls"]] == [
+        "perm_status",
+        "perm_grant",
+        "perm_revoke",
+        "perm_set",
+        "perm_request",
+    ]
 
 
 def test_mcp_sink_bait_rows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -549,7 +597,7 @@ def test_install_apk_uses_install_timeout(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(AdbClient, "sdk_int", lambda self: 35)
     monkeypatch.setattr(AdbClient, "run", _run)
-    result = client.install_apk(b"apk-bytes", target_sdk=35, install_timeout=42.5)
+    result = client.install_apk(b"apk-bytes", target_sdk=35, install_timeout=42.5, auto_confirm=False)
     assert seen == [42.5]
     assert result["install_timeout"] == 42.5
 
@@ -592,7 +640,7 @@ def test_cli_spawn_default_install_timeout(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(main, "CatDroidSession", _FakeSpawnSession)
     result = CliRunner().invoke(main.app, ["spawn", "--json"])
     assert result.exit_code == 0, result.output
-    assert captured["spawn"]["install_timeout"] == 25.0
+    assert captured["spawn"]["install_timeout"] == 35.0
 
 
 def test_session_spawn_forwards_install_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

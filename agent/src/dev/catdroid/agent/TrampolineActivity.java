@@ -3,23 +3,30 @@ package dev.catdroid.agent;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Log;
 
 import dev.catdroid.agent.handlers.ActivityHandler;
+import dev.catdroid.agent.handlers.PermissionHandler;
 import dev.catdroid.agent.state.PendingLaunch;
 import dev.catdroid.agent.util.JsonUtil;
 import dev.catdroid.agent.util.TypedValueCodec;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Translucent foreground trampoline activity.
  *
  * <p>Launched via {@code am start} from the shell, it starts the attacker-chosen target from a
  * foreground activity context (BAL bypass) and captures {@code onActivityResult} data for the
- * awaiting {@code activity.await} request.</p>
+ * awaiting {@code activity.await} request, or triggers real runtime {@code requestPermissions()}
+ * dialogs and captures {@code onRequestPermissionsResult} for {@code perm.await}.</p>
  *
  * <p>The activity is shown over the keyguard and turns the screen on, so an unattended device that
  * is asleep or locked still resumes it and still delivers {@code onActivityResult}. Without that the
@@ -32,9 +39,12 @@ public final class TrampolineActivity extends Activity {
 
     private static final String TAG = AgentRuntime.TAG;
     private static final int REQ_CODE = ActivityHandler.requestCode();
+    private static final int PERM_REQ_CODE = PermissionHandler.requestCode();
 
     private AgentRuntime runtime;
     private PendingLaunch launch;
+    private boolean[] permGrantedBefore;
+    private boolean[] permRationaleBefore;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -105,6 +115,23 @@ public final class TrampolineActivity extends Activity {
             return;
         }
 
+        if (PendingLaunch.KIND_PERMISSION.equals(launch.kind)) {
+            try {
+                String[] reqPerms = launch.permissions;
+                permGrantedBefore = new boolean[reqPerms.length];
+                permRationaleBefore = new boolean[reqPerms.length];
+                for (int i = 0; i < reqPerms.length; i++) {
+                    permGrantedBefore[i] = checkSelfPermission(reqPerms[i]) == PackageManager.PERMISSION_GRANTED;
+                    permRationaleBefore[i] = shouldShowRequestPermissionRationale(reqPerms[i]);
+                }
+                requestPermissions(reqPerms, PERM_REQ_CODE);
+            } catch (Throwable t) {
+                completeFailure("target_exception", t);
+                finish();
+            }
+            return;
+        }
+
         try {
             if (launch.forResult) {
                 // A NEW_TASK launch targets another task and the system drops its result.
@@ -150,6 +177,84 @@ public final class TrampolineActivity extends Activity {
             launch.complete(out);
             launch = null;
         }
+        finish();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != PERM_REQ_CODE || launch == null) {
+            return;
+        }
+        String[] requested = launch.permissions;
+        boolean cancelled = (permissions == null || permissions.length == 0);
+        Map<String, Integer> resultMap = new LinkedHashMap<>();
+        if (permissions != null && grantResults != null) {
+            int n = Math.min(permissions.length, grantResults.length);
+            for (int i = 0; i < n; i++) {
+                if (permissions[i] != null) {
+                    resultMap.put(permissions[i], grantResults[i]);
+                }
+            }
+        }
+
+        JSONObject out = new JSONObject();
+        JSONArray permArray = new JSONArray();
+        JSONArray grantedArr = new JSONArray();
+        JSONArray deniedArr = new JSONArray();
+        JSONObject resultsObj = new JSONObject();
+        try {
+            for (int i = 0; i < requested.length; i++) {
+                String perm = requested[i];
+                permArray.put(perm);
+                Integer resCode = resultMap.get(perm);
+                int grantResult;
+                boolean grantedNow;
+                if (resCode != null) {
+                    grantResult = resCode;
+                    grantedNow = (resCode == PackageManager.PERMISSION_GRANTED);
+                } else {
+                    grantedNow = !cancelled
+                            && checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
+                    grantResult = grantedNow
+                            ? PackageManager.PERMISSION_GRANTED
+                            : PackageManager.PERMISSION_DENIED;
+                }
+                if (grantedNow) {
+                    grantedArr.put(perm);
+                } else {
+                    deniedArr.put(perm);
+                }
+                boolean grantedBefore = permGrantedBefore != null && i < permGrantedBefore.length
+                        && permGrantedBefore[i];
+                boolean rationaleBefore = permRationaleBefore != null && i < permRationaleBefore.length
+                        && permRationaleBefore[i];
+                boolean rationaleAfter = shouldShowRequestPermissionRationale(perm);
+
+                JSONObject entry = new JSONObject();
+                entry.put("granted", grantedNow);
+                entry.put("granted_before", grantedBefore);
+                entry.put("rationale_before", rationaleBefore);
+                entry.put("rationale_after", rationaleAfter);
+                entry.put("grant_result", grantResult);
+                resultsObj.put(perm, entry);
+            }
+            boolean allGranted = !cancelled && deniedArr.length() == 0 && requested.length > 0;
+            out.put("outcome", allGranted ? "allowed" : "denied");
+            out.put("all_granted", allGranted);
+            out.put("permissions", permArray);
+            out.put("granted", grantedArr);
+            out.put("denied", deniedArr);
+            out.put("results", resultsObj);
+        } catch (Throwable t) {
+            try {
+                out.put("outcome", "target_exception");
+                out.put("error", JsonUtil.errorObject(t));
+            } catch (JSONException ignored) {
+            }
+        }
+        launch.complete(out);
+        launch = null;
         finish();
     }
 

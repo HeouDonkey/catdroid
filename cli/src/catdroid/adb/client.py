@@ -6,19 +6,21 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from catdroid import state
+from catdroid.adb.ui_confirm import INSTALLER_ACTIVITY_MARKERS, try_auto_confirm_once
 from catdroid.toolchain import find_tool
 
-INTERACTIVE_INSTALLER_MARKERS = (
-    "PlayProtectDialogsActivity",
-    "com.oplus.appdetail",
-    "PackageParsingV2Activity",
-    "com.miui.securitycenter",
-    "com.android.packageinstaller",
+INTERACTIVE_INSTALLER_MARKERS = INSTALLER_ACTIVITY_MARKERS
+
+_INSTALL_CONFLICT_MARKERS = (
+    "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+    "INSTALL_FAILED_VERSION_DOWNGRADE",
+    "INSTALL_FAILED_SHARED_USER_INCOMPATIBLE",
 )
 
 
@@ -234,39 +236,20 @@ class AdbClient:
                         }
         return list(by_pkg.values())
 
-    def install_apk(
+    def _run_install_command(
         self,
-        apk_bytes: bytes,
+        args: list[str],
         *,
-        target_sdk: int,
-        bypass_low_target_sdk: bool | None = None,
-        install_timeout: float = 25.0,
-    ) -> dict[str, Any]:
-        dev_sdk = self.sdk_int()
-        use_bypass = (
-            bypass_low_target_sdk
-            if bypass_low_target_sdk is not None
-            else (dev_sdk >= 34 and target_sdk < 28)
-        )
-
-        with tempfile.NamedTemporaryFile(prefix="catdroid_", suffix=".apk", delete=False) as tf:
-            tf.write(apk_bytes)
-            apk_path = Path(tf.name)
-
-        try:
-            args = ["install", "-r"]
-            if use_bypass:
-                args.append("--bypass-low-target-sdk-block")
-            args.append(str(apk_path))
+        dev_sdk: int,
+        use_bypass: bool,
+        install_timeout: float,
+        auto_confirm: bool,
+    ) -> tuple[int, str, str, list[dict[str, Any]]]:
+        tapped_steps: list[dict[str, Any]] = []
+        if not auto_confirm:
             try:
                 proc = self.run(args, timeout=install_timeout)
-                combined = f"{proc.stdout}\n{proc.stderr}".strip()
-
-                if proc.returncode != 0 and "INSTALL_FAILED_DEPRECATED_SDK_VERSION" in combined and not use_bypass:
-                    use_bypass = True
-                    args = ["install", "-r", "--bypass-low-target-sdk-block", str(apk_path)]
-                    proc = self.run(args, timeout=install_timeout)
-                    combined = f"{proc.stdout}\n{proc.stderr}".strip()
+                return proc.returncode, proc.stdout or "", proc.stderr or "", tapped_steps
             except AdbError as exc:
                 if exc.code == "ERR_ADB_TIMEOUT":
                     top = self.top_activity()
@@ -277,20 +260,228 @@ class AdbClient:
                             "Approve the prompt on the device or disable ADB install verification in device/Play Protect settings.",
                             {
                                 "blocking_activity": top,
+                                "screen_locked": self.is_screen_locked(),
                                 "device_sdk": dev_sdk,
                                 "bypass_low_target_sdk": use_bypass,
                                 "install_timeout": install_timeout,
+                                "auto_confirmed_steps": tapped_steps,
                             },
                         ) from exc
                 raise
 
-            if proc.returncode != 0 or "Success" not in combined:
+        cmd = [self.adb, "-s", self.serial, *args]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        start = time.monotonic()
+        deadline = start + max(1.0, install_timeout)
+        last_tap: tuple[str, str, int, int, float] | None = None
+        woke_once = False
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=2.0)
+                    except subprocess.SubprocessError:
+                        pass
+                    top = self.top_activity()
+                    locked = self.is_screen_locked()
+                    if top and any(marker in top for marker in INTERACTIVE_INSTALLER_MARKERS):
+                        raise AdbError(
+                            "ERR_INSTALL_BLOCKED_BY_UI",
+                            f"Installation blocked by on-device interactive confirmation UI ({top}). "
+                            "Approve the prompt on the device or disable ADB install verification in device/Play Protect settings.",
+                            {
+                                "blocking_activity": top,
+                                "screen_locked": locked,
+                                "device_sdk": dev_sdk,
+                                "bypass_low_target_sdk": use_bypass,
+                                "install_timeout": install_timeout,
+                                "auto_confirmed_steps": tapped_steps,
+                            },
+                        )
+                    raise AdbError(
+                        "ERR_ADB_TIMEOUT",
+                        f"ADB install timed out after {install_timeout}s: {' '.join(args)}",
+                        {
+                            "screen_locked": locked,
+                            "device_sdk": dev_sdk,
+                            "bypass_low_target_sdk": use_bypass,
+                            "install_timeout": install_timeout,
+                            "auto_confirmed_steps": tapped_steps,
+                        },
+                    )
+
+                slice_timeout = min(0.5, max(0.05, remaining))
+                try:
+                    stdout, stderr = proc.communicate(timeout=slice_timeout)
+                    return proc.returncode, stdout or "", stderr or "", tapped_steps
+                except subprocess.TimeoutExpired:
+                    now = time.monotonic()
+                    if now - start >= 0.8 and len(tapped_steps) < 10:
+                        if not woke_once:
+                            self.ensure_screen_awake()
+                            woke_once = True
+                        try:
+                            res = try_auto_confirm_once(self, kind="install", last_tap=last_tap)
+                        except AdbError:
+                            res = {"status": "error"}
+                        if res.get("status") == "auth_required":
+                            proc.kill()
+                            try:
+                                proc.communicate(timeout=2.0)
+                            except subprocess.SubprocessError:
+                                pass
+                            raise AdbError(
+                                "ERR_INSTALL_REQUIRES_AUTH",
+                                f"Installation confirmation requires manual authentication ({res.get('reason')})",
+                                {
+                                    "blocking_activity": res.get("activity"),
+                                    "reason": res.get("reason"),
+                                    "device_sdk": dev_sdk,
+                                    "install_timeout": install_timeout,
+                                    "auto_confirmed_steps": tapped_steps,
+                                },
+                            )
+                        if res.get("status") == "tapped":
+                            tapped_steps.append(
+                                {
+                                    "activity": res.get("activity"),
+                                    "label": res.get("label"),
+                                    "x": res.get("x"),
+                                    "y": res.get("y"),
+                                    "step_kind": res.get("step_kind"),
+                                }
+                            )
+                            last_tap = (
+                                str(res.get("activity") or ""),
+                                str(res.get("label") or ""),
+                                int(res["x"]),
+                                int(res["y"]),
+                                float(res["timestamp"]),
+                            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def _infer_apk_package_name(self, apk_path: Path) -> str | None:
+        aapt2 = find_tool("aapt2")
+        if not aapt2:
+            return None
+        try:
+            proc = subprocess.run(
+                [aapt2, "dump", "badging", str(apk_path)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except subprocess.SubprocessError:
+            return None
+        if proc.returncode != 0:
+            return None
+        m = re.search(r"package:\s+name='([^']+)'", proc.stdout)
+        return m.group(1) if m else None
+
+    def install_apk(
+        self,
+        apk: bytes | Path | str,
+        *,
+        package_name: str | None = None,
+        target_sdk: int | None = None,
+        bypass_low_target_sdk: bool | None = None,
+        grant_permissions: bool = False,
+        reinstall_on_conflict: bool = False,
+        auto_confirm: bool = True,
+        install_timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        dev_sdk = self.sdk_int()
+        use_bypass = (
+            bypass_low_target_sdk
+            if bypass_low_target_sdk is not None
+            else (target_sdk is not None and dev_sdk >= 34 and target_sdk < 28)
+        )
+
+        temp_apk: Path | None = None
+        if isinstance(apk, (bytes, bytearray)):
+            with tempfile.NamedTemporaryFile(prefix="catdroid_", suffix=".apk", delete=False) as tf:
+                tf.write(bytes(apk))
+                apk_path = Path(tf.name)
+            temp_apk = apk_path
+        else:
+            apk_path = Path(apk).expanduser()
+            if not apk_path.is_file():
+                raise AdbError(
+                    "ERR_APK_NOT_FOUND",
+                    f"APK file does not exist: {apk_path}",
+                    {"apk_path": str(apk_path)},
+                )
+
+        def build_args(bypass: bool) -> list[str]:
+            args = ["install", "-r"]
+            if grant_permissions:
+                args.append("-g")
+            if bypass:
+                args.append("--bypass-low-target-sdk-block")
+            args.append(str(apk_path))
+            return args
+
+        all_steps: list[dict[str, Any]] = []
+        reinstalled_after_conflict = False
+        try:
+            rc, out, err, steps = self._run_install_command(
+                build_args(use_bypass),
+                dev_sdk=dev_sdk,
+                use_bypass=use_bypass,
+                install_timeout=install_timeout,
+                auto_confirm=auto_confirm,
+            )
+            all_steps.extend(steps)
+            combined = f"{out}\n{err}".strip()
+
+            if rc != 0 and "INSTALL_FAILED_DEPRECATED_SDK_VERSION" in combined and not use_bypass:
+                use_bypass = True
+                rc, out, err, steps = self._run_install_command(
+                    build_args(True),
+                    dev_sdk=dev_sdk,
+                    use_bypass=True,
+                    install_timeout=install_timeout,
+                    auto_confirm=auto_confirm,
+                )
+                all_steps.extend(steps)
+                combined = f"{out}\n{err}".strip()
+
+            if (
+                rc != 0
+                and reinstall_on_conflict
+                and any(marker in combined for marker in _INSTALL_CONFLICT_MARKERS)
+            ):
+                conflict_pkg = package_name or (
+                    self._infer_apk_package_name(apk_path) if temp_apk is None else None
+                )
+                if conflict_pkg:
+                    self.uninstall(conflict_pkg)
+                    reinstalled_after_conflict = True
+                    rc, out, err, steps = self._run_install_command(
+                        build_args(use_bypass),
+                        dev_sdk=dev_sdk,
+                        use_bypass=use_bypass,
+                        install_timeout=install_timeout,
+                        auto_confirm=auto_confirm,
+                    )
+                    all_steps.extend(steps)
+                    combined = f"{out}\n{err}".strip()
+
+            if rc != 0 or "Success" not in combined:
                 raise AdbError(
                     "ERR_INSTALL_FAILED",
-                    f"adb install failed: {combined or f'exit={proc.returncode}'}",
+                    f"adb install failed: {combined or f'exit={rc}'}",
                     {
                         "device_sdk": dev_sdk,
                         "bypass_low_target_sdk": use_bypass,
+                        "grant_permissions": grant_permissions,
+                        "auto_confirm": auto_confirm,
+                        "auto_confirmed_steps": all_steps,
+                        "reinstalled_after_conflict": reinstalled_after_conflict,
                         "install_timeout": install_timeout,
                     },
                 )
@@ -298,11 +489,16 @@ class AdbClient:
                 "installed": True,
                 "device_sdk": dev_sdk,
                 "bypass_low_target_sdk": use_bypass,
+                "grant_permissions": grant_permissions,
+                "auto_confirm": auto_confirm,
+                "auto_confirmed_steps": all_steps,
+                "reinstalled_after_conflict": reinstalled_after_conflict,
                 "install_timeout": install_timeout,
                 "adb_output": combined,
             }
         finally:
-            apk_path.unlink(missing_ok=True)
+            if temp_apk is not None:
+                temp_apk.unlink(missing_ok=True)
 
     def uninstall(self, pkg: str) -> dict[str, Any]:
         proc = self.run(["uninstall", pkg], timeout=25.0)
@@ -310,6 +506,110 @@ class AdbClient:
         if proc.returncode != 0 and "DELETE_FAILED_INTERNAL_ERROR" not in combined and "Unknown package" not in combined:
             raise AdbError("ERR_UNINSTALL_FAILED", f"adb uninstall failed: {combined}")
         return {"package_name": pkg, "uninstalled": "Success" in combined, "adb_output": combined}
+
+    def dump_ui_hierarchy(self) -> str:
+        proc = self.shell(
+            "uiautomator dump /data/local/tmp/catdroid_ui.xml >/dev/null && "
+            "cat /data/local/tmp/catdroid_ui.xml; "
+            "rm -f /data/local/tmp/catdroid_ui.xml",
+            timeout=8.0,
+        )
+        text = proc.stdout or ""
+        idx = text.find("<?xml")
+        if idx < 0:
+            idx = text.find("<hierarchy")
+        return text[idx:].strip() if idx >= 0 else ""
+
+    def tap(self, x: int, y: int) -> None:
+        self.run(["shell", "input", "tap", str(int(x)), str(int(y))], timeout=5.0)
+
+    def is_screen_locked(self) -> bool:
+        try:
+            proc = self.shell(
+                "dumpsys window policy | grep -E 'showing=|isStatusBarKeyguard=|mDreamingLockscreen='",
+                timeout=5.0,
+            )
+        except Exception:
+            return False
+        if proc.returncode != 0:
+            return False
+        lowered = proc.stdout.lower()
+        return any(
+            marker in lowered
+            for marker in ("showing=true", "isstatusbarkeyguard=true", "mdreaminglockscreen=true")
+        )
+
+    def ensure_screen_awake(self) -> dict[str, bool]:
+        """Wake the display and dismiss non-secure keyguards (never bypasses PIN/password)."""
+        woke = False
+        try:
+            proc = self.shell("dumpsys power | grep -E 'mWakefulness='", timeout=5.0)
+            if proc.returncode == 0 and "mwakefulness=awake" not in proc.stdout.lower():
+                self.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=5.0)
+                time.sleep(0.25)
+                woke = True
+        except Exception:
+            pass
+        still_locked = False
+        try:
+            if self.is_screen_locked():
+                self.run(["shell", "wm", "dismiss-keyguard"], timeout=5.0)
+                time.sleep(0.2)
+                still_locked = self.is_screen_locked()
+        except Exception:
+            pass
+        return {"woke": woke, "still_locked": still_locked}
+
+    def pm_grant(self, pkg: str, permission: str) -> dict[str, Any]:
+        proc = self.run(["shell", "pm", "grant", pkg, permission], timeout=10.0)
+        raw = f"{proc.stdout}\n{proc.stderr}".strip()
+        if "not a changeable permission type" in raw:
+            return {"permission": permission, "ok": False, "status": "not_changeable", "raw": raw}
+        if "has not requested permission" in raw:
+            return {"permission": permission, "ok": False, "status": "not_requested", "raw": raw}
+        if "GRANT_RUNTIME_PERMISSIONS" in raw or "REVOKE_RUNTIME_PERMISSIONS" in raw:
+            return {"permission": permission, "ok": False, "status": "shell_denied", "raw": raw}
+        ok = proc.returncode == 0 and "Exception" not in raw and "Error" not in raw
+        return {
+            "permission": permission,
+            "ok": ok,
+            "status": "granted" if ok else "failed",
+            "raw": raw,
+        }
+
+    def pm_revoke(self, pkg: str, permission: str) -> dict[str, Any]:
+        proc = self.run(["shell", "pm", "revoke", pkg, permission], timeout=10.0)
+        raw = f"{proc.stdout}\n{proc.stderr}".strip()
+        if "not a changeable permission type" in raw:
+            return {"permission": permission, "ok": False, "status": "not_changeable", "raw": raw}
+        if "has not requested permission" in raw:
+            return {"permission": permission, "ok": False, "status": "not_requested", "raw": raw}
+        if "GRANT_RUNTIME_PERMISSIONS" in raw or "REVOKE_RUNTIME_PERMISSIONS" in raw:
+            return {"permission": permission, "ok": False, "status": "shell_denied", "raw": raw}
+        ok = proc.returncode == 0 and "Exception" not in raw and "Error" not in raw
+        return {
+            "permission": permission,
+            "ok": ok,
+            "status": "revoked" if ok else "failed",
+            "raw": raw,
+        }
+
+    def appops_set(self, pkg: str, op: str, mode: str = "allow") -> dict[str, Any]:
+        proc = self.run(["shell", "appops", "set", pkg, op, mode], timeout=10.0)
+        raw = f"{proc.stdout}\n{proc.stderr}".strip()
+        ok = proc.returncode == 0 and "Exception" not in raw and "Error" not in raw
+        return {"op": op, "mode": mode, "ok": ok, "raw": raw}
+
+    def appops_get(self, pkg: str) -> dict[str, str]:
+        proc = self.run(["shell", "appops", "get", pkg], timeout=10.0)
+        if proc.returncode != 0:
+            return {}
+        ops: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            m = re.match(r"^\s*([A-Z0-9_]+):\s*([a-zA-Z_]+)", line)
+            if m:
+                ops[m.group(1)] = m.group(2).lower()
+        return ops
 
     def list_forwards(self) -> list[tuple[str, str, str]]:
         proc = subprocess.run([self.adb, "forward", "--list"], capture_output=True, text=True, timeout=8.0)

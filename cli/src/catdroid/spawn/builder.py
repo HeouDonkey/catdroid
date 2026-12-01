@@ -34,6 +34,7 @@ def build_probe_apk(spec: ManifestSpec, fresh_key: bool = False) -> tuple[bytes,
         "target_sdk": spec.target_sdk,
         "debuggable": spec.debuggable,
         "permissions": list(spec.permissions),
+        "manifest_spec": spec.model_dump(),
         "authorities": {
             "bootstrap": spec.bootstrap_authority,
             "sink": spec.effective_sink_authority,

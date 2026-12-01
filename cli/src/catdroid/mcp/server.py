@@ -8,7 +8,7 @@ Design rules:
 * **Never crash.** Every tool wraps the SDK call and converts exceptions into the canonical
   ``format_tool_error`` JSON payload (``ok: false``) instead of raising.
 * **Never flood context.** Every result passes through :func:`truncate_for_llm` first.
-* **Orthogonal tools.** Eleven high-cohesion tools map 1:1 onto CatDroid modules.
+* **Orthogonal tools.** Twelve high-cohesion tools map 1:1 onto CatDroid modules.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from catdroid.spawn import (
     parse_custom_permission_spec,
     parse_intent_filter_spec,
     parse_meta_data_spec,
+    resolve_permissions,
 )
 from catdroid.spawn.apk_builder import load_agent_dex
 from catdroid.toolchain import inspect_toolchain
@@ -38,11 +39,12 @@ from catdroid.toolchain import inspect_toolchain
 mcp_server = _MCPServer(
     "catdroid",
     instructions=(
-        "CatDroid probes Android IPC/Binder/sockets/DEX from a real zero-permission "
-        "third-party app sandbox, with host-side ADB observation. Typical loop: "
-        "catdroid_devices -> catdroid_spawn -> catdroid_recon(surface) -> "
-        "catdroid_activity/broadcast/provider/service/binder/socket/sink_bait -> "
-        "catdroid_dex_run -> catdroid_spawn(action='despawn'). "
+        "CatDroid probes Android IPC/Binder/sockets/DEX from a real third-party app sandbox "
+        "(zero-permission by default, with composable runtime/Manifest permissions via "
+        "catdroid_spawn/catdroid_perm) plus host-side ADB observation and UI auto-confirmation. "
+        "Typical loop: catdroid_devices -> catdroid_spawn -> catdroid_perm (optional) -> "
+        "catdroid_recon(surface) -> catdroid_activity/broadcast/provider/service/binder/socket/"
+        "sink_bait -> catdroid_dex_run -> catdroid_spawn(action='despawn'). "
         "Interpreting results: ok=false means a tool/protocol error; ok=true with "
         "outcome in {allowed, denied, target_exception, target_died, timeout, not_found} "
         "is a probe result."
@@ -190,10 +192,10 @@ def catdroid_devices(include_doctor: bool = False) -> dict[str, Any]:
 @mcp_server.tool(
     name="catdroid_spawn",
     description=(
-        "action='spawn' synthesizes a morphed, zero-permission probe APK in pure Python "
-        "(binary AXML manifest + APK Signature v2), installs it, and verifies the wakeup ping. "
-        "action='despawn' uninstalls the probe and removes adb forwards plus local state. "
-        "Raise install_timeout when approving OEM/Play Protect install dialogs manually."
+        "action='spawn' synthesizes a morphed probe APK in pure Python (binary AXML manifest + "
+        "APK Signature v2), installs it (with optional UI auto-confirm and runtime grants), and "
+        "verifies wakeup ping. action='install_apk' installs an existing local APK file at "
+        "apk_path. action='despawn' uninstalls the probe and cleans up forwards/local state."
     ),
 )
 @_guard
@@ -205,6 +207,7 @@ def catdroid_spawn(
     target_sdk: int = 35,
     min_sdk: int = 29,
     permissions: list[str] | None = None,
+    perm_presets: list[str] | None = None,
     custom_permissions: list[str] | None = None,
     queries_packages: list[str] | None = None,
     queries_actions: list[str] | None = None,
@@ -216,16 +219,22 @@ def catdroid_spawn(
     authority: str | None = None,
     debuggable: bool = False,
     fresh_key: bool = False,
-    install_timeout: float = 25.0,
+    grant_permissions: bool = False,
+    auto_confirm: bool = True,
+    reinstall_on_conflict: bool | None = None,
+    apk_path: str | None = None,
+    bypass_low_target_sdk: bool | None = None,
+    install_timeout: float = 35.0,
 ) -> dict[str, Any]:
     op = (action or "").strip().lower()
     if op == "spawn":
+        resolved_perms = resolve_permissions(permissions, perm_presets)
         spec = ManifestSpec(
             package_name=pkg,
             min_sdk=min_sdk,
             target_sdk=target_sdk,
             debuggable=debuggable,
-            permissions=list(permissions or []),
+            permissions=resolved_perms,
             custom_permissions=[parse_custom_permission_spec(p) for p in custom_permissions or []],
             queries_packages=list(queries_packages or []),
             queries_actions=list(queries_actions or []),
@@ -247,6 +256,25 @@ def catdroid_spawn(
             spec,
             alias=alias,
             fresh_key=fresh_key,
+            bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant_permissions,
+            auto_confirm=auto_confirm,
+            reinstall_on_conflict=True if reinstall_on_conflict is None else reinstall_on_conflict,
+            install_timeout=install_timeout,
+        )
+
+    if op == "install_apk":
+        if not apk_path:
+            raise ValueError("apk_path is required when action='install_apk'")
+        explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
+        session = CatDroidSession(serial=serial)
+        return session.install_apk(
+            apk_path,
+            package_name=explicit_pkg,
+            bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant_permissions,
+            reinstall_on_conflict=bool(reinstall_on_conflict) if reinstall_on_conflict is not None else False,
+            auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
 
@@ -256,7 +284,88 @@ def catdroid_spawn(
         session = CatDroidSession(serial=serial, pkg=explicit_pkg, alias=alias)
         return session.despawn(alias=alias, pkg=explicit_pkg)
 
-    raise ValueError("catdroid_spawn action must be 'spawn' or 'despawn'")
+    raise ValueError("catdroid_spawn action must be 'spawn', 'install_apk', or 'despawn'")
+
+
+# ---------------------------------------------------------------------------
+# 2b. Dynamic composable permissions
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_perm",
+    description=(
+        "Dynamically inspect, combine, grant, revoke, and request permissions on the probe. "
+        "action='presets' lists built-in composable presets; 'status' shows live declared/granted/"
+        "denied/AppOps state; 'grant' grants permissions/presets (hot pm grant/appops, auto-morphing "
+        "Manifest when undeclared if auto_morph=true); 'revoke' revokes runtime/AppOps or strips "
+        "install-time permissions via Manifest morph; 'set' converges onto an exact combination; "
+        "'request' triggers real Activity.requestPermissions() via TrampolineActivity."
+    ),
+)
+@_guard
+def catdroid_perm(
+    action: str = "status",
+    serial: str | None = None,
+    alias: str | None = None,
+    pkg: str | None = None,
+    permissions: list[str] | None = None,
+    presets: list[str] | None = None,
+    revoke_all: bool = False,
+    grant: bool = True,
+    auto_morph: bool = True,
+    auto_confirm: bool = True,
+    install_timeout: float = 35.0,
+    timeout_s: float = 15.0,
+    observe: bool = False,
+    observe_pkg: str | None = None,
+) -> dict[str, Any]:
+    op = (action or "").strip().lower()
+    if op == "presets":
+        return CatDroidSession.perm_presets()
+
+    session = _session(serial, alias, pkg, timeout_s=timeout_s)
+    if op == "status":
+        return session.perm_status()
+    if op == "grant":
+        return session.perm_grant(
+            perms=permissions,
+            presets=presets,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "revoke":
+        return session.perm_revoke(
+            perms=permissions,
+            presets=presets,
+            revoke_all=revoke_all,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "set":
+        return session.perm_set(
+            perms=permissions,
+            presets=presets,
+            grant=grant,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "request":
+        return session.perm_request(
+            perms=permissions,
+            presets=presets,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            timeout_s=timeout_s,
+            install_timeout=install_timeout,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    raise ValueError(
+        "catdroid_perm action must be 'presets', 'status', 'grant', 'revoke', 'set', or 'request'"
+    )
 
 
 # ---------------------------------------------------------------------------

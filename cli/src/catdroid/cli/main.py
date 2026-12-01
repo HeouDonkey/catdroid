@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Annotated, Any
 
 import typer
@@ -12,6 +13,7 @@ from rich.table import Table
 
 from catdroid.adb import AdbClient, AdbError, list_devices
 from catdroid.cli.cmd_m3 import binder_app, dex_app, socket_app
+from catdroid.cli.cmd_perm import perm_app, ui_app
 from catdroid.dex import DexCompileError
 from catdroid.protocol import (
     ProtocolError,
@@ -27,6 +29,7 @@ from catdroid.spawn import (
     parse_custom_permission_spec,
     parse_intent_filter_spec,
     parse_meta_data_spec,
+    resolve_permissions,
 )
 from catdroid.spawn.apk_builder import load_agent_dex
 from catdroid.toolchain import inspect_toolchain
@@ -57,6 +60,8 @@ app.add_typer(bait_app, name="bait")
 app.add_typer(binder_app, name="binder")
 app.add_typer(socket_app, name="socket")
 app.add_typer(dex_app, name="dex")
+app.add_typer(perm_app, name="perm")
+app.add_typer(ui_app, name="ui")
 
 SerialOpt = Annotated[str | None, typer.Option("-s", "--serial", help="ADB device serial")]
 PkgOpt = Annotated[str | None, typer.Option("-p", "--pkg", help="CatDroid probe package name")]
@@ -237,8 +242,12 @@ def spawn(
     label: str = typer.Option("CatDroid", "--label"),
     debuggable: bool = typer.Option(False, "--debuggable"),
     shared_user_id: str | None = typer.Option(None, "--shared-user-id"),
-    perm: list[str] = typer.Option([], "--perm", help="Add <uses-permission> (repeatable)"),
+    perm: list[str] = typer.Option([], "--perm", help="Add <uses-permission> (supports shorthand like CAMERA; repeatable)"),
+    perm_preset: list[str] = typer.Option([], "--perm-preset", help="Add composable permission preset (e.g. network,contacts; repeatable)"),
     custom_perm: list[str] = typer.Option([], "--custom-perm", help="Add <permission name[:level]> (repeatable)"),
+    grant: bool = typer.Option(False, "--grant/--no-grant", help="Auto-grant declared runtime and AppOps permissions after install"),
+    auto_confirm: bool = typer.Option(True, "--auto-confirm/--no-auto-confirm", help="Auto-tap safe OEM/Play Protect confirmation dialogs during install"),
+    reinstall_on_conflict: bool = typer.Option(True, "--reinstall-on-conflict/--no-reinstall-on-conflict", help="Uninstall conflicting existing package and retry on signature/downgrade mismatch"),
     queries_pkg: list[str] = typer.Option([], "--queries-pkg", help="Add <queries><package> (repeatable)"),
     queries_action: list[str] = typer.Option([], "--queries-action", help="Add <queries><intent><action>"),
     queries_authority: list[str] = typer.Option([], "--queries-authority", help="Add <queries><provider>"),
@@ -249,9 +258,9 @@ def spawn(
     authority: str | None = typer.Option(None, "--authority", help="Override ProbeProvider authority"),
     fresh_key: bool = typer.Option(False, "--fresh-key", help="Sign with an ephemeral fresh RSA keypair"),
     install_timeout: float = typer.Option(
-        25.0,
+        35.0,
         "--install-timeout",
-        help="Seconds to wait for adb install (raise when approving OEM dialogs manually)",
+        help="Seconds to wait for adb install (auto-confirm handles safe installer prompts automatically)",
     ),
     bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
     json_out: bool = typer.Option(False, "--json"),
@@ -260,6 +269,7 @@ def spawn(
     opts = _ctx_opts(ctx, serial=serial, json_out=json_out)
 
     def _run() -> dict[str, Any]:
+        resolved_perms = resolve_permissions(perm, perm_preset)
         spec = ManifestSpec(
             package_name=pkg,
             version_code=version_code,
@@ -269,7 +279,7 @@ def spawn(
             label=label,
             debuggable=debuggable,
             shared_user_id=shared_user_id,
-            permissions=list(perm),
+            permissions=resolved_perms,
             custom_permissions=[parse_custom_permission_spec(p) for p in custom_perm],
             queries_packages=list(queries_pkg),
             queries_actions=list(queries_action),
@@ -286,10 +296,45 @@ def spawn(
             alias=alias,
             fresh_key=fresh_key,
             bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant,
+            auto_confirm=auto_confirm,
+            reinstall_on_conflict=reinstall_on_conflict,
             install_timeout=install_timeout,
         )
 
     _run_with_errors(_run, as_json=opts["json"], title=f"Spawned {pkg} (alias={alias})")
+
+
+@app.command("install")
+def install_apk_cmd(
+    ctx: typer.Context,
+    apk_path: Path = typer.Argument(..., help="Path to local APK file to install"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg", help="Expected package name for conflict recovery"),
+    grant: bool = typer.Option(False, "--grant/--no-grant", help="Grant runtime permissions during install (-g)"),
+    auto_confirm: bool = typer.Option(True, "--auto-confirm/--no-auto-confirm", help="Auto-tap safe OEM/Play Protect confirmation dialogs"),
+    reinstall_on_conflict: bool = typer.Option(False, "--reinstall-on-conflict/--no-reinstall-on-conflict", help="Uninstall conflicting existing package and retry"),
+    bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
+    install_timeout: float = typer.Option(35.0, "--install-timeout", help="Seconds to wait for adb install"),
+    serial: SerialOpt = None,
+    timeout: TimeoutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Install a local APK onto the device with optional UI auto-confirmation and conflict recovery."""
+    opts = _ctx_opts(ctx, serial=serial, pkg=pkg, json_out=json_out, timeout=timeout)
+
+    def _run() -> dict[str, Any]:
+        session = CatDroidSession(serial=opts["serial"], timeout_s=opts["timeout"])
+        return session.install_apk(
+            apk_path,
+            package_name=opts["pkg"],
+            bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant,
+            reinstall_on_conflict=reinstall_on_conflict,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title=f"Installed {apk_path.name}")
 
 
 @app.command()
