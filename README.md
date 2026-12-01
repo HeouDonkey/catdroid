@@ -21,7 +21,22 @@ catdroid despawn --alias hunt1 --json
 - **Pure-Python `spawn` & automatic `install`**: binary AXML manifest + APK Signature Scheme v2, signed and installed in one call with multi-alias personas, guarded UI auto-confirmation (`--auto-confirm`), and conflict recovery (`--reinstall-on-conflict`).
 - **One JSON envelope everywhere**: `ok` (tool worked) is separate from `outcome`
   (`allowed` / `denied` / `target_exception` / `target_died` / `timeout` / `not_found`).
-- **MCP server** (`catdroid mcp`) with twelve token-budgeted tools for agent runtimes.
+- **Pure-Python AXML reader**: parses manifest components, intent filters, permissions,
+  FileProvider paths, and component attributes on the host, so `catdroid surface` reports
+  manifest-enriched export details without apktool or Gradle.
+- **Deep-link and ContentProvider audits**: `catdroid vis deeplinks` resolves (and optionally
+  launches) exported deep links; `catdroid provider audit` maps a provider's read/write
+  boundary with safe, non-destructive probes.
+- **Campaigns and evidence**: `catdroid sweep` probes every exported component within a budget,
+  `catdroid diff` compares two personas/devices/users, and `catdroid report` exports
+  `evidence.json` + `report.md` for review.
+- **Multi-user aware**: `--user <id>` scopes ADB commands and probe state to work profiles;
+  `catdroid devices --users` lists Android users per device.
+- **MCP 2.0 server** (`catdroid mcp`) with thirteen token-budgeted tools plus three read-only
+  resources (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`).
+- **Keep-alive NDJSON transport**: a batch of probes reuses one agent TCP connection and a
+  cached `adb forward`, cutting per-call latency, and `catdroid_campaign(action="batch")`
+  exposes that path to agents.
 
 ## Requirements
 
@@ -54,7 +69,7 @@ Optional shell completion: `catdroid --install-completion`.
 ```bash
 export CATDROID_SERIAL=<serial>        # or pass -s/--serial to every command
 
-catdroid devices --json                # serials + installed probe aliases
+catdroid devices --users --json             # serials + users/work profiles + probe aliases
 catdroid doctor --json                 # adb/javac/d8/android.jar/agent DEX
 catdroid spawn --alias hunt1 --json    # synthesize, sign v2, auto-install, ping
 catdroid spawn --alias hunt2 --pkg dev.catdroid.hunt2 --perm-preset network,contacts --grant --json
@@ -84,6 +99,19 @@ catdroid binder transact --service activity --code PING --arg token:android.app.
 catdroid socket probe com.target.socket --namespace abstract --json
 catdroid bait provider --column _id --rows-json '[{"_id":"1"}]' --text bait --json
 catdroid sink events --limit 50 --json
+catdroid sink pending-intents --json
+catdroid sink fire-pi pi_001 --action com.target.ACTION --json
+catdroid vis deeplinks com.target.app --limit 25 --json
+catdroid provider audit content://com.target.provider --check-write --json
+```
+
+Campaigns scale the same primitives into bounded, reviewable runs:
+
+```bash
+catdroid sweep com.target.app --limit 30 --json
+catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode sweep --json
+catdroid diff com.target.app --left-user 0 --right-user 10 --json   # owner vs work profile
+catdroid report --target com.target.app --out catdroid-evidence --include-sweep --json
 ```
 
 Always finish with `catdroid despawn --alias hunt1 --json` and confirm:
@@ -145,12 +173,31 @@ catdroid mcp     # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Tools: `catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn`),
+Tools: `catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn` / `ui_confirm`),
 `catdroid_perm` (`presets` / `status` / `grant` / `revoke` / `set` / `request`),
 `catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
 `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
-`catdroid_dex_run`. Errors come back as JSON (`ok: false`), never as protocol failures;
+`catdroid_dex_run`, and `catdroid_campaign` (`sweep` / `diff` / `deeplinks` /
+`provider_audit` / `batch` / `report`). `batch` runs 1–25 ops sequentially over the
+keep-alive connection with optional `stop_on_error`. Three read-only resources are also
+exposed for cheap orientation: `catdroid://devices`, `catdroid://presets`, and
+`catdroid://probes`. Errors come back as JSON (`ok: false`), never as protocol failures;
 oversized results are trimmed with `"_truncated": true` to protect the model context.
+
+## Architecture
+
+The host is a thin, modular Python package:
+
+- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_recon`, `_ipc`,
+  `_lowlevel`, `_perm`, `_campaign`) composed by `CatDroidSession`.
+- `catdroid/cli/cmd_*.py` — Typer command groups; `catdroid/mcp/tools_*.py` — MCP tools;
+  `catdroid/campaign/` — sweeper, diff engine, and report renderer.
+- `catdroid/spawn/` — pure-Python AXML synthesis **and parsing** (components, intent filters,
+  permissions, FileProvider paths); `catdroid/protocol/` — NDJSON protocol and `ParcelCodec`.
+
+`AgentClient` keeps the NDJSON socket alive and reuses a cached `adb forward` per probe, so
+sweeps, diffs, and MCP `batch` runs avoid reconnect cost. `ParcelCodec` covers the usual
+primitives plus `parcelable:clip_data`, `parcelable:pending_intent`, and `parcelable:pfd`.
 
 ## Documentation
 

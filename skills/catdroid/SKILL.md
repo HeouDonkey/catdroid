@@ -42,7 +42,9 @@ Safety rules that are never optional:
 catdroid spawn --alias hunt1 --target-sdk 35 --json
 # optional manifest morphing & composable permissions:
 catdroid spawn --alias hunt1 --perm-preset network,contacts --perm CAMERA --grant \
-  --queries-pkg com.target.app --queries-action android.intent.action.VIEW --json
+  --queries-pkg com.target.app --queries-action android.intent.action.VIEW \
+  --probe-launch-mode singleTask --probe-task-affinity com.target.app \
+  --sink-read-perm com.target.permission.READ_BAIT --json
 # install any standalone target/PoC APK with auto-confirm & conflict recovery:
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
 ```
@@ -78,12 +80,19 @@ catdroid vis packages --filter com.target --json       # what the sandbox can se
 catdroid vis package com.target.app --json             # exported components, perms, flags
 catdroid vis resolve --kind activity --action android.intent.action.VIEW \
   --data-uri https://example.com --json                    # who does the target resolve to?
-catdroid surface com.target.app --json                 # dumpsys + sandbox visibility diff
+catdroid vis deeplinks com.target.app --limit 25 --json    # synthesize + resolve exported deep links
+catdroid surface com.target.app --json                 # dumpsys + manifest + sandbox visibility diff
 catdroid fs /data/data/com.target.app --list-dir --json
 ```
 
 `surface` is the fastest way to find **exported components with no permission** and
-**components visible to a zero-permission app**.
+**components visible to a zero-permission app**. It is manifest-enriched: a pure-Python AXML
+parser adds intent filters, attributes, permissions, and FileProvider paths even when
+`dumpsys` output is sparse.
+
+Add `--launch` to `vis deeplinks` to start each resolvable URI through the trampoline. Add
+`--user <id>` to any session-scoped command (or use `catdroid devices --users`) to target a
+work profile; state is scoped per user so the same alias can coexist across users.
 
 ### 3. Probe the component / kernel boundary
 
@@ -101,6 +110,7 @@ catdroid broadcast listen --action com.target.ACTION --duration-ms 8000 --json
 catdroid provider query content://com.target.provider/secret --limit 5 --json
 catdroid provider call content://com.target.provider --method getSecret --json
 catdroid provider read content://com.target.provider/files/secret.txt --json
+catdroid provider audit content://com.target.provider --check-write --json   # read/write boundary map
 
 # Services + Messenger
 catdroid service bind --action com.target.ACTION --json
@@ -160,8 +170,32 @@ catdroid bait provider --column _id --column name \
   --text "bait payload" --mime-type text/plain --json    # exported sink provider
 catdroid bait activity --result-code -1 --action x.RESULT --extra token=s:ok --json
 catdroid sink events --limit 50 --json                    # what the target sent us
+catdroid sink pending-intents --json                      # PendingIntents captured by the sink
+catdroid sink fire-pi pi_001 --action com.target.ACTION --json  # fire one back with a fill-in Intent
 catdroid despawn --alias hunt1 --json                     # cleanup
 ```
+
+### 6. Campaigns and evidence
+
+Scale single probes into bounded, reviewable campaigns:
+
+```bash
+# Sweep every exported component with a hard probe budget
+catdroid sweep com.target.app --limit 30 --kinds activities,providers --json
+catdroid sweep com.target.app --active --launch-activities --include-protected --json
+
+# Compare two personas, devices, packages, or Android users
+catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --json
+catdroid diff com.target.app --left-user 0 --right-user 10 --mode sweep --json
+catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode op --op env --json
+
+# Export defensive evidence
+catdroid report --target com.target.app --out catdroid-evidence --include-sweep --json
+```
+
+`report` always writes `evidence.json` and `report.md`; a section that cannot be collected is
+recorded as `ok: false` instead of aborting the report. Campaigns are additive: active probes
+and handle clean-up behave exactly as they do for their single-command equivalents.
 
 ## Reading results
 
@@ -227,6 +261,9 @@ Escalation heuristics:
 | `parcelable:uri:...` | `Uri` | `parcelable:uri:content://x/y` |
 | `parcelable:component:pkg/cls` | `ComponentName` | `parcelable:component:com.x/.Y` |
 | `parcelable:user_handle:0` | `UserHandle` | `parcelable:user_handle:0` |
+| `parcelable:clip_data:{...}` | `ClipData` | `parcelable:clip_data:{"label":"x","texts":["t"]}` |
+| `parcelable:pending_intent:pi_001` | captured `PendingIntent` | `parcelable:pending_intent:pi_001` |
+| `parcelable:pfd:{...}` | `ParcelFileDescriptor` | `parcelable:pfd:{"mode":"pipe_read","text":"hi"}` |
 | `parcel_blob:[...]` | nested sub-Parcel ops | `parcel_blob:[{"t":"i32","v":1}]` |
 
 `--reply` takes an ordered list of codec types (`s`, `i32`, `i64`, `z`, `b64`, `ia`, `bundle`,
@@ -243,17 +280,55 @@ catdroid mcp        # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Twelve token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
+Thirteen token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
 returned as JSON, never raised, and large payloads are trimmed with `_truncated: true`):
 
-`catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn`), `catdroid_perm`,
-`catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
-`catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
-`catdroid_dex_run`.
+`catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn` / `ui_confirm`),
+`catdroid_perm`, `catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`,
+`catdroid_provider`, `catdroid_service`, `catdroid_binder`, `catdroid_socket`,
+`catdroid_sink_bait`, `catdroid_dex_run`, and `catdroid_campaign`.
+
+`catdroid_campaign` actions:
+
+- `sweep` — bounded exported-component sweep (`target_pkg`, `kinds`, `limit`, `active`,
+  `launch_activities`, `include_protected`).
+- `diff` — compare two sessions (`left_*`/`right_*` alias/serial/pkg/user) with
+  `diff_mode=surface|sweep|op`.
+- `deeplinks` — resolve and optionally launch exported deep links.
+- `provider_audit` — map a provider's read/write boundary (`authority_or_uri`, `paths`,
+  `check_write`).
+- `batch` — run 1–25 `{op, params}` items sequentially on one keep-alive connection;
+  `stop_on_error` halts after the first `ok: false` item.
+- `report` — write `evidence.json` + `report.md` into `out_dir`.
+
+Three read-only resources give cheap orientation without a tool call:
+`catdroid://devices` (devices + probes), `catdroid://presets` (permission presets/AppOps),
+and `catdroid://probes` (local probe state file). Because `AgentClient` keeps the NDJSON
+connection alive and caches the ADB forward, chained probes and `batch` avoid reconnect
+cost per operation.
 
 The usual agent loop is:
 `catdroid_devices` → `catdroid_spawn` → (`catdroid_perm`) → `catdroid_recon(mode="surface")` →
 component tools → `catdroid_dex_run` → `catdroid_spawn(action="despawn")`.
+For multi-step work use `catdroid_campaign(action="batch")` to keep one session; for triage
+use `sweep` → `diff` → `report`.
+
+## Host internals (for extending CatDroid)
+
+The Python host is modular so CLI, SDK, and MCP stay in sync:
+
+- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_recon`, `_ipc`,
+  `_lowlevel`, `_perm`, `_campaign`) composed by `CatDroidSession`.
+- `catdroid/cli/cmd_*.py` — Typer command groups; `_common.py` holds option aliases and
+  error/JSON handling.
+- `catdroid/mcp/tools_*.py` — MCP tools; `_core.py` holds the server, `_guard`, and session
+  factory; `server.py` re-exports SDK names so `monkeypatch("catdroid.mcp.server.<name>")`
+  works.
+- `catdroid/campaign/` — `sweeper.py`, `diff.py`, and `report.py`.
+- `ParcelCodec` lives in `catdroid/protocol/`; AXML synthesis/parsing in `catdroid/spawn/`.
+
+`AgentClient` keeps the NDJSON connection open and reuses a cached `adb forward` per probe,
+which is why sweep/diff/batch stay fast even across dozens of ops.
 
 ## Limitations
 

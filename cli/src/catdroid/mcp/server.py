@@ -8,10 +8,12 @@ Design rules:
 * **Never crash.** Every tool wraps the SDK call and converts exceptions into the canonical
   ``format_tool_error`` JSON payload (``ok: false``) instead of raising.
 * **Never flood context.** Every result passes through :func:`truncate_for_llm` first.
-* **Orthogonal tools.** Twelve high-cohesion tools map 1:1 onto CatDroid modules.
+* **Orthogonal tools.** Thirteen high-cohesion tools map 1:1 onto CatDroid modules, plus three
+  read-only MCP resources for cheap state inspection.
 
 The tools live in ``tools_core`` (devices/spawn/perm/recon), ``tools_ipc`` (activity/broadcast/
-provider/service/sink_bait), and ``tools_lowlevel`` (binder/socket/dex_run); shared plumbing
+provider/service/sink_bait), ``tools_lowlevel`` (binder/socket/dex_run), and ``tools_campaign``
+(campaign/audit plus the ``catdroid://devices|presets|probes`` resources); shared plumbing
 lives in ``_core``. This module is the facade: importing it registers every tool, and it
 re-exports the SDK-facing names the tools resolve dynamically so monkeypatching
 ``catdroid.mcp.server.<name>`` keeps working.
@@ -29,6 +31,12 @@ from catdroid.mcp._core import (  # noqa: F401 - facade re-exports
     _parcel_args,
     _session,
     mcp_server,
+)
+from catdroid.mcp.tools_campaign import (  # noqa: F401 - importing registers the tool/resources
+    catdroid_campaign,
+    resource_devices,
+    resource_presets,
+    resource_probes,
 )
 from catdroid.mcp.tools_core import (  # noqa: F401 - importing registers the tools
     catdroid_devices,
@@ -73,6 +81,7 @@ __all__ = [
     "catdroid_activity",
     "catdroid_binder",
     "catdroid_broadcast",
+    "catdroid_campaign",
     "catdroid_devices",
     "catdroid_dex_run",
     "catdroid_perm",
@@ -92,6 +101,9 @@ __all__ = [
     "parse_meta_data_spec",
     "parse_parcel_arg",
     "resolve_permissions",
+    "resource_devices",
+    "resource_presets",
+    "resource_probes",
     "run_stdio_server",
 ]
 

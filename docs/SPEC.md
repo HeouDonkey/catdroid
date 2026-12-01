@@ -75,10 +75,46 @@ CatDroid focuses strictly on **device-side sandbox execution + host-side observa
      ```
    - `ok: false` is strictly for tool/protocol/argument errors; target `SecurityException` or crashes return `ok: true` with structured `outcome` and extracted `missing_permission`, keeping `--json` exit code `0` for AI agents.
    - Process `epoch` scopes `HandleRegistry` Binder/ServiceConnection handles across restarts (`ERR_STALE_HANDLE`).
+4. **Keep-Alive Transport & ADB Forward Cache**: `AgentClient` holds the NDJSON TCP connection open across requests and reuses one cached `adb forward` per probe/alias, so surface sweeps, diffs, and `catdroid_campaign(action="batch")` pay the handshake cost once instead of per operation.
 
 ---
 
-## 5. v0.1 Milestone Roadmap (M1–M4)
+## 5. Host Modularity, Campaigns & Agent Surface
+
+### 5.1 Modular host layout
+
+The Python host is split into cohesive modules that compose into `CatDroidSession`:
+
+- `catdroid/sdk/_base.py`, `_lifecycle.py`, `_recon.py`, `_ipc.py`, `_lowlevel.py`, `_perm.py`, and `_campaign.py` — session mixins.
+- `catdroid/cli/cmd_recon.py`, `cmd_ipc.py`, `cmd_m3.py`, `cmd_perm.py`, and `cmd_campaign.py` — Typer command groups.
+- `catdroid/mcp/_core.py`, `tools_core.py`, `tools_ipc.py`, `tools_lowlevel.py`, and `tools_campaign.py` — MCP tools, with SDK names re-exported through `catdroid.mcp.server` so monkeypatching keeps working.
+- `catdroid/campaign/` — bounded sweeper, cross-session diff, and evidence report renderer.
+
+### 5.2 Manifest analysis and morphing
+
+- A pure-Python AXML **parser** reads components, attributes, intent filters, permissions, and FileProvider `meta-data` paths on the host; `catdroid surface` merges that manifest view with `dumpsys` and sandbox visibility.
+- Manifest morph extensions cover `--probe-task-affinity`, `--probe-launch-mode`, `--sink-read-perm`, and `--sink-write-perm` (plus filters, queries, authorities, and meta-data).
+- Guarded `catdroid ui confirm` / `catdroid_spawn(action="ui_confirm")` auto-taps safe install and permission dialogs and aborts on credentialed prompts.
+
+### 5.3 Deep links, providers, PendingIntents, multi-user
+
+- `catdroid vis deeplinks <pkg>` synthesizes sample VIEW URIs from manifest filters and the resolver table, resolves them from the sandbox, and optionally launches them.
+- `catdroid provider audit <authority|uri>` probes read/call/write boundaries with safe `/catdroid_probe` paths instead of destructive mutations.
+- The sink captures PendingIntents (`catdroid sink pending-intents`) and can fire them back with fill-in Intents (`catdroid sink fire-pi`).
+- `--user <id>` threads the Android user id through ADB commands, state records, spawn/despawn, and sessions; `catdroid devices --users` lists work profiles.
+- `ParcelCodec` extends typed shorthands with `parcelable:clip_data`, `parcelable:pending_intent`, and `parcelable:pfd`.
+
+### 5.4 Campaigns, MCP tools, and resources
+
+- `catdroid sweep <pkg>` probes exported activities/services/receivers/providers within `--limit`, with `--active`, `--launch-activities`, and `--include-protected` controls.
+- `catdroid diff <pkg>` compares `surface`, bounded `sweep`, or one replayed `op` across two aliases, devices, packages, or Android users.
+- `catdroid report` writes `evidence.json` + `report.md` from env/surface/sink/sweep sections; a single unavailable section is captured as `ok: false` rather than losing the report.
+- The MCP server exposes thirteen tools. The thirteenth, `catdroid_campaign`, covers `sweep`, `diff`, `deeplinks`, `provider_audit`, `batch` (1–25 ops over one keep-alive connection with `stop_on_error`), and `report`.
+- Three read-only MCP resources — `catdroid://devices`, `catdroid://presets`, `catdroid://probes` — return JSON for cheap agent orientation without consuming a tool call.
+
+---
+
+## 6. v0.1 Milestone Roadmap (M1–M4)
 
 All four v0.1 milestones are complete; the current release is **v0.1.0**.
 
@@ -86,7 +122,7 @@ All four v0.1 milestones are complete; the current release is **v0.1.0**.
 - **M2 (done)**: 4-component IPC (`TrampolineActivity` 2-phase BAL bypass + `for_result` + `auto_read_uri`, `broadcast` ordered/dynamic listen with `RECEIVER_EXPORTED`, `provider` `UnstableClient`, `service` start/bind/Messenger) + passive `sink` ring buffer + active `bait` (`ProbeProvider`/`ProbeActivity`).
 - **M3 (done)**: Pure-Java `HiddenApiBypass` + `ServiceManager` + declarative `Parcel` (`binder transact` with common `Parcelable`s & shared `HandleRegistry`) + `LocalSocket` UNIX/abstract socket probing + in-memory `dex run` (`javac + d8` -> `InMemoryDexClassLoader`, dual `(Context, JSONObject)` and `ProbeContext` entrypoints).
 - **M4 (done)**: Release polish — stable Python SDK (`CatDroidSession`, `ManifestSpec`, typed errors, `dex_run_java`, `install_timeout`), thin stdio MCP server (`catdroid mcp`, token-budgeted tools with `truncate_for_llm`), agent `SKILL.md`, README/LICENSE/examples, and an automated regression suite (`cli/tests/`).
-- **v0.1.x+ enhancements**: Standalone `catdroid install`, guarded `uiautomator` auto-confirm for install and runtime permission dialogs, conflict reinstall recovery, composable permission presets & AppOps mapping, `catdroid perm` (`presets`/`status`/`grant`/`revoke`/`set`/`request`), and 12th MCP tool `catdroid_perm`.
+- **v0.1.x+ enhancements**: Standalone `catdroid install`, guarded `uiautomator` auto-confirm for install and runtime permission dialogs, conflict reinstall recovery, composable permission presets & AppOps mapping, `catdroid perm` (`presets`/`status`/`grant`/`revoke`/`set`/`request`), 12th MCP tool `catdroid_perm`, keep-alive NDJSON transport with cached ADB forwards, pure-Python AXML manifest/FileProvider parsing and manifest-enriched `surface`, `catdroid_spawn(action="ui_confirm")`, PendingIntent capture (`sink pending-intents`/`sink fire-pi`), manifest morph extensions (`--probe-task-affinity`/`--probe-launch-mode`/`--sink-read-perm`/`--sink-write-perm`), deep-link audit (`vis deeplinks`), ContentProvider audit (`provider audit`), `ParcelCodec` `clip_data`/`pending_intent`/`pfd`, multi-user `--user`/`devices --users`, campaigns (`sweep`/`diff`/`report`), and the 13th MCP tool `catdroid_campaign` with `catdroid://devices`, `catdroid://presets`, and `catdroid://probes` resources.
 
 Post-0.1 candidates (not in scope): vendor-ART hidden-API fallbacks, richer `Parcelable`
-coverage, and MCP resources/prompts around captured evidence.
+coverage, and MCP prompts/templates around captured evidence.

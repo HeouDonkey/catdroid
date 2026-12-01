@@ -36,6 +36,7 @@ EXPECTED_TOOLS = {
     "catdroid_socket",
     "catdroid_sink_bait",
     "catdroid_dex_run",
+    "catdroid_campaign",
 }
 
 
@@ -126,9 +127,9 @@ def registered_tools() -> dict[str, Any]:
     return {tool.name: tool for tool in tools}
 
 
-def test_registers_exactly_twelve_tools(registered_tools: dict[str, Any]) -> None:
+def test_registers_exactly_thirteen_tools(registered_tools: dict[str, Any]) -> None:
     assert set(registered_tools) == EXPECTED_TOOLS
-    assert len(registered_tools) == 12
+    assert len(registered_tools) == 13
 
 
 def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any]) -> None:
@@ -168,6 +169,7 @@ def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any
     assert {"code", "file", "dex_file", "class_name", "args"} <= set(
         props_of("catdroid_dex_run")
     )
+    assert {"action", "target_pkg", "ops", "out_dir"} <= set(props_of("catdroid_campaign"))
     required = set(_schema(registered_tools["catdroid_recon"]).get("required", []))
     assert "mode" in required
 

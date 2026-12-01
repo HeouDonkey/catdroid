@@ -30,6 +30,10 @@ mcp_server = _MCPServer(
         "Typical loop: catdroid_devices -> catdroid_spawn -> catdroid_perm (optional) -> "
         "catdroid_recon(surface) -> catdroid_activity/broadcast/provider/service/binder/socket/"
         "sink_bait -> catdroid_dex_run -> catdroid_spawn(action='despawn'). "
+        "catdroid_campaign runs bounded campaigns: sweep, diff, deeplinks, provider_audit, "
+        "batch (up to 25 sequential ops on one keep-alive connection), and report "
+        "(evidence.json + report.md). Read-only MCP resources expose catdroid://devices, "
+        "catdroid://presets, and catdroid://probes for cheap state inspection. "
         "Interpreting results: ok=false means a tool/protocol error; ok=true with "
         "outcome in {allowed, denied, target_exception, target_died, timeout, not_found} "
         "is a probe result."
@@ -62,11 +66,24 @@ def _session(
     pkg: str | None = None,
     *,
     timeout_s: float = 10.0,
+    user_id: int | None = None,
 ) -> CatDroidSession:
-    """Build a probe session; ``CatDroidSession`` is resolved through the facade for monkeypatching."""
+    """Build a probe session; ``CatDroidSession`` is resolved through the facade for monkeypatching.
+
+    ``user_id`` is forwarded only when set so older test doubles that predate multi-user
+    support keep accepting the call unchanged.
+    """
     import catdroid.mcp.server as _srv_mod
 
-    return _srv_mod.CatDroidSession(serial=serial, pkg=pkg, alias=alias, timeout_s=timeout_s)
+    kwargs: dict[str, Any] = {
+        "serial": serial,
+        "pkg": pkg,
+        "alias": alias,
+        "timeout_s": timeout_s,
+    }
+    if user_id is not None:
+        kwargs["user_id"] = user_id
+    return _srv_mod.CatDroidSession(**kwargs)
 
 
 def _intent_spec(
