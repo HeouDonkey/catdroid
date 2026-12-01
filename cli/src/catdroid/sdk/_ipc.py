@@ -2,7 +2,100 @@
 
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import Any, Callable
+
+DEFAULT_AUDIT_PATHS: tuple[str, ...] = ("", "test", "../", "..%2F")
+
+_MISSING_PERM_RE = re.compile(
+    r"(?:requires|Requires permission|denial[^\n]*?permission)\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)"
+)
+
+
+def normalize_content_uri(authority_or_uri: str) -> str:
+    """Reduce ``authority``, ``content://authority/...,`` to the bare ``content://authority`` base."""
+    raw = (authority_or_uri or "").strip()
+    if not raw:
+        raise ValueError("authority_or_uri must not be empty")
+    if "://" in raw:
+        scheme, _, rest = raw.partition("://")
+        if scheme.lower() != "content":
+            raise ValueError(f"Unsupported provider URI scheme {scheme!r}; expected content://")
+    else:
+        rest = raw
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+    if not authority:
+        raise ValueError(f"Could not derive a provider authority from {authority_or_uri!r}")
+    return f"content://{authority}"
+
+
+def join_content_uri(base_uri: str, path: str) -> str:
+    path = (path or "").lstrip("/")
+    return f"{base_uri.rstrip('/')}/{path}" if path else base_uri
+
+
+def _compact_error(res: dict[str, Any]) -> dict[str, Any] | None:
+    err = res.get("error") if isinstance(res, dict) else None
+    if not isinstance(err, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("code", "type", "message", "missing_permission"):
+        if err.get(key) not in (None, ""):
+            out[key] = err[key]
+    return out
+
+
+def _missing_permissions(res: dict[str, Any] | None) -> list[str]:
+    if not isinstance(res, dict) or res.get("outcome") == "allowed":
+        return []
+    err = res.get("error")
+    found: list[str] = []
+    if isinstance(err, dict):
+        if err.get("missing_permission"):
+            found.append(str(err["missing_permission"]))
+        match = _MISSING_PERM_RE.search(str(err.get("message") or ""))
+        if match:
+            found.append(match.group(1))
+    return list(dict.fromkeys(found))
+
+
+def _safe_call(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:  # transport/protocol failures are recorded, not fatal to the audit
+        return {"ok": False, "outcome": "error", "error": {"code": "ERR_AUDIT_CALL", "message": str(exc)}}
+
+
+def _audit_vector(
+    uri: str,
+    path: str,
+    kind: str,
+    **probes: dict[str, Any] | None,
+) -> dict[str, Any]:
+    outcomes: dict[str, str | None] = {}
+    missing: list[str] = []
+    errors: dict[str, Any] = {}
+    accessible = False
+    for op, res in probes.items():
+        if not isinstance(res, dict):
+            continue
+        outcome = res.get("outcome")
+        outcomes[f"{op}_outcome"] = outcome
+        if outcome == "allowed":
+            accessible = True
+        missing.extend(_missing_permissions(res))
+        compact = _compact_error(res)
+        if compact:
+            errors[op] = compact
+    return {
+        "uri": uri,
+        "path": path,
+        "kind": kind,
+        **outcomes,
+        "accessible": accessible,
+        "missing_permissions": list(dict.fromkeys(missing)),
+        "errors": errors,
+    }
 
 
 class _IpcMixin:
@@ -287,6 +380,70 @@ class _IpcMixin:
             params["text"] = text or ""
         return self._call("provider.write", params, observe=observe, observe_pkg=observe_pkg)
 
+    def provider_audit(
+        self,
+        authority_or_uri: str,
+        *,
+        paths: list[str] | None = None,
+        check_write: bool = False,
+        observe: bool = False,
+        observe_pkg: str | None = None,
+    ) -> dict[str, Any]:
+        """Probe a provider's read/write boundary with safe, non-destructive requests.
+
+        For every probe path it runs ``provider.query`` + ``provider.read`` and summarizes which
+        vectors were accessible, which were denied, and which permissions were reported missing.
+        With ``check_write`` it additionally attempts a benign ``call()`` and a write to a
+        ``/catdroid_probe`` path.
+        """
+        base_uri = normalize_content_uri(authority_or_uri)
+        probe_paths = [str(p) for p in paths] if paths else list(DEFAULT_AUDIT_PATHS)
+        vectors: list[dict[str, Any]] = []
+        accessible: set[str] = set()
+        for probe_path in probe_paths:
+            uri = join_content_uri(base_uri, probe_path)
+            query = _safe_call(
+                self.provider_query, uri, limit=1, observe=observe, observe_pkg=observe_pkg
+            )
+            read = _safe_call(
+                self.provider_read, uri, max_bytes=4096, observe=observe, observe_pkg=observe_pkg
+            )
+            vector = _audit_vector(uri, probe_path, "read", query=query, read=read)
+            if vector["accessible"]:
+                accessible.add(uri)
+            vectors.append(vector)
+        if check_write:
+            call_uri = base_uri
+            call = _safe_call(
+                self.provider_call, call_uri, "catdroid_ping", observe=observe, observe_pkg=observe_pkg
+            )
+            vector = _audit_vector(call_uri, "", "call", call=call)
+            if vector["accessible"]:
+                accessible.add(f"{call_uri}#call")
+            vectors.append(vector)
+            write_uri = join_content_uri(base_uri, "catdroid_probe")
+            write = _safe_call(
+                self.provider_write, write_uri, text="probe", observe=observe, observe_pkg=observe_pkg
+            )
+            vector = _audit_vector(write_uri, "catdroid_probe", "write", write=write)
+            if vector["accessible"]:
+                accessible.add(write_uri)
+            vectors.append(vector)
+        data: dict[str, Any] = {
+            "base_uri": base_uri,
+            "check_write": bool(check_write),
+            "total_checks": len(vectors),
+            "accessible_count": len(accessible),
+            "vectors": vectors,
+        }
+        return {
+            "ok": True,
+            "outcome": "allowed",
+            "serial": self.serial,
+            "data": data,
+            "error": None,
+        }
+
     # ------------------------------------------------------------------
     # Service
     # ------------------------------------------------------------------
@@ -406,6 +563,29 @@ class _IpcMixin:
 
     def sink_clear(self, *, observe: bool = False) -> dict[str, Any]:
         return self._call("sink.clear", {}, observe=observe)
+
+    def sink_pending_intents(self, *, observe: bool = False) -> dict[str, Any]:
+        """List the PendingIntents the probe components captured (via Intent extras) this epoch."""
+        return self._call("sink.pending_intents", {}, observe=observe)
+
+    def sink_fire_pending_intent(
+        self,
+        pi_id: str,
+        *,
+        code: int = 0,
+        fill_in_intent: dict[str, Any] | None = None,
+        observe: bool = False,
+        observe_pkg: str | None = None,
+    ) -> dict[str, Any]:
+        """Fire a captured PendingIntent (``pi_NNN``) from the probe, optionally merging a fill-in Intent."""
+        if not pi_id:
+            raise ValueError("sink_fire_pending_intent requires a pi_id")
+        params: dict[str, Any] = {"pi_id": pi_id, "code": int(code)}
+        if fill_in_intent:
+            params["fill_in_intent"] = fill_in_intent
+        return self._call(
+            "sink.fire_pending_intent", params, observe=observe, observe_pkg=observe_pkg
+        )
 
     # ------------------------------------------------------------------
     # Bait

@@ -30,6 +30,7 @@ public final class ProbeActivity extends Activity {
         boolean autoRead = reply == null || reply.autoReadUri;
         Intent incoming = getIntent();
         if (incoming != null) {
+            store.captureIntentPendingIntents(incoming, TAG_COMPONENT);
             SinkStore.setUri(event, incoming.getData());
             try {
                 SinkStore.setIntent(event, TypedValueCodec.serializeIntent(

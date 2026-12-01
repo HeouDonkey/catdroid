@@ -47,6 +47,7 @@ public final class ProbeService extends Service {
             store = AgentRuntime.ensureStarted(this).getSinkStore();
         }
         JSONObject event = store.record(TAG_COMPONENT, "onStartCommand");
+        store.captureIntentPendingIntents(intent, TAG_COMPONENT);
         JSONObject args = new JSONObject();
         try {
             args.put("start_id", startId);
@@ -65,6 +66,7 @@ public final class ProbeService extends Service {
             store = AgentRuntime.ensureStarted(this).getSinkStore();
         }
         JSONObject event = store.record(TAG_COMPONENT, "onBind");
+        store.captureIntentPendingIntents(intent, TAG_COMPONENT);
         try {
             SinkStore.setIntent(event, intent != null
                     ? TypedValueCodec.serializeIntent(intent, this, false, 0) : null);
@@ -95,6 +97,7 @@ public final class ProbeService extends Service {
                 store = AgentRuntime.get().getSinkStore();
             }
             JSONObject event = store.record(TAG_COMPONENT, "msg");
+            store.captureBundlePendingIntents(msg.getData(), TAG_COMPONENT + "#msg");
             JSONObject args = new JSONObject();
             try {
                 args.put("what", msg.what);

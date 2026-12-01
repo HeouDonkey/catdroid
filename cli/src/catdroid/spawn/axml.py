@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-from catdroid.spawn.manifest_spec import DataSpec, IntentFilterSpec, ManifestSpec
+from catdroid.spawn.manifest_spec import LAUNCH_MODE_CODES, DataSpec, IntentFilterSpec, ManifestSpec
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 ANDROID_PREFIX = "android"
@@ -257,19 +257,18 @@ def build_manifest_tree(spec: ManifestSpec) -> Element:
     )
 
     # 2. Passive/Active sink ProbeProvider
-    app_children.append(
-        Element(
-            "provider",
-            [
-                _android_str("name", "dev.catdroid.agent.sink.ProbeProvider"),
-                _android_str("authorities", spec.effective_sink_authority),
-                _android_bool("exported", spec.sink_exported),
-                _android_bool("enabled", True),
-                _android_bool("grantUriPermissions", spec.sink_grant_uri_permissions),
-            ],
-            [],
-        )
-    )
+    provider_attrs = [
+        _android_str("name", "dev.catdroid.agent.sink.ProbeProvider"),
+        _android_str("authorities", spec.effective_sink_authority),
+        _android_bool("exported", spec.sink_exported),
+        _android_bool("enabled", True),
+        _android_bool("grantUriPermissions", spec.sink_grant_uri_permissions),
+    ]
+    if spec.sink_read_permission:
+        provider_attrs.append(_android_str("readPermission", spec.sink_read_permission))
+    if spec.sink_write_permission:
+        provider_attrs.append(_android_str("writePermission", spec.sink_write_permission))
+    app_children.append(Element("provider", provider_attrs, []))
 
     # 3. Foreground BAL-bypass TrampolineActivity (NO screenOrientation!)
     app_children.append(
@@ -292,21 +291,22 @@ def build_manifest_tree(spec: ManifestSpec) -> Element:
     # 4. Sink ProbeActivity (exported=true whenever intent-filters exist or by default)
     probe_act_exported = True
     probe_act_children = [_build_intent_filter_element(f) for f in spec.activity_filters]
-    app_children.append(
-        Element(
-            "activity",
-            [
-                _android_str("name", "dev.catdroid.agent.sink.ProbeActivity"),
-                _android_ref("theme", THEME_TRANSLUCENT_NO_TITLE_BAR),
-                _android_bool("exported", probe_act_exported),
-                _android_bool("excludeFromRecents", True),
-                # noHistory must stay false: a noHistory activity that finishes from onCreate is
-                # torn down before it can hand its setResult() data back to the caller.
-                _android_bool("noHistory", False),
-            ],
-            probe_act_children,
+    probe_act_attrs = [
+        _android_str("name", "dev.catdroid.agent.sink.ProbeActivity"),
+        _android_ref("theme", THEME_TRANSLUCENT_NO_TITLE_BAR),
+        _android_bool("exported", probe_act_exported),
+        _android_bool("excludeFromRecents", True),
+        # noHistory must stay false: a noHistory activity that finishes from onCreate is
+        # torn down before it can hand its setResult() data back to the caller.
+        _android_bool("noHistory", False),
+    ]
+    if spec.probe_activity_task_affinity is not None:
+        probe_act_attrs.append(_android_str("taskAffinity", spec.probe_activity_task_affinity))
+    if spec.probe_activity_launch_mode is not None:
+        probe_act_attrs.append(
+            _android_int("launchMode", LAUNCH_MODE_CODES[spec.probe_activity_launch_mode])
         )
-    )
+    app_children.append(Element("activity", probe_act_attrs, probe_act_children))
 
     # 5. Sink ProbeReceiver
     probe_rcv_children = [_build_intent_filter_element(f) for f in spec.receiver_filters]

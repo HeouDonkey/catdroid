@@ -2,8 +2,169 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
+
+VIEW_ACTION = "android.intent.action.VIEW"
+SAMPLE_TOKEN = "catdroid"
+DEFAULT_DEEPLINK_LIMIT = 25
+
+_DUMPSYS_PATH_TYPES = {
+    "LITERAL": "path",
+    "PREFIX": "path_prefix",
+    "PATTERN": "path_pattern",
+    "ADVANCED": "path_advanced_pattern",
+    "SUFFIX": "path_suffix",
+}
+_PATTERN_MATCHER_RE = re.compile(r"PatternMatcher\s*\{\s*([A-Z_]+)\s*[:\s]\s*(.*?)\s*\}", re.S)
+_QUOTED_AUTHORITY_RE = re.compile(r'^"([^"]+)"(?:\s*:\s*(-?\d+))?')
+_TRAILING_PORT_RE = re.compile(r'^(.*?)\s*:\s*(-?\d+)\s*$')
+
+
+def _unquote_dumpsys(raw: str) -> str:
+    raw = (raw or "").strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return raw[1:-1]
+    return raw
+
+
+def parse_dumpsys_path(raw: str) -> tuple[str, str]:
+    """Normalize a dumpsys ``Path:`` entry to ``(path_kind, value)``.
+
+    Handles ``"PatternMatcher{PREFIX: /secret}"`` and the older ``PatternMatcher{PREFIX "/secret"}``
+    spellings as well as bare paths.
+    """
+    text = _unquote_dumpsys(raw)
+    m = _PATTERN_MATCHER_RE.match(text)
+    if m:
+        kind = _DUMPSYS_PATH_TYPES.get(m.group(1).upper(), "path")
+        value = _unquote_dumpsys(m.group(2))
+        return kind, value
+    if ":" in text and text.split(":", 1)[0].upper() in _DUMPSYS_PATH_TYPES:
+        kind, value = text.split(":", 1)
+        return _DUMPSYS_PATH_TYPES[kind.upper()], _unquote_dumpsys(value)
+    return "path", text
+
+
+def parse_dumpsys_authority(raw: str) -> tuple[str, str]:
+    """Normalize a dumpsys ``Authority:`` entry (``"open": -1`` / ``open": -1``) to ``(host, port)``."""
+    text = _unquote_dumpsys(raw)
+    # dumpsys quotes the host and appends ": <port>"; the surface parser may have stripped only
+    # the leading quote, so match on whatever is left of the quoted-host form first.
+    m = _QUOTED_AUTHORITY_RE.match(text)
+    if m:
+        port = m.group(2) or ""
+        return m.group(1), "" if port in ("", "-1") else port
+    text = _unquote_dumpsys(text)
+    m = _TRAILING_PORT_RE.search(text)
+    if m:
+        return m.group(1).strip().strip('"'), "" if m.group(2) in ("", "-1") else m.group(2)
+    return text.strip().strip('"'), ""
+
+
+def sample_from_pattern(pattern: str) -> str:
+    """Turn a regex ``pathPattern`` into a concrete, harmless sample path."""
+    out = pattern
+    # Greedy/lazy dot wildcards and character classes collapse to a fixed token.
+    out = re.sub(r"\.[*+]\??", SAMPLE_TOKEN, out)
+    out = re.sub(r"\\[dwsDSW]", SAMPLE_TOKEN, out)
+    out = re.sub(r"\[[^\]]*\][*+?]?", SAMPLE_TOKEN, out)
+    # Remaining regex syntax is dropped; alternation keeps its first branch.
+    if "|" in out:
+        parts = [p for p in out.split("|") if p]
+        out = parts[0] if parts else out
+    out = re.sub(r"[\\^$.|?*+()\[\]{}]", "", out)
+    out = re.sub(rf"{SAMPLE_TOKEN}(?:/{SAMPLE_TOKEN})+", SAMPLE_TOKEN, out)
+    return out.strip()
+
+
+def _sample_path(row: dict[str, Any]) -> str:
+    """Derive a concrete path sample from a deeplink row's path keys (empty when unconstrained)."""
+    if row.get("path"):
+        return _ensure_leading_slash(str(row["path"]))
+    if row.get("path_prefix"):
+        prefix = _ensure_leading_slash(str(row["path_prefix"]))
+        return prefix.rstrip("/") + "/test"
+    if row.get("path_suffix"):
+        return "/catdroid" + str(row["path_suffix"])
+    for key in ("path_pattern", "path_advanced_pattern"):
+        if row.get(key):
+            sample = sample_from_pattern(str(row[key]))
+            return _ensure_leading_slash(sample) if sample else ""
+    return ""
+
+
+def _ensure_leading_slash(path: str) -> str:
+    return path if path.startswith("/") else "/" + path
+
+
+def _sample_from_row(scheme: str, host: str, port: str, row: dict[str, Any]) -> str | None:
+    scheme = (scheme or "").strip()
+    if not scheme:
+        return None
+    if row.get("ssp"):
+        return f"{scheme}:{row['ssp']}"
+    if row.get("ssp_prefix"):
+        return f"{scheme}:{str(row['ssp_prefix']).rstrip('/')}test"
+    if row.get("ssp_pattern"):
+        sample = sample_from_pattern(str(row["ssp_pattern"]))
+        return f"{scheme}:{sample}" if sample else None
+    authority = (host or "").strip()
+    if port and port not in ("-1",):
+        authority = f"{authority}:{port}" if authority else ""
+    if not authority:
+        return None
+    return f"{scheme}://{authority}{_sample_path(row)}"
+
+
+def synthesize_deeplink_uris(surface_data: dict[str, Any] | None, *, limit: int = DEFAULT_DEEPLINK_LIMIT) -> list[dict[str, str]]:
+    """Collect concrete sample URIs from ``deeplinks`` rows and dumpsys activity intent filters.
+
+    Returns an ordered, de-duplicated list of ``{uri, mime_type, component}`` candidates (bounded
+    by ``limit``) that can be probed with an ``android.intent.action.VIEW`` Intent.
+    """
+    cap = max(1, int(limit))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def push(uri: str | None, mime_type: str = "", component: str = "") -> None:
+        if not uri or uri in seen or len(out) >= cap:
+            return
+        seen.add(uri)
+        out.append({"uri": uri, "mime_type": mime_type or "", "component": component or ""})
+
+    for row in (surface_data or {}).get("deeplinks") or []:
+        if not isinstance(row, dict):
+            continue
+        push(
+            _sample_from_row(str(row.get("scheme") or ""), str(row.get("host") or ""), str(row.get("port") or ""), row),
+            str(row.get("mime_type") or ""),
+            str(row.get("component") or ""),
+        )
+
+    activities = ((surface_data or {}).get("resolver_components") or {}).get("activities") or []
+    for comp in activities:
+        component = str(comp.get("component") or "")
+        for flt in comp.get("intent_filters") or []:
+            actions = [str(a).strip('"') for a in flt.get("actions") or []]
+            if VIEW_ACTION not in actions:
+                continue
+            schemes = [ _unquote_dumpsys(str(s)) for s in flt.get("schemes") or []]
+            hosts: list[tuple[str, str]] = [parse_dumpsys_authority(str(a)) for a in flt.get("authorities") or []]
+            path_specs: list[tuple[str, str]] = [parse_dumpsys_path(str(p)) for p in flt.get("paths") or []]
+            mimes = [_unquote_dumpsys(str(m)) for m in flt.get("mime_types") or []]
+            if not hosts:
+                hosts = [("", "")]
+            if not path_specs:
+                path_specs = [("", "")]
+            for scheme in schemes:
+                for host, port in hosts:
+                    for kind, value in path_specs:
+                        row = {kind: value} if kind else {}
+                        for mime in mimes or [""]:
+                            push(_sample_from_row(scheme, host, port, row), mime, component)
+    return out
 
 
 class _ReconMixin:
@@ -121,5 +282,85 @@ class _ReconMixin:
             "probe_package": sandbox_probe_pkg,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "data": parsed,
+            "error": None,
+        }
+
+    def deeplink_probe(
+        self,
+        target_pkg: str,
+        *,
+        launch: bool = False,
+        limit: int = DEFAULT_DEEPLINK_LIMIT,
+        observe: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve (and optionally launch) concrete sample URIs for a package's exported deep links.
+
+        URI candidates come from the manifest ``deeplinks`` rows and the dumpsys activity resolver
+        table; each is probed with an ``android.intent.action.VIEW`` ``vis_resolve`` against the
+        target package, and with ``launch=True`` also started through the trampoline.
+        """
+        t0 = time.monotonic()
+        surface_res = self.surface(target_pkg, with_agent=True, with_manifest=True)
+        surface_data = surface_res.get("data") or {}
+        candidates = synthesize_deeplink_uris(surface_data, limit=limit)
+
+        results: list[dict[str, Any]] = []
+        for cand in candidates:
+            uri = cand["uri"]
+            entry: dict[str, Any] = {"uri": uri, "source_component": cand.get("component") or None}
+            try:
+                resolved = self.vis_resolve(
+                    kind="activity",
+                    action=VIEW_ACTION,
+                    data_uri=uri,
+                    mime_type=cand.get("mime_type") or "",
+                    target_pkg=target_pkg,
+                    observe=observe,
+                    observe_pkg=target_pkg,
+                )
+                matches = (resolved.get("data") or {}).get("matches") or []
+                entry["resolve_outcome"] = resolved.get("outcome")
+                entry["resolved"] = bool(matches)
+                entry["resolves_to"] = [
+                    {"component": m.get("name"), "exported": m.get("exported"), "launch_mode": m.get("launch_mode")}
+                    for m in matches
+                    if isinstance(m, dict)
+                ]
+                if resolved.get("error"):
+                    entry["resolve_error"] = resolved.get("error")
+            except Exception as exc:
+                entry["resolve_outcome"] = "error"
+                entry["resolved"] = False
+                entry["resolve_error"] = {"code": "ERR_DEEPLINK_RESOLVE", "message": str(exc)}
+            if launch:
+                try:
+                    launched = self.activity_start(
+                        {"action": VIEW_ACTION, "data_uri": uri, "package": target_pkg},
+                        mode="trampoline",
+                        observe=observe,
+                        observe_pkg=target_pkg,
+                    )
+                    entry["launch_outcome"] = launched.get("outcome")
+                    if launched.get("error"):
+                        entry["launch_error"] = launched.get("error")
+                except Exception as exc:
+                    entry["launch_outcome"] = "error"
+                    entry["launch_error"] = {"code": "ERR_DEEPLINK_LAUNCH", "message": str(exc)}
+            results.append(entry)
+
+        return {
+            "ok": True,
+            "outcome": "allowed" if surface_data.get("exists_on_device") else "not_found",
+            "serial": self.serial,
+            "target_pkg": target_pkg,
+            "count": len(results),
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "data": {
+                "target_pkg": target_pkg,
+                "uris_probed": [r["uri"] for r in results],
+                "launch": bool(launch),
+                "limit": int(limit),
+                "results": results,
+            },
             "error": None,
         }

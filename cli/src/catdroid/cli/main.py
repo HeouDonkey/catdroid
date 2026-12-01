@@ -202,6 +202,16 @@ def spawn(
     receiver_filter: list[str] = typer.Option([], "--receiver-filter", help="Inject <intent-filter> into ProbeReceiver"),
     service_filter: list[str] = typer.Option([], "--service-filter", help="Inject <intent-filter> into ProbeService"),
     authority: str | None = typer.Option(None, "--authority", help="Override ProbeProvider authority"),
+    probe_task_affinity: str | None = typer.Option(
+        None, "--probe-task-affinity", help="Override ProbeActivity taskAffinity (\"\" for none)"
+    ),
+    probe_launch_mode: str | None = typer.Option(
+        None,
+        "--probe-launch-mode",
+        help="ProbeActivity launchMode: standard | singleTop | singleTask | singleInstance",
+    ),
+    sink_read_perm: str | None = typer.Option(None, "--sink-read-perm", help="ProbeProvider android:readPermission"),
+    sink_write_perm: str | None = typer.Option(None, "--sink-write-perm", help="ProbeProvider android:writePermission"),
     fresh_key: bool = typer.Option(False, "--fresh-key", help="Sign with an ephemeral fresh RSA keypair"),
     install_timeout: float = typer.Option(
         35.0,
@@ -235,6 +245,10 @@ def spawn(
             receiver_filters=[parse_intent_filter_spec(f, default_category=False) for f in receiver_filter],
             service_filters=[parse_intent_filter_spec(f, default_category=False) for f in service_filter],
             sink_authority=authority,
+            probe_activity_task_affinity=probe_task_affinity,
+            probe_activity_launch_mode=probe_launch_mode,
+            sink_read_permission=sink_read_perm,
+            sink_write_permission=sink_write_perm,
         )
         session = CatDroidSession(serial=opts["serial"], pkg=spec.package_name, timeout_s=opts["timeout"])
         return session.spawn(

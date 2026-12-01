@@ -160,6 +160,9 @@ public final class TrampolineActivity extends Activity {
         if (requestCode != REQ_CODE) {
             return;
         }
+        if (runtime != null) {
+            runtime.getSinkStore().captureIntentPendingIntents(data, "TrampolineActivity.onActivityResult");
+        }
         if (launch != null) {
             JSONObject out = new JSONObject();
             try {

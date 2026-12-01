@@ -79,6 +79,7 @@ public final class BroadcastHandler {
             @Override
             public void onReceive(Context context, Intent result) {
                 delivered.set(true);
+                runtime.getSinkStore().captureIntentPendingIntents(result, "broadcast.send#result");
                 try {
                     captured.put("result_code", getResultCode());
                     String resultData = getResultData();
@@ -166,6 +167,7 @@ public final class BroadcastHandler {
                 if (stopped.get()) {
                     return;
                 }
+                runtime.getSinkStore().captureIntentPendingIntents(intent, "broadcast.listen");
                 JSONObject event = new JSONObject();
                 try {
                     event.put("action", intent.getAction() != null ? intent.getAction() : JSONObject.NULL);

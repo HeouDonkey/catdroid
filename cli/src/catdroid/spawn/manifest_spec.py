@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import re
+
 from pydantic import BaseModel, Field, field_validator
 
 from catdroid.spawn.permissions import expand_permission_tokens, normalize_permission_name
+
+LAUNCH_MODES: tuple[str, ...] = ("standard", "singleTop", "singleTask", "singleInstance")
+LAUNCH_MODE_CODES: dict[str, int] = {
+    "standard": 0,
+    "singleTop": 1,
+    "singleTask": 2,
+    "singleInstance": 3,
+}
 
 
 class DataSpec(BaseModel):
@@ -68,6 +78,11 @@ class ManifestSpec(BaseModel):
     sink_exported: bool = True
     sink_grant_uri_permissions: bool = True
 
+    probe_activity_task_affinity: str | None = None
+    probe_activity_launch_mode: str | None = None
+    sink_read_permission: str | None = None
+    sink_write_permission: str | None = None
+
     @field_validator("permissions")
     @classmethod
     def _normalize_permissions(cls, v: list[str]) -> list[str]:
@@ -79,6 +94,31 @@ class ManifestSpec(BaseModel):
                 seen.add(norm)
                 out.append(norm)
         return out
+
+    @field_validator("probe_activity_launch_mode")
+    @classmethod
+    def _validate_launch_mode(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        # Case/separator-insensitive: "SINGLE_TASK", "single-task" and "singleTask" all map to
+        # the canonical camelCase token Android expects.
+        key = re.sub(r"[_\-\s]", "", v).lower()
+        for mode in LAUNCH_MODES:
+            if mode.lower() == key:
+                return mode
+        raise ValueError(
+            f"Invalid launch mode {v!r}; expected one of {', '.join(LAUNCH_MODES)}"
+        )
+
+    @field_validator("sink_read_permission", "sink_write_permission")
+    @classmethod
+    def _normalize_sink_permissions(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        norm = normalize_permission_name(v)
+        if not norm:
+            raise ValueError("Sink provider permission must not be empty")
+        return norm
 
     @field_validator("package_name")
     @classmethod

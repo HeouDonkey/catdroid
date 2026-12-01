@@ -353,7 +353,9 @@ def catdroid_service(
     name="catdroid_sink_bait",
     description=(
         "Passive and active interception. sink_events/sink_clear read or clear the probe's "
-        "interception ring buffer. bait_provider configures the exported ProbeProvider route "
+        "interception ring buffer. sink_pending_intents lists the PendingIntents captured by the "
+        "probe's sink components; sink_fire_pending_intent fires one (pi_id) from the probe with an "
+        "optional code/fill_in_intent. bait_provider configures the exported ProbeProvider route "
         "(rows, file payload, MIME, delay, call reply); bait_activity configures the result "
         "Intent returned by ProbeActivity; bait_get/bait_clear inspect or reset the bait."
     ),
@@ -367,6 +369,9 @@ def catdroid_sink_bait(
     limit: int = 50,
     since_seq: int = 0,
     component: str = "",
+    pi_id: str = "",
+    request_code: int = 0,
+    fill_in_intent: dict[str, Any] | None = None,
     path: str = "*",
     display_name: str | None = None,
     size: int | None = None,
@@ -391,6 +396,12 @@ def catdroid_sink_bait(
         return session.sink_events(limit=limit, since_seq=since_seq, component=component)
     if op == "sink_clear":
         return session.sink_clear()
+    if op == "sink_pending_intents":
+        return session.sink_pending_intents()
+    if op == "sink_fire_pending_intent":
+        if not (pi_id or "").strip():
+            raise ValueError("sink_fire_pending_intent requires pi_id")
+        return session.sink_fire_pending_intent(pi_id.strip(), code=request_code, fill_in_intent=fill_in_intent)
     if op == "bait_provider":
         return session.bait_set_provider(
             path=path,
@@ -415,6 +426,6 @@ def catdroid_sink_bait(
     if op == "bait_clear":
         return session.bait_clear(target=target)
     raise ValueError(
-        "catdroid_sink_bait operation must be sink_events, sink_clear, bait_provider, "
-        "bait_activity, bait_get, or bait_clear"
+        "catdroid_sink_bait operation must be sink_events, sink_clear, sink_pending_intents, "
+        "sink_fire_pending_intent, bait_provider, bait_activity, bait_get, or bait_clear"
     )

@@ -179,6 +179,12 @@ public final class CommandRouter {
                     JSONObject data = SinkHandler.clearEvents(runtime);
                     return buildResult(id, true, "allowed", elapsedMs(startNs), data, null);
                 }
+                case "sink.pending_intents": {
+                    JSONObject data = SinkHandler.pendingIntents(runtime);
+                    return buildResult(id, true, "allowed", elapsedMs(startNs), data, null);
+                }
+                case "sink.fire_pending_intent":
+                    return fromOutcome(id, startNs, SinkHandler.firePendingIntent(runtime, params));
                 case "bait.set_provider": {
                     JSONObject data = SinkHandler.setProvider(runtime, params);
                     return buildResult(id, true, "allowed", elapsedMs(startNs), data, null);

@@ -107,6 +107,31 @@ def vis_resolve(
     _main._run_with_errors(_run, as_json=opts["json"], title=f"Resolve ({kind})")
 
 
+@vis_app.command("deeplinks")
+def vis_deeplinks(
+    ctx: typer.Context,
+    target_pkg: str = typer.Argument(..., help="Target package whose deep links to probe"),
+    launch: bool = typer.Option(False, "--launch", help="Also launch each resolvable URI through the trampoline"),
+    limit: int = typer.Option(25, "--limit", help="Maximum sample URIs to probe"),
+    serial: SerialOpt = None,
+    pkg: PkgOpt = None,
+    alias: AliasOpt = None,
+    observe: ObserveOpt = False,
+    json_out: JsonOpt = False,
+) -> None:
+    """Synthesize sample deep-link URIs for a package and resolve them from the sandbox."""
+    import catdroid.cli.main as _main
+
+    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+
+    def _run() -> dict[str, Any]:
+        return _main._session_from(opts).deeplink_probe(
+            target_pkg, launch=launch, limit=limit, observe=opts["observe"]
+        )
+
+    _main._run_with_errors(_run, as_json=opts["json"], title=f"Deep Links: {target_pkg}")
+
+
 @spike_app.command("hidden-api")
 def spike_hidden_api(
     ctx: typer.Context,

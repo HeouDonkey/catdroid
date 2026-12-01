@@ -1,7 +1,12 @@
 package dev.catdroid.agent.handlers;
 
+import android.app.PendingIntent;
+import android.content.Intent;
+
 import dev.catdroid.agent.AgentRuntime;
 import dev.catdroid.agent.sink.SinkStore;
+import dev.catdroid.agent.util.JsonUtil;
+import dev.catdroid.agent.util.TypedValueCodec;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -39,6 +44,54 @@ public final class SinkHandler {
         JSONObject data = new JSONObject();
         data.put("cleared", runtime.getSinkStore().clearEvents());
         return data;
+    }
+
+    /** Lists the PendingIntents captured by the probe components during this epoch. */
+    public static JSONObject pendingIntents(AgentRuntime runtime) throws JSONException {
+        SinkStore store = runtime.getSinkStore();
+        JSONArray entries = store.pendingIntentsJson();
+        JSONObject data = new JSONObject();
+        data.put("pending_intents", entries);
+        data.put("count", entries.length());
+        data.put("max_buffered", SinkStore.MAX_PENDING_INTENTS);
+        return data;
+    }
+
+    /** Fires a previously captured PendingIntent (optionally with a fill-in Intent) from the probe. */
+    public static Outcome firePendingIntent(AgentRuntime runtime, JSONObject params) throws JSONException {
+        String piId = params.optString("pi_id", "").trim();
+        if (piId.isEmpty()) {
+            throw new IllegalArgumentException("Missing required 'pi_id' parameter");
+        }
+        JSONObject data = new JSONObject();
+        data.put("pi_id", piId);
+        SinkStore.PendingIntentEntry entry = runtime.getSinkStore().getPendingIntent(piId);
+        if (entry == null) {
+            data.put("sent", false);
+            return new Outcome("not_found", data, JsonUtil.simpleError("ERR_STALE_HANDLE",
+                    "PendingIntent " + piId + " is unknown, evicted, or from a previous epoch"));
+        }
+        int code = params.optInt("code", 0);
+        JSONObject fillSpec = params.optJSONObject("fill_in_intent");
+        Intent fillIn = fillSpec != null
+                ? TypedValueCodec.buildIntent(runtime.getAppContext(), runtime.getHandleRegistry(), fillSpec)
+                : null;
+        data.put("code", code);
+        data.put("fill_in", fillSpec != null);
+        try {
+            entry.pendingIntent.send(runtime.getAppContext(), code, fillIn);
+            data.put("sent", true);
+            return Outcome.allowed(data);
+        } catch (PendingIntent.CanceledException e) {
+            data.put("sent", false);
+            return new Outcome("not_found", data, JsonUtil.errorObject(e));
+        } catch (SecurityException e) {
+            data.put("sent", false);
+            return new Outcome("denied", data, JsonUtil.errorObject(e));
+        } catch (Throwable t) {
+            data.put("sent", false);
+            return new Outcome("target_exception", data, JsonUtil.errorObject(t));
+        }
     }
 
     public static JSONObject setProvider(AgentRuntime runtime, JSONObject params) throws JSONException {

@@ -25,6 +25,7 @@ public final class ProbeReceiver extends BroadcastReceiver {
         if (intent == null) {
             return;
         }
+        store.captureIntentPendingIntents(intent, TAG_COMPONENT);
         SinkStore.setUri(event, intent.getData());
         try {
             SinkStore.setIntent(event, TypedValueCodec.serializeIntent(

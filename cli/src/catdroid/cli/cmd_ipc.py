@@ -284,6 +284,46 @@ def provider_query(
     _main._run_with_errors(_run, as_json=opts["json"], title="Provider Query")
 
 
+@provider_app.command("audit")
+def provider_audit(
+    ctx: typer.Context,
+    authority_or_uri: str = typer.Argument(..., help="Provider authority or content:// URI"),
+    path: list[str] = typer.Option([], "--path", help="Extra probe path (repeatable; default safe read-only set)"),
+    check_write: bool = typer.Option(False, "--check-write", help="Also probe benign call() and a /catdroid_probe write"),
+    serial: SerialOpt = None,
+    pkg: PkgOpt = None,
+    alias: AliasOpt = None,
+    observe: ObserveOpt = False,
+    observe_pkg: ObservePkgOpt = None,
+    timeout: TimeoutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Audit a ContentProvider's read/write boundary with safe, non-destructive probes."""
+    import catdroid.cli.main as _main
+
+    opts = _main._ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        return _main._session_from(opts).provider_audit(
+            authority_or_uri,
+            paths=list(path) or None,
+            check_write=check_write,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
+        )
+
+    _main._run_with_errors(_run, as_json=opts["json"], title=f"Provider Audit: {authority_or_uri}")
+
+
 @provider_app.command("insert")
 def provider_insert(
     ctx: typer.Context,
@@ -798,6 +838,77 @@ def sink_events(
         as_json=opts["json"],
         title="Sink Events",
     )
+
+
+@sink_app.command("pending-intents")
+def sink_pending_intents(
+    ctx: typer.Context,
+    serial: SerialOpt = None,
+    pkg: PkgOpt = None,
+    alias: AliasOpt = None,
+    observe: ObserveOpt = False,
+    timeout: TimeoutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """List PendingIntents captured by the probe's sink components (pi_001, pi_002, ...)."""
+    import catdroid.cli.main as _main
+
+    opts = _main._ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe, timeout=timeout
+    )
+    _main._run_with_errors(
+        lambda: _main._session_from(opts).sink_pending_intents(observe=opts["observe"]),
+        as_json=opts["json"],
+        title="Captured PendingIntents",
+    )
+
+
+@sink_app.command("fire-pi")
+def sink_fire_pi(
+    ctx: typer.Context,
+    pi_id: str = typer.Argument(..., help="Captured PendingIntent id, e.g. pi_001"),
+    code: int = typer.Option(0, "--code", help="Result code passed to PendingIntent.send()"),
+    action: str = typer.Option("", "--action", "-A", help="Fill-in Intent action"),
+    data_uri: str = typer.Option("", "--data-uri", "-d", help="Fill-in Intent data URI"),
+    component: str = typer.Option("", "--component", "-n", help="Fill-in Intent explicit pkg/.Cls component"),
+    extra: list[str] = typer.Option([], "--extra", "-e", help="Fill-in Intent typed extra (repeatable)"),
+    serial: SerialOpt = None,
+    pkg: PkgOpt = None,
+    alias: AliasOpt = None,
+    observe: ObserveOpt = False,
+    observe_pkg: ObservePkgOpt = None,
+    timeout: TimeoutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Fire a captured PendingIntent from the probe, optionally merging a fill-in Intent."""
+    import catdroid.cli.main as _main
+
+    opts = _main._ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        spec = (
+            build_intent_spec(action=action, data_uri=data_uri, component=component, extras=list(extra))
+            if (action or data_uri or component or extra)
+            else None
+        )
+        return _main._session_from(opts).sink_fire_pending_intent(
+            pi_id,
+            code=code,
+            fill_in_intent=spec,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
+        )
+
+    _main._run_with_errors(_run, as_json=opts["json"], title=f"Fire PendingIntent {pi_id}")
 
 
 @sink_app.command("clear")

@@ -74,6 +74,10 @@ def catdroid_spawn(
     receiver_filters: list[str] | None = None,
     service_filters: list[str] | None = None,
     authority: str | None = None,
+    probe_task_affinity: str | None = None,
+    probe_launch_mode: str | None = None,
+    sink_read_permission: str | None = None,
+    sink_write_permission: str | None = None,
     debuggable: bool = False,
     fresh_key: bool = False,
     grant_permissions: bool = False,
@@ -112,6 +116,10 @@ def catdroid_spawn(
                 _srv_mod.parse_intent_filter_spec(f, default_category=False) for f in service_filters or []
             ],
             sink_authority=authority,
+            probe_activity_task_affinity=probe_task_affinity,
+            probe_activity_launch_mode=probe_launch_mode,
+            sink_read_permission=sink_read_permission,
+            sink_write_permission=sink_write_permission,
         )
         session = _srv_mod.CatDroidSession(serial=serial, pkg=spec.package_name)
         return session.spawn(
