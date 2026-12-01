@@ -1,0 +1,332 @@
+"""MCP tools: devices/doctor, spawn/install/despawn/ui_confirm, composable permissions, recon."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
+
+# ---------------------------------------------------------------------------
+# 1. Devices / doctor
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_devices",
+    description=(
+        "List online Android devices with model/Android/SDK details and installed CatDroid "
+        "probe instances. include_doctor=true also returns the host toolchain (adb, javac, d8, "
+        "android.jar) and bundled agent DEX status."
+    ),
+)
+@_guard
+def catdroid_devices(include_doctor: bool = False) -> dict[str, Any]:
+    import catdroid.mcp.server as _srv_mod
+
+    devices = [record.to_dict() for record in _srv_mod.list_devices()]
+    payload: dict[str, Any] = {
+        "ok": True,
+        "outcome": "allowed",
+        "count": len(devices),
+        "devices": devices,
+    }
+    if include_doctor:
+        toolchain = _srv_mod.inspect_toolchain()
+        payload["toolchain"] = toolchain.to_dict()
+        payload["agent_dex_bytes"] = len(_srv_mod.load_agent_dex())
+        payload["ok"] = toolchain.adb is not None and payload["agent_dex_bytes"] > 0
+        payload["outcome"] = "allowed" if payload["ok"] else "error"
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# 2. Spawn / install_apk / despawn / ui_confirm
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_spawn",
+    description=(
+        "action='spawn' synthesizes a morphed probe APK in pure Python (binary AXML manifest + "
+        "APK Signature v2), installs it (with optional UI auto-confirm and runtime grants), and "
+        "verifies wakeup ping. action='install_apk' installs an existing local APK file at "
+        "apk_path. action='despawn' uninstalls the probe and cleans up forwards/local state. "
+        "action='ui_confirm' auto-taps visible install/permission dialogs on the device "
+        "(kind=auto|install|permission, bounded by timeout_s and max_taps)."
+    ),
+)
+@_guard
+def catdroid_spawn(
+    action: str = "spawn",
+    serial: str | None = None,
+    alias: str = "default",
+    pkg: str = _DEFAULT_PKG,
+    target_sdk: int = 35,
+    min_sdk: int = 29,
+    permissions: list[str] | None = None,
+    perm_presets: list[str] | None = None,
+    custom_permissions: list[str] | None = None,
+    queries_packages: list[str] | None = None,
+    queries_actions: list[str] | None = None,
+    queries_authorities: list[str] | None = None,
+    meta_data: list[str] | None = None,
+    activity_filters: list[str] | None = None,
+    receiver_filters: list[str] | None = None,
+    service_filters: list[str] | None = None,
+    authority: str | None = None,
+    debuggable: bool = False,
+    fresh_key: bool = False,
+    grant_permissions: bool = False,
+    auto_confirm: bool = True,
+    reinstall_on_conflict: bool | None = None,
+    apk_path: str | None = None,
+    bypass_low_target_sdk: bool | None = None,
+    install_timeout: float = 35.0,
+    kind: str = "auto",
+    timeout_s: float = 8.0,
+    max_taps: int = 10,
+) -> dict[str, Any]:
+    import catdroid.mcp.server as _srv_mod
+
+    op = (action or "").strip().lower()
+    if op == "spawn":
+        resolved_perms = _srv_mod.resolve_permissions(permissions, perm_presets)
+        spec = _srv_mod.ManifestSpec(
+            package_name=pkg,
+            min_sdk=min_sdk,
+            target_sdk=target_sdk,
+            debuggable=debuggable,
+            permissions=resolved_perms,
+            custom_permissions=[_srv_mod.parse_custom_permission_spec(p) for p in custom_permissions or []],
+            queries_packages=list(queries_packages or []),
+            queries_actions=list(queries_actions or []),
+            queries_authorities=list(queries_authorities or []),
+            meta_data=[_srv_mod.parse_meta_data_spec(m) for m in meta_data or []],
+            activity_filters=[
+                _srv_mod.parse_intent_filter_spec(f, default_category=True) for f in activity_filters or []
+            ],
+            receiver_filters=[
+                _srv_mod.parse_intent_filter_spec(f, default_category=False) for f in receiver_filters or []
+            ],
+            service_filters=[
+                _srv_mod.parse_intent_filter_spec(f, default_category=False) for f in service_filters or []
+            ],
+            sink_authority=authority,
+        )
+        session = _srv_mod.CatDroidSession(serial=serial, pkg=spec.package_name)
+        return session.spawn(
+            spec,
+            alias=alias,
+            fresh_key=fresh_key,
+            bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant_permissions,
+            auto_confirm=auto_confirm,
+            reinstall_on_conflict=True if reinstall_on_conflict is None else reinstall_on_conflict,
+            install_timeout=install_timeout,
+        )
+
+    if op == "install_apk":
+        if not apk_path:
+            raise ValueError("apk_path is required when action='install_apk'")
+        explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
+        session = _srv_mod.CatDroidSession(serial=serial)
+        return session.install_apk(
+            apk_path,
+            package_name=explicit_pkg,
+            bypass_low_target_sdk=bypass_low_target_sdk,
+            grant_permissions=grant_permissions,
+            reinstall_on_conflict=bool(reinstall_on_conflict) if reinstall_on_conflict is not None else False,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+
+    if op == "despawn":
+        # Treat the stock package name as "unspecified" so alias-based state cleanup works.
+        explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
+        session = _srv_mod.CatDroidSession(serial=serial, pkg=explicit_pkg, alias=alias)
+        return session.despawn(alias=alias, pkg=explicit_pkg)
+
+    if op == "ui_confirm":
+        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
+        return session.ui_confirm(kind=kind, timeout_s=timeout_s, max_taps=max_taps)
+
+    raise ValueError(
+        "catdroid_spawn action must be 'spawn', 'install_apk', 'despawn', or 'ui_confirm'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2b. Dynamic composable permissions
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_perm",
+    description=(
+        "Dynamically inspect, combine, grant, revoke, and request permissions on the probe. "
+        "action='presets' lists built-in composable presets; 'status' shows live declared/granted/"
+        "denied/AppOps state; 'grant' grants permissions/presets (hot pm grant/appops, auto-morphing "
+        "Manifest when undeclared if auto_morph=true); 'revoke' revokes runtime/AppOps or strips "
+        "install-time permissions via Manifest morph; 'set' converges onto an exact combination; "
+        "'request' triggers real Activity.requestPermissions() via TrampolineActivity."
+    ),
+)
+@_guard
+def catdroid_perm(
+    action: str = "status",
+    serial: str | None = None,
+    alias: str | None = None,
+    pkg: str | None = None,
+    permissions: list[str] | None = None,
+    presets: list[str] | None = None,
+    revoke_all: bool = False,
+    grant: bool = True,
+    auto_morph: bool = True,
+    auto_confirm: bool = True,
+    install_timeout: float = 35.0,
+    timeout_s: float = 15.0,
+    observe: bool = False,
+    observe_pkg: str | None = None,
+) -> dict[str, Any]:
+    import catdroid.mcp.server as _srv_mod
+
+    op = (action or "").strip().lower()
+    if op == "presets":
+        return _srv_mod.CatDroidSession.perm_presets()
+
+    session = _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s)
+    if op == "status":
+        return session.perm_status()
+    if op == "grant":
+        return session.perm_grant(
+            perms=permissions,
+            presets=presets,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "revoke":
+        return session.perm_revoke(
+            perms=permissions,
+            presets=presets,
+            revoke_all=revoke_all,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "set":
+        return session.perm_set(
+            perms=permissions,
+            presets=presets,
+            grant=grant,
+            auto_confirm=auto_confirm,
+            install_timeout=install_timeout,
+        )
+    if op == "request":
+        return session.perm_request(
+            perms=permissions,
+            presets=presets,
+            auto_morph=auto_morph,
+            auto_confirm=auto_confirm,
+            timeout_s=timeout_s,
+            install_timeout=install_timeout,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    raise ValueError(
+        "catdroid_perm action must be 'presets', 'status', 'grant', 'revoke', 'set', or 'request'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Recon
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_recon",
+    description=(
+        "Zero-permission reconnaissance. mode='env' returns UID/PID/SELinux/permission sandbox "
+        "facts; mode='vis_packages' | 'vis_package' | 'vis_resolve' inspect what the sandbox can "
+        "see and resolve; mode='fs' probes paths/permissions/content; mode='surface' merges "
+        "host dumpsys metadata, the sandbox visibility diff, and (with_manifest=true) the decoded "
+        "APK manifest (defined permissions, path permissions, deeplinks) for one package."
+    ),
+)
+@_guard
+def catdroid_recon(
+    mode: str,
+    serial: str | None = None,
+    alias: str | None = None,
+    pkg: str | None = None,
+    target_pkg: str | None = None,
+    filter_str: str = "",
+    third_party_only: bool = False,
+    limit: int = 100,
+    paths: list[str] | None = None,
+    read_bytes: int = 0,
+    list_dir: bool = False,
+    resolve_kind: str = "activity",
+    action: str = "",
+    data_uri: str = "",
+    mime_type: str = "",
+    categories: list[str] | None = None,
+    component: str = "",
+    with_agent: bool = True,
+    with_manifest: bool = True,
+    observe: bool = False,
+    observe_pkg: str | None = None,
+) -> dict[str, Any]:
+    import catdroid.mcp.server as _srv_mod
+
+    kind = (mode or "").strip().lower()
+    probe_pkg = target_pkg or pkg or ""
+
+    # Validate the request before touching ADB so argument errors never depend on the host.
+    if kind in {"vis_package", "surface"} and not probe_pkg:
+        raise ValueError(f"catdroid_recon mode={kind!r} requires target_pkg")
+    if kind == "fs" and not paths:
+        raise ValueError("catdroid_recon mode='fs' requires paths")
+    if kind not in {"env", "vis_packages", "vis_package", "vis_resolve", "fs", "surface"}:
+        raise ValueError(
+            "catdroid_recon mode must be one of env, vis_packages, vis_package, "
+            "vis_resolve, fs, surface"
+        )
+
+    session = _srv_mod._session(serial, alias, pkg)
+
+    if kind == "env":
+        return session.env(observe=observe, observe_pkg=observe_pkg)
+    if kind == "vis_packages":
+        return session.vis_packages(
+            filter_str=filter_str,
+            third_party_only=third_party_only,
+            limit=limit,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    if kind == "vis_package":
+        return session.vis_package(probe_pkg, observe=observe, observe_pkg=observe_pkg)
+    if kind == "vis_resolve":
+        return session.vis_resolve(
+            kind=resolve_kind,
+            action=action,
+            data_uri=data_uri,
+            mime_type=mime_type,
+            categories=list(categories or []),
+            target_pkg=probe_pkg,
+            component=component,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    if kind == "fs":
+        return session.fs_check(
+            list(paths),
+            read_bytes=read_bytes,
+            list_dir=list_dir,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    if kind == "surface":
+        return session.surface(probe_pkg, with_agent=with_agent, with_manifest=with_manifest)
+    raise AssertionError("unreachable: catdroid_recon mode validated above")

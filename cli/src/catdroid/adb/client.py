@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,11 @@ _INSTALL_CONFLICT_MARKERS = (
     "INSTALL_FAILED_VERSION_DOWNGRADE",
     "INSTALL_FAILED_SHARED_USER_INCOMPATIBLE",
 )
+
+# (serial, socket_name) -> host TCP port of the adb forward. Avoids one `adb forward --list`
+# round trip per request; evicted by remove_forward_for_socket()/invalidate_forward_cache().
+_FORWARD_CACHE: dict[tuple[str, str], int] = {}
+_FORWARD_CACHE_LOCK = threading.Lock()
 
 
 class AdbError(RuntimeError):
@@ -622,13 +629,28 @@ class AdbClient:
                 entries.append((parts[0], parts[1], parts[2]))
         return entries
 
-    def ensure_forward(self, socket_name: str) -> int:
+    def ensure_forward(self, socket_name: str, *, force_refresh: bool = False) -> int:
+        """Return the host TCP port forwarded to ``localabstract:<socket_name>``.
+
+        Ports are memoized per ``(serial, socket_name)``; pass ``force_refresh=True`` after an adb
+        server restart or a dropped forward to re-query ``adb forward --list``.
+        """
+        key = (self.serial, socket_name)
+        if not force_refresh:
+            with _FORWARD_CACHE_LOCK:
+                cached = _FORWARD_CACHE.get(key)
+            if cached is not None:
+                return cached
+
         remote = f"localabstract:{socket_name}"
         for ser, local, rem in self.list_forwards():
             if ser == self.serial and rem == remote and local.startswith("tcp:"):
                 port_str = local.removeprefix("tcp:")
                 if port_str.isdigit():
-                    return int(port_str)
+                    port = int(port_str)
+                    with _FORWARD_CACHE_LOCK:
+                        _FORWARD_CACHE[key] = port
+                    return port
 
         proc = self.run(["forward", "tcp:0", remote], timeout=8.0)
         if proc.returncode != 0:
@@ -639,9 +661,22 @@ class AdbClient:
         port_raw = proc.stdout.strip().splitlines()[-1].strip()
         if not port_raw.isdigit():
             raise AdbError("ERR_FORWARD_FAILED", f"Unexpected adb forward output: {proc.stdout!r}")
-        return int(port_raw)
+        port = int(port_raw)
+        with _FORWARD_CACHE_LOCK:
+            _FORWARD_CACHE[key] = port
+        return port
+
+    def invalidate_forward_cache(self, socket_name: str | None = None) -> None:
+        """Drop cached forward ports for this device (all of them when ``socket_name`` is None)."""
+        with _FORWARD_CACHE_LOCK:
+            if socket_name is None:
+                for key in [k for k in _FORWARD_CACHE if k[0] == self.serial]:
+                    del _FORWARD_CACHE[key]
+            else:
+                _FORWARD_CACHE.pop((self.serial, socket_name), None)
 
     def remove_forward_for_socket(self, socket_name: str) -> int:
+        self.invalidate_forward_cache(socket_name)
         remote = f"localabstract:{socket_name}"
         removed = 0
         for ser, local, rem in self.list_forwards():
@@ -650,6 +685,38 @@ class AdbClient:
                 if proc.returncode == 0:
                     removed += 1
         return removed
+
+    def pull_package_manifest_axml(self, pkg: str) -> bytes | None:
+        """Pull the base APK of ``pkg`` and return its binary ``AndroidManifest.xml`` (None on failure)."""
+        temp_apk: Path | None = None
+        try:
+            proc = self.run(["shell", "pm", "path", pkg], timeout=8.0)
+            if proc.returncode != 0:
+                return None
+            apk_path = next(
+                (
+                    line.strip().removeprefix("package:").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.strip().startswith("package:")
+                ),
+                None,
+            )
+            if not apk_path:
+                return None
+
+            fd, tmp_name = tempfile.mkstemp(prefix="catdroid_", suffix=".apk")
+            os.close(fd)
+            temp_apk = Path(tmp_name)
+            pull = self.run(["pull", apk_path, str(temp_apk)], timeout=60.0)
+            if pull.returncode != 0 or not temp_apk.is_file():
+                return None
+            with zipfile.ZipFile(temp_apk) as apk:
+                return apk.read("AndroidManifest.xml")
+        except Exception:
+            return None
+        finally:
+            if temp_apk is not None:
+                temp_apk.unlink(missing_ok=True)
 
     def wakeup_provider(self, pkg: str) -> dict[str, Any]:
         uri = f"content://{pkg}.catdroid.bootstrap"

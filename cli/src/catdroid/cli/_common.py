@@ -1,0 +1,108 @@
+"""Shared Typer option aliases, JSON emitters, and error handling for CatDroid CLI commands."""
+
+from __future__ import annotations
+
+import json
+import sys
+from typing import Annotated, Any
+
+import typer
+from rich.console import Console
+
+from catdroid.adb import AdbError
+from catdroid.dex import DexCompileError
+from catdroid.protocol import ProtocolError, format_tool_error
+
+SerialOpt = Annotated[str | None, typer.Option("-s", "--serial", help="ADB device serial")]
+PkgOpt = Annotated[str | None, typer.Option("-p", "--pkg", help="CatDroid probe package name")]
+AliasOpt = Annotated[str | None, typer.Option("-a", "--alias", help="Spawned probe alias")]
+JsonOpt = Annotated[bool, typer.Option("--json", help="Emit structured JSON output")]
+ObserveOpt = Annotated[bool, typer.Option("--observe", help="Capture host-side logcat/AVC/activity window")]
+ObservePkgOpt = Annotated[str | None, typer.Option("--observe-pkg", help="Package PID to monitor for crashes")]
+TimeoutOpt = Annotated[float | None, typer.Option("--timeout", help="Request timeout in seconds")]
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def _ctx_opts(
+    ctx: typer.Context,
+    *,
+    serial: str | None = None,
+    pkg: str | None = None,
+    alias: str | None = None,
+    json_out: bool = False,
+    observe: bool = False,
+    observe_pkg: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    base = ctx.obj if isinstance(ctx.obj, dict) else {}
+    return {
+        "serial": serial if serial is not None else base.get("serial"),
+        "pkg": pkg if pkg is not None else base.get("pkg"),
+        "alias": alias if alias is not None else base.get("alias"),
+        "json": json_out or bool(base.get("json", False)),
+        "observe": observe or bool(base.get("observe", False)),
+        "observe_pkg": observe_pkg if observe_pkg is not None else base.get("observe_pkg"),
+        "timeout": timeout if timeout is not None else float(base.get("timeout", 10.0)),
+    }
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _handle_result(payload: dict[str, Any], *, as_json: bool, title: str = "Result") -> None:
+    ok = bool(payload.get("ok", True))
+    if as_json:
+        _emit_json(payload)
+        raise typer.Exit(code=0 if ok else 1)
+
+    outcome = payload.get("outcome", "unknown")
+    if not ok:
+        err = payload.get("error") or {}
+        err_console.print(f"[red]Error[/red] ({err.get('code', outcome)}): {err.get('message', payload)}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[bold cyan]{title}[/bold cyan]  outcome=[green]{outcome}[/green]")
+    data = payload.get("data") if "data" in payload else payload
+    console.print_json(data=data)
+    if payload.get("observation"):
+        console.print("[bold yellow]Observation[/bold yellow]")
+        console.print_json(data=payload["observation"])
+
+
+def _run_with_errors(fn: Any, *, as_json: bool, title: str) -> None:
+    try:
+        res = fn()
+        _handle_result(res, as_json=as_json, title=title)
+    except DexCompileError as exc:
+        err_payload = {"ok": False, "outcome": "error", "error": exc.to_dict()}
+        if as_json:
+            _emit_json(err_payload)
+        else:
+            err_console.print(f"[red]{exc.code}[/red]: {exc.message}")
+            if exc.diagnostics:
+                err_console.print(exc.diagnostics)
+        raise typer.Exit(code=1)
+    except (AdbError, ProtocolError, KeyError, ValueError) as exc:
+        err_payload = format_tool_error(exc)
+        if as_json:
+            _emit_json(err_payload)
+        else:
+            err_console.print(f"[red]{err_payload['error']['code']}[/red]: {err_payload['error']['message']}")
+        raise typer.Exit(code=1)
+
+
+def _session_from(opts: dict[str, Any]) -> Any:
+    """Build the session bound to the resolved global options.
+
+    ``CatDroidSession`` is resolved through ``catdroid.cli.main`` at call time so tests and
+    embedders can swap it via ``monkeypatch.setattr("catdroid.cli.main.CatDroidSession", ...)``.
+    """
+    import catdroid.cli.main as _main
+
+    return _main.CatDroidSession(
+        serial=opts["serial"], pkg=opts["pkg"], alias=opts["alias"], timeout_s=opts["timeout"]
+    )

@@ -2,7 +2,7 @@
 
 from catdroid.adb.client import AdbClient, AdbError, DeviceRecord, list_devices, parse_adb_devices_output
 from catdroid.adb.observer import ObservationSession
-from catdroid.adb.surface import merge_sandbox_visibility, parse_dumpsys_package
+from catdroid.adb.surface import merge_manifest_surface, merge_sandbox_visibility, parse_dumpsys_package
 from catdroid.adb.ui_confirm import (
     INSTALLER_ACTIVITY_MARKERS,
     PERMISSION_DIALOG_MARKERS,
@@ -24,6 +24,7 @@ __all__ = [
     "detect_auth_blocker",
     "find_confirm_target",
     "list_devices",
+    "merge_manifest_surface",
     "merge_sandbox_visibility",
     "parse_adb_devices_output",
     "parse_bounds",

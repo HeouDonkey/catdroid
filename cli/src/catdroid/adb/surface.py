@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from catdroid.spawn.axml_parser import parse_manifest_axml
+
 RESOLVER_SECTIONS = {
     "Activity Resolver Table:": "activities",
     "Service Resolver Table:": "services",
@@ -275,6 +277,47 @@ def merge_sandbox_visibility(surface: dict[str, Any], vis_pkg: dict[str, Any] | 
 
     comparison["exported_components_sandbox"] = exported_summary
     surface["sandbox_comparison"] = comparison
+    return surface
+
+
+def merge_manifest_surface(surface: dict[str, Any], manifest_data: bytes | None) -> dict[str, Any]:
+    """Overlay decoded ``AndroidManifest.xml`` facts onto a parsed dumpsys surface.
+
+    Adds ``manifest_summary``, ``defined_permissions_detail``, ``path_permissions``, ``deeplinks``
+    and ``manifest_components`` without touching existing keys. When ``manifest_data`` is missing
+    or cannot be decoded the surface is returned unchanged.
+    """
+    if not manifest_data:
+        return surface
+    try:
+        manifest = parse_manifest_axml(manifest_data)
+    except Exception:
+        return surface
+
+    surface["manifest_summary"] = {
+        key: manifest.get(key)
+        for key in (
+            "package_name",
+            "version_code",
+            "version_name",
+            "min_sdk",
+            "target_sdk",
+            "debuggable",
+            "allow_backup",
+            "shared_user_id",
+        )
+    }
+    surface["defined_permissions_detail"] = list(manifest.get("defined_permissions") or [])
+    surface["path_permissions"] = [
+        {"component": provider.get("name"), **path_perm}
+        for provider in manifest.get("providers") or []
+        for path_perm in provider.get("path_permissions") or []
+    ]
+    surface["deeplinks"] = list(manifest.get("deeplinks") or [])
+    surface["manifest_components"] = {
+        kind: list(manifest.get(kind) or [])
+        for kind in ("activities", "activity_aliases", "services", "receivers", "providers")
+    }
     return surface
 
 

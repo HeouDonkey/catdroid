@@ -1,0 +1,141 @@
+"""Shared plumbing for CatDroid MCP tools: server instance, guard decorator, and spec builders.
+
+Every tool module resolves the SDK-facing names (``_session``, ``CatDroidSession``,
+``list_devices``, ...) through :mod:`catdroid.mcp.server` at call time so monkeypatching
+``catdroid.mcp.server.<name>`` keeps working across the split.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any, Callable
+
+try:  # mcp >= 2.0 renamed FastMCP to MCPServer (mcp.server.mcpserver)
+    from mcp.server.fastmcp import FastMCP as _MCPServer
+except ImportError:  # pragma: no cover - exercised with mcp 2.x installed
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+
+from catdroid.adb import AdbError
+from catdroid.dex import DexCompileError
+from catdroid.mcp.budget import truncate_for_llm
+from catdroid.protocol import ProtocolError, format_tool_error, parse_parcel_arg
+from catdroid.sdk import CatDroidSession
+
+mcp_server = _MCPServer(
+    "catdroid",
+    instructions=(
+        "CatDroid probes Android IPC/Binder/sockets/DEX from a real third-party app sandbox "
+        "(zero-permission by default, with composable runtime/Manifest permissions via "
+        "catdroid_spawn/catdroid_perm) plus host-side ADB observation and UI auto-confirmation. "
+        "Typical loop: catdroid_devices -> catdroid_spawn -> catdroid_perm (optional) -> "
+        "catdroid_recon(surface) -> catdroid_activity/broadcast/provider/service/binder/socket/"
+        "sink_bait -> catdroid_dex_run -> catdroid_spawn(action='despawn'). "
+        "Interpreting results: ok=false means a tool/protocol error; ok=true with "
+        "outcome in {allowed, denied, target_exception, target_died, timeout, not_found} "
+        "is a probe result."
+    ),
+)
+
+_HANDLED_ERRORS = (AdbError, ProtocolError, DexCompileError, ValueError, KeyError)
+_DEFAULT_PKG = "dev.catdroid.agent"
+
+
+def _guard(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Convert any tool failure into canonical error JSON and bound the result size."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            payload = fn(*args, **kwargs)
+        except _HANDLED_ERRORS as exc:
+            payload = format_tool_error(exc)
+        except Exception as exc:  # noqa: BLE001 - MCP servers must never die on one tool call
+            payload = format_tool_error(exc)
+        return truncate_for_llm(payload)
+
+    return wrapper
+
+
+def _session(
+    serial: str | None,
+    alias: str | None,
+    pkg: str | None = None,
+    *,
+    timeout_s: float = 10.0,
+) -> CatDroidSession:
+    """Build a probe session; ``CatDroidSession`` is resolved through the facade for monkeypatching."""
+    import catdroid.mcp.server as _srv_mod
+
+    return _srv_mod.CatDroidSession(serial=serial, pkg=pkg, alias=alias, timeout_s=timeout_s)
+
+
+def _intent_spec(
+    *,
+    action: str = "",
+    data_uri: str = "",
+    mime_type: str = "",
+    categories: list[str] | None = None,
+    target_pkg: str = "",
+    component: str = "",
+    flags: list[str] | None = None,
+    extras: dict[str, Any] | None = None,
+    clip_uris: list[str] | None = None,
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if action:
+        spec["action"] = action
+    if data_uri:
+        spec["data_uri"] = data_uri
+    if mime_type:
+        spec["mime_type"] = mime_type
+    if categories:
+        spec["categories"] = list(categories)
+    if target_pkg:
+        spec["package"] = target_pkg
+    if component:
+        spec["component"] = component
+    if flags:
+        spec["flags"] = list(flags)
+    if extras:
+        spec["extras"] = dict(extras)
+    if clip_uris:
+        spec["clip_data_uris"] = list(clip_uris)
+    return spec
+
+
+def _parcel_args(raw: list[Any] | None) -> list[dict[str, Any]] | None:
+    if raw is None:
+        return None
+    parsed: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, str):
+            parsed.append(parse_parcel_arg(item))
+        elif isinstance(item, dict) and item.get("t"):
+            parsed.append(dict(item))
+        else:
+            raise ValueError(
+                "binder args must be typed dicts like {'t':'str','v':'x'} "
+                "or shorthand strings like 's:x', 'i32:1', 'token:android.app.IActivityManager'"
+            )
+    return parsed
+
+
+def _bait_rows(
+    rows: list[list[Any]] | None,
+    columns: list[str] | None,
+) -> list[dict[str, Any]] | None:
+    if not rows:
+        return None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append(dict(row))
+            continue
+        if not isinstance(row, (list, tuple)):
+            raise ValueError("sink_bait rows must be JSON objects or arrays")
+        if not columns:
+            raise ValueError("array rows require columns")
+        if len(row) != len(columns):
+            raise ValueError("each row must match the columns length")
+        out.append(dict(zip(columns, row)))
+    return out

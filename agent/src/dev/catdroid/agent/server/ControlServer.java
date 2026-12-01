@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Supports streaming: the emitter writes <code>{"type":"event"}</code> NDJSON frames to the same
  * connection while the dispatch thread handles a long-running operation, then the final
  * <code>{"type":"result"}</code> frame.</p>
+ *
+ * <p>Connections are keep-alive: after a result frame the socket stays open and the client may
+ * pipeline further NDJSON request lines until it closes (EOF), sends a malformed line, or the
+ * agent hits a write failure.</p>
  */
 public final class ControlServer {
 
@@ -106,36 +110,56 @@ public final class ControlServer {
              BufferedWriter writer = new BufferedWriter(
                      new OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8), 8192)) {
 
-            String line = readBoundedLine(reader);
-            if (line == null || line.isEmpty()) {
-                return;
-            }
-
-            JSONObject req;
-            try {
-                req = new JSONObject(line);
-            } catch (JSONException e) {
-                writeFrame(writer, router.buildResult("unknown", false, "error", 0L, null,
-                        JsonUtil.simpleError("ERR_BAD_JSON", e.getMessage())));
-                return;
-            }
-
-            String id = req.optString("id", "unknown");
-            final AtomicBoolean closed = new AtomicBoolean(false);
-            EventEmitter emitter = data -> {
-                if (closed.get()) {
-                    return;
+            // Keep-alive NDJSON control channel: one connection serves many requests until EOF,
+            // a malformed line, or a write failure (client disconnected).
+            while (true) {
+                String line;
+                try {
+                    line = readBoundedLine(reader);
+                } catch (IOException e) {
+                    // An oversized line leaves the stream unparseable; drop the connection.
+                    Log.w(AgentRuntime.TAG, "Dropping client after oversized request line", e);
+                    break;
                 }
-                writeFrame(writer, router.buildEvent(id, data), closed);
-            };
+                if (line == null) {
+                    break;
+                }
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
 
-            JSONObject response;
-            try {
-                response = router.dispatch(req, emitter);
-            } catch (Throwable t) {
-                response = router.buildResult(id, false, "error", 0L, null, JsonUtil.errorObject(t));
+                JSONObject req;
+                try {
+                    req = new JSONObject(line);
+                } catch (JSONException e) {
+                    writeFrame(writer, router.buildResult("unknown", false, "error", 0L, null,
+                            JsonUtil.simpleError("ERR_BAD_JSON", e.getMessage())));
+                    break;
+                }
+
+                String id = req.optString("id", "unknown");
+                final AtomicBoolean closed = new AtomicBoolean(false);
+                EventEmitter emitter = data -> {
+                    if (closed.get()) {
+                        return;
+                    }
+                    writeFrame(writer, router.buildEvent(id, data), closed);
+                };
+
+                JSONObject response;
+                try {
+                    response = router.dispatch(req, emitter);
+                } catch (Throwable t) {
+                    response = router.buildResult(id, false, "error", 0L, null, JsonUtil.errorObject(t));
+                }
+                try {
+                    writeFrame(writer, response);
+                } catch (IOException e) {
+                    break;
+                }
+                // Silence late events from this request before the writer is reused for the next one.
+                closed.set(true);
             }
-            writeFrame(writer, response);
         } catch (Throwable t) {
             Log.e(AgentRuntime.TAG, "Client handling error", t);
         }
