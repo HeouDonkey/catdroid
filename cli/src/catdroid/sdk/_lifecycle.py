@@ -41,7 +41,7 @@ class _LifecycleMixin:
         )
         # Clear any stale forward before updating state and verifying wakeup
         self.adb.remove_forward_for_socket(f"catdroid_{spec.package_name}")
-        rec = _session_mod.state.record_spawn(self.serial, alias, meta)
+        rec = _session_mod.state.record_spawn(self.serial, alias, meta, user_id=getattr(self, "user_id", None))
 
         self.alias = alias
         self.pkg = spec.package_name
@@ -110,13 +110,15 @@ class _LifecycleMixin:
     def despawn(self, *, alias: str | None = None, pkg: str | None = None) -> dict[str, Any]:
         import catdroid.sdk.session as _session_mod
 
-        target_pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias)
+        user_id = getattr(self, "user_id", None)
+        target_pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias, user_id=user_id)
         removed_forwards = self.adb.remove_forward_for_socket(f"catdroid_{target_pkg}")
         uninstall_res = self.adb.uninstall(target_pkg)
         removed_state = _session_mod.state.remove_probe(
             self.serial,
             alias=alias if pkg is None else None,
             pkg=target_pkg,
+            user_id=user_id,
         )
         return {
             "ok": True,

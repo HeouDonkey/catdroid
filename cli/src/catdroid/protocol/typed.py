@@ -240,11 +240,25 @@ def _parse_parcel_ops(raw: str, *, what: str) -> list[dict[str, Any]]:
     return ops
 
 
+def _parcelable_spec_or_text(payload: str, *, kind: str) -> Any:
+    """Return a JSON object when ``payload`` starts with ``{``, otherwise the raw string shorthand."""
+    text = payload.strip()
+    if text.startswith("{"):
+        spec = _load_json(text, what=f"parcelable:{kind}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"parcelable:{kind} must be a JSON object")
+        return spec
+    if not text:
+        raise ValueError(f"Parcelable {kind!r} requires a JSON object or a string value")
+    return text
+
+
 def parse_parcel_arg(raw: str) -> dict[str, Any]:
     """Parse one binder.transact ``--arg`` / ``--reply`` typed value.
 
     Covers every ``ParcelCodec`` writer: primitives, strings, byte arrays, primitive arrays,
-    binders/tokens, AIDL parcelables, and nested ``parcel_blob`` sub-parcels.
+    binders/tokens, AIDL parcelables, nested ``parcel_blob`` sub-parcels, ``clip_data``,
+    ``pending_intent`` (registered ``pi_*`` id or inline spec), and pipe-backed ``pfd`` payloads.
     """
     text = raw if isinstance(raw, str) else str(raw)
     if not text:
@@ -285,6 +299,23 @@ def parse_parcel_arg(raw: str) -> dict[str, Any]:
         if kind == "attribution_source":
             tag = payload.strip() if sep2 and payload.strip() else None
             return {"t": "parcelable:attribution_source", "v": tag}
+        if kind == "clip_data":
+            spec = _parcelable_spec_or_text(payload, kind=kind)
+            return {"t": "parcelable:clip_data", "v": spec}
+        if kind == "pending_intent":
+            value: Any = payload.strip()
+            if value.startswith("{"):
+                value = _load_json(value, what="parcelable:pending_intent")
+                if not isinstance(value, dict):
+                    raise ValueError("parcelable:pending_intent must be a JSON object or a pi_* id")
+            elif not value:
+                raise ValueError("parcelable:pending_intent requires a pi_* id or a JSON object")
+            return {"t": "parcelable:pending_intent", "v": value}
+        if kind == "pfd":
+            spec = _load_json(payload, what="parcelable:pfd")
+            if not isinstance(spec, dict):
+                raise ValueError("parcelable:pfd must be a JSON object")
+            return {"t": "parcelable:pfd", "v": spec}
         raise ValueError(f"Unknown parcelable kind: {kind!r}")
 
     if key == "parcel_blob":

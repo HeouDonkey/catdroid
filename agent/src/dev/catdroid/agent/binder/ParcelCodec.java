@@ -1,16 +1,23 @@
 package dev.catdroid.agent.binder;
 
+import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.util.Base64;
 
+import dev.catdroid.agent.AgentRuntime;
+import dev.catdroid.agent.sink.SinkStore;
 import dev.catdroid.agent.state.HandleRegistry;
 import dev.catdroid.agent.util.JsonUtil;
 import dev.catdroid.agent.util.TypedValueCodec;
@@ -19,10 +26,16 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.Closeable;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Declarative {@link Parcel} writer and reply decoder.
@@ -54,6 +67,15 @@ public final class ParcelCodec {
 
     public static void encode(Parcel parcel, JSONArray ops, Context ctx, HandleRegistry registry)
             throws JSONException {
+        encode(parcel, ops, ctx, registry, null);
+    }
+
+    /**
+     * Encodes {@code ops} and appends every {@link Closeable} created on behalf of the parcel (pipe
+     * read ends) to {@code closeables} so the caller can release them once the transaction is sent.
+     */
+    public static void encode(Parcel parcel, JSONArray ops, Context ctx, HandleRegistry registry,
+                              List<Closeable> closeables) throws JSONException {
         if (ops == null) {
             return;
         }
@@ -62,12 +84,26 @@ public final class ParcelCodec {
             if (op == null) {
                 throw new IllegalArgumentException("parcel arg " + i + " must be a typed object");
             }
-            encodeOne(parcel, op, ctx, registry);
+            encodeOne(parcel, op, ctx, registry, closeables);
         }
     }
 
-    private static void encodeOne(Parcel parcel, JSONObject op, Context ctx, HandleRegistry registry)
-            throws JSONException {
+    /** Closes every resource collected by {@link #encode(Parcel, JSONArray, Context, HandleRegistry, List)}. */
+    public static void closeAll(List<Closeable> closeables) {
+        if (closeables == null) {
+            return;
+        }
+        for (Closeable closeable : closeables) {
+            try {
+                closeable.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        closeables.clear();
+    }
+
+    private static void encodeOne(Parcel parcel, JSONObject op, Context ctx, HandleRegistry registry,
+                                  List<Closeable> closeables) throws JSONException {
         String type = op.optString("t", op.optString("type", "")).toLowerCase();
         Object raw = op.has("v") ? op.opt("v") : null;
         boolean present = raw != null && raw != JSONObject.NULL;
@@ -154,12 +190,160 @@ public final class ParcelCodec {
             case "parcelable:attribution_source":
                 writeAttributionSource(parcel, op, ctx);
                 break;
+            case "parcelable:clip_data":
+                writeParcelableFlagged(parcel, op, present ? buildClipData(ctx, raw) : null);
+                break;
+            case "parcelable:pending_intent":
+                writeParcelableFlagged(parcel, op, present ? buildPendingIntent(ctx, registry, raw) : null);
+                break;
+            case "parcelable:pfd":
+                writeParcelableFlagged(parcel, op, present ? openPipe(raw, closeables) : null);
+                break;
             case "parcel_blob":
-                writeBlob(parcel, op, ctx, registry);
+                writeBlob(parcel, op, ctx, registry, closeables);
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported parcel arg type: " + type);
         }
+    }
+
+    private static ClipData buildClipData(Context ctx, Object raw) {
+        if (!(raw instanceof JSONObject)) {
+            return newClipUri(ctx, "", Uri.parse(String.valueOf(raw)));
+        }
+        JSONObject spec = (JSONObject) raw;
+        String label = spec.optString("label", "");
+        JSONArray uris = spec.optJSONArray("uris");
+        JSONArray texts = spec.optJSONArray("texts");
+        JSONArray htmls = spec.optJSONArray("html_texts");
+        int count = Math.max(1, Math.max(uris == null ? 0 : uris.length(),
+                Math.max(texts == null ? 0 : texts.length(), htmls == null ? 0 : htmls.length())));
+        ClipData clip = null;
+        for (int i = 0; i < count; i++) {
+            String uri = optString(uris, i);
+            String text = optString(texts, i);
+            String html = optString(htmls, i);
+            if (clip == null) {
+                if (uri != null && text == null && html == null) {
+                    clip = newClipUri(ctx, label, Uri.parse(uri));
+                    continue;
+                }
+                if (uri == null && html == null) {
+                    clip = ClipData.newPlainText(label, text);
+                    continue;
+                }
+                if (uri == null) {
+                    clip = ClipData.newHtmlText(label, text, html);
+                    continue;
+                }
+                clip = new ClipData(label, new String[]{ClipDescription.MIMETYPE_UNKNOWN},
+                        new ClipData.Item(text, html, null, Uri.parse(uri)));
+                continue;
+            }
+            clip.addItem(uri != null
+                    ? new ClipData.Item(text, html, null, Uri.parse(uri))
+                    : new ClipData.Item(text, html));
+        }
+        return clip;
+    }
+
+    private static ClipData newClipUri(Context ctx, String label, Uri uri) {
+        if (ctx != null) {
+            try {
+                return ClipData.newUri(ctx.getContentResolver(), label, uri);
+            } catch (Throwable ignored) {
+            }
+        }
+        return ClipData.newRawUri(label, uri);
+    }
+
+    private static String optString(JSONArray array, int index) {
+        if (array == null || index >= array.length()) {
+            return null;
+        }
+        Object value = array.opt(index);
+        return value == null || value == JSONObject.NULL ? null : String.valueOf(value);
+    }
+
+    private static PendingIntent buildPendingIntent(Context ctx, HandleRegistry registry, Object raw)
+            throws JSONException {
+        if (raw instanceof String) {
+            String piId = ((String) raw).trim();
+            AgentRuntime runtime = AgentRuntime.get();
+            SinkStore.PendingIntentEntry entry = runtime == null ? null
+                    : runtime.getSinkStore().getPendingIntent(piId);
+            if (entry == null) {
+                throw new IllegalArgumentException(
+                        "Unknown or stale PendingIntent id: " + piId);
+            }
+            return entry.pendingIntent;
+        }
+        if (!(raw instanceof JSONObject) || ctx == null) {
+            throw new IllegalArgumentException(
+                    "parcelable:pending_intent requires a pi_* id or an object and a Context");
+        }
+        JSONObject spec = (JSONObject) raw;
+        String kind = spec.optString("self", "activity").toLowerCase(Locale.ROOT);
+        int requestCode = spec.optInt("request_code", 0);
+        boolean immutable = spec.optBoolean("immutable", true);
+        Intent intent = TypedValueCodec.buildIntent(ctx, registry, spec.optJSONObject("intent"));
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 31) {
+            flags |= immutable ? PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_MUTABLE;
+        }
+        // FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT (API 34): mutable PendingIntents must target an explicit Intent otherwise.
+        if (!immutable && Build.VERSION.SDK_INT >= 34 && intent.getComponent() == null
+                && intent.getPackage() == null) {
+            flags |= 1 << 16;
+        }
+        switch (kind) {
+            case "activity":
+                return PendingIntent.getActivity(ctx, requestCode, intent, flags);
+            case "broadcast":
+                return PendingIntent.getBroadcast(ctx, requestCode, intent, flags);
+            case "service":
+                return PendingIntent.getService(ctx, requestCode, intent, flags);
+            default:
+                throw new IllegalArgumentException("Unsupported pending_intent self: " + kind);
+        }
+    }
+
+    private static final int PIPE_SYNC_MAX_BYTES = 4096;
+
+    private static ParcelFileDescriptor openPipe(Object raw, List<Closeable> closeables) {
+        JSONObject spec = raw instanceof JSONObject ? (JSONObject) raw : null;
+        String mode = spec == null ? "pipe_read" : spec.optString("mode", "pipe_read");
+        if (!"pipe_read".equals(mode)) {
+            throw new IllegalArgumentException("Unsupported pfd mode: " + mode);
+        }
+        final byte[] payload = spec != null && spec.has("data_b64") && !spec.isNull("data_b64")
+                ? Base64.decode(spec.optString("data_b64"), Base64.DEFAULT)
+                : (spec == null ? "" : spec.optString("text", "")).getBytes(StandardCharsets.UTF_8);
+        final ParcelFileDescriptor[] pipe;
+        try {
+            pipe = ParcelFileDescriptor.createPipe();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Unable to create pipe: " + e);
+        }
+        // A pipe buffers at least one page, so <= 4 KB never blocks; larger payloads get a daemon writer.
+        Runnable writer = () -> {
+            try (FileOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+                out.write(payload);
+                out.flush();
+            } catch (IOException ignored) {
+            }
+        };
+        if (payload.length > PIPE_SYNC_MAX_BYTES) {
+            Thread thread = new Thread(writer, "catdroid-pfd-writer");
+            thread.setDaemon(true);
+            thread.start();
+        } else {
+            writer.run();
+        }
+        if (closeables != null) {
+            closeables.add(pipe[0]);
+        }
+        return pipe[0];
     }
 
     private static void writeIntent(Parcel parcel, JSONObject op, Context ctx, HandleRegistry registry)
@@ -264,8 +448,8 @@ public final class ParcelCodec {
         }
     }
 
-    private static void writeBlob(Parcel parcel, JSONObject op, Context ctx, HandleRegistry registry)
-            throws JSONException {
+    private static void writeBlob(Parcel parcel, JSONObject op, Context ctx, HandleRegistry registry,
+                                  List<Closeable> closeables) throws JSONException {
         JSONArray nested = op.optJSONArray("v");
         JSONObject spec = op.optJSONObject("v");
         boolean includeHeader = op.optBoolean("include_header_size", true);
@@ -279,7 +463,7 @@ public final class ParcelCodec {
         int headerPosition = parcel.dataPosition();
         parcel.writeInt(0);
         int payloadStart = parcel.dataPosition();
-        encode(parcel, nested, ctx, registry);
+        encode(parcel, nested, ctx, registry, closeables);
         int end = parcel.dataPosition();
         int size = includeHeader ? end - headerPosition : end - payloadStart;
         parcel.setDataPosition(headerPosition);
@@ -393,11 +577,65 @@ public final class ParcelCodec {
                 ComponentName component = reply.readParcelable(loader);
                 return component == null ? JSONObject.NULL : component.flattenToString();
             }
+            case "clip_data":
+            case "parcelable:clip_data": {
+                ClipData clip = reply.readParcelable(loader);
+                return clip == null ? JSONObject.NULL : clipDataJson(clip);
+            }
+            case "pending_intent":
+            case "parcelable:pending_intent": {
+                PendingIntent pi = reply.readParcelable(loader);
+                return pendingIntentJson(pi, source, code);
+            }
             case "null":
                 return JSONObject.NULL;
             default:
                 throw new IllegalArgumentException("Unsupported reply type: " + type);
         }
+    }
+
+    private static JSONObject clipDataJson(ClipData clip) throws JSONException {
+        JSONObject out = new JSONObject();
+        ClipDescription description = clip.getDescription();
+        out.put("label", description != null && description.getLabel() != null
+                ? description.getLabel().toString() : JSONObject.NULL);
+        JSONArray mimeTypes = new JSONArray();
+        if (description != null) {
+            for (int i = 0; i < description.getMimeTypeCount(); i++) {
+                mimeTypes.put(description.getMimeType(i));
+            }
+        }
+        out.put("mime_types", mimeTypes);
+        JSONArray items = new JSONArray();
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            ClipData.Item item = clip.getItemAt(i);
+            JSONObject entry = new JSONObject();
+            entry.put("text", item.getText() != null ? item.getText().toString() : JSONObject.NULL);
+            entry.put("html_text", item.getHtmlText() != null ? item.getHtmlText() : JSONObject.NULL);
+            entry.put("uri", item.getUri() != null ? item.getUri().toString() : JSONObject.NULL);
+            items.put(entry);
+        }
+        out.put("items", items);
+        return out;
+    }
+
+    private static Object pendingIntentJson(PendingIntent pi, String source, int code) throws JSONException {
+        if (pi == null) {
+            return JSONObject.NULL;
+        }
+        String origin = source + "#code=" + code;
+        SinkStore.PendingIntentEntry entry = null;
+        AgentRuntime runtime = AgentRuntime.get();
+        if (runtime != null) {
+            SinkStore store = runtime.getSinkStore();
+            entry = store.getPendingIntent(store.registerPendingIntent(pi, origin));
+        }
+        if (entry == null) {
+            entry = new SinkStore.PendingIntentEntry();
+            entry.source = origin;
+            SinkStore.describePendingIntent(entry, pi);
+        }
+        return SinkStore.pendingIntentSummaryJson(entry);
     }
 
     public static JSONObject binderJson(IBinder binder, HandleRegistry registry, String source, int code) {

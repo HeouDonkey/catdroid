@@ -15,13 +15,15 @@ class _SessionBase:
         pkg: str | None = None,
         alias: str | None = None,
         timeout_s: float = 10.0,
+        user_id: int | None = None,
     ) -> None:
         import catdroid.sdk.session as _session_mod
 
-        self.adb = _session_mod.AdbClient(serial=serial)
+        self.adb = _session_mod.AdbClient(serial=serial, user_id=user_id)
         self.serial = self.adb.serial
         self.alias = alias or "default"
-        self.pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias)
+        self.user_id = user_id
+        self.pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias, user_id=user_id)
         self.timeout_s = timeout_s
         self.agent = _session_mod.AgentClient(self.adb, self.pkg)
 

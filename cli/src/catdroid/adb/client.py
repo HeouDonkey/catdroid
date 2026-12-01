@@ -58,9 +58,10 @@ class DeviceRecord:
     abi: str | None = None
     build_type: str | None = None
     probes: list[dict[str, Any]] | None = None
+    users: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "serial": self.serial,
             "state": self.state,
             "model": self.model,
@@ -72,6 +73,9 @@ class DeviceRecord:
             "build_type": self.build_type,
             "probes": self.probes or [],
         }
+        if self.users is not None:
+            out["users"] = self.users
+        return out
 
 
 def _resolve_adb(adb_path: str | None = None) -> str:
@@ -109,7 +113,29 @@ def parse_adb_devices_output(text: str) -> list[dict[str, str | None]]:
     return devices
 
 
-def list_devices(adb_path: str | None = None, *, include_details: bool = True) -> list[DeviceRecord]:
+_PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}")
+
+
+def parse_pm_list_users_output(text: str) -> list[dict[str, Any]]:
+    """Parse ``pm list users`` lines such as ``UserInfo{10:Work profile:1030} running``."""
+    users: list[dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        m = _PM_USER_RE.search(raw_line)
+        if m:
+            users.append(
+                {
+                    "id": int(m.group(1)),
+                    "name": m.group(2),
+                    "flags": m.group(3),
+                    "running": "running" in raw_line[m.end():],
+                }
+            )
+    return users
+
+
+def list_devices(
+    adb_path: str | None = None, *, include_details: bool = True, include_users: bool = False
+) -> list[DeviceRecord]:
     adb = _resolve_adb(adb_path)
     proc = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:
@@ -150,6 +176,7 @@ def list_devices(adb_path: str | None = None, *, include_details: bool = True) -
                 abi=props.get("abi"),
                 build_type=props.get("build_type"),
                 probes=installed_probes,
+                users=client.list_users() if include_users else None,
             )
         )
     return records
@@ -158,9 +185,17 @@ def list_devices(adb_path: str | None = None, *, include_details: bool = True) -
 class AdbClient:
     """Device-bound ADB client. Always passes `-s <serial>` on every command."""
 
-    def __init__(self, serial: str | None = None, adb_path: str | None = None) -> None:
+    # Class-level default keeps instances built via object.__new__ (tests) behaving like user_id=None.
+    user_id: int | None = None
+
+    def __init__(self, serial: str | None = None, adb_path: str | None = None, user_id: int | None = None) -> None:
         self.adb = _resolve_adb(adb_path)
         self.serial = self._resolve_serial(serial)
+        self.user_id = user_id
+
+    def _user_args(self) -> list[str]:
+        """``["--user", <id>]`` when bound to an Android user, else nothing (byte-identical legacy argv)."""
+        return ["--user", str(self.user_id)] if self.user_id is not None else []
 
     def _resolve_serial(self, serial: str | None) -> str:
         chosen = serial or os.environ.get("CATDROID_SERIAL")
@@ -213,12 +248,19 @@ class AdbClient:
         raw = props.get("sdk", "")
         return int(raw) if raw.isdigit() else 0
 
+    def list_users(self) -> list[dict[str, Any]]:
+        """List Android users / profiles (``pm list users``): ``[{id, name, flags, running}]``."""
+        proc = self.run(["shell", "pm", "list", "users"], timeout=8.0)
+        if proc.returncode != 0:
+            return []
+        return parse_pm_list_users_output(proc.stdout)
+
     def is_package_installed(self, pkg: str) -> bool:
-        proc = self.run(["shell", "pm", "path", pkg], timeout=8.0)
+        proc = self.run(["shell", "pm", "path", *self._user_args(), pkg], timeout=8.0)
         return proc.returncode == 0 and "package:" in proc.stdout
 
     def detect_installed_probes(self) -> list[dict[str, Any]]:
-        tracked = state.list_probes(self.serial)
+        tracked = state.list_probes(self.serial, user_id=self.user_id)
         by_pkg: dict[str, dict[str, Any]] = {}
         for rec in tracked:
             pkg = str(rec.get("package_name", ""))
@@ -228,7 +270,7 @@ class AdbClient:
                 by_pkg[pkg] = item
 
         # Also catch default or catdroid-named probes installed outside state.json
-        proc = self.run(["shell", "pm", "list", "packages", "catdroid"], timeout=8.0)
+        proc = self.run(["shell", "pm", "list", "packages", *self._user_args(), "catdroid"], timeout=8.0)
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
                 line = line.strip()
@@ -424,7 +466,7 @@ class AdbClient:
                 )
 
         def build_args(bypass: bool) -> list[str]:
-            args = ["install", "-r"]
+            args = ["install", *self._user_args(), "-r"]
             if grant_permissions:
                 args.append("-g")
             if bypass:
@@ -508,7 +550,7 @@ class AdbClient:
                 temp_apk.unlink(missing_ok=True)
 
     def uninstall(self, pkg: str) -> dict[str, Any]:
-        proc = self.run(["uninstall", pkg], timeout=25.0)
+        proc = self.run(["uninstall", *self._user_args(), pkg], timeout=25.0)
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
         if proc.returncode != 0 and "DELETE_FAILED_INTERNAL_ERROR" not in combined and "Unknown package" not in combined:
             raise AdbError("ERR_UNINSTALL_FAILED", f"adb uninstall failed: {combined}")
@@ -568,7 +610,7 @@ class AdbClient:
         return {"woke": woke, "still_locked": still_locked}
 
     def pm_grant(self, pkg: str, permission: str) -> dict[str, Any]:
-        proc = self.run(["shell", "pm", "grant", pkg, permission], timeout=10.0)
+        proc = self.run(["shell", "pm", "grant", *self._user_args(), pkg, permission], timeout=10.0)
         raw = f"{proc.stdout}\n{proc.stderr}".strip()
         if "not a changeable permission type" in raw:
             return {"permission": permission, "ok": False, "status": "not_changeable", "raw": raw}
@@ -585,7 +627,7 @@ class AdbClient:
         }
 
     def pm_revoke(self, pkg: str, permission: str) -> dict[str, Any]:
-        proc = self.run(["shell", "pm", "revoke", pkg, permission], timeout=10.0)
+        proc = self.run(["shell", "pm", "revoke", *self._user_args(), pkg, permission], timeout=10.0)
         raw = f"{proc.stdout}\n{proc.stderr}".strip()
         if "not a changeable permission type" in raw:
             return {"permission": permission, "ok": False, "status": "not_changeable", "raw": raw}
@@ -602,13 +644,13 @@ class AdbClient:
         }
 
     def appops_set(self, pkg: str, op: str, mode: str = "allow") -> dict[str, Any]:
-        proc = self.run(["shell", "appops", "set", pkg, op, mode], timeout=10.0)
+        proc = self.run(["shell", "appops", "set", *self._user_args(), pkg, op, mode], timeout=10.0)
         raw = f"{proc.stdout}\n{proc.stderr}".strip()
         ok = proc.returncode == 0 and "Exception" not in raw and "Error" not in raw
         return {"op": op, "mode": mode, "ok": ok, "raw": raw}
 
     def appops_get(self, pkg: str) -> dict[str, str]:
-        proc = self.run(["shell", "appops", "get", pkg], timeout=10.0)
+        proc = self.run(["shell", "appops", "get", *self._user_args(), pkg], timeout=10.0)
         if proc.returncode != 0:
             return {}
         ops: dict[str, str] = {}
@@ -690,7 +732,7 @@ class AdbClient:
         """Pull the base APK of ``pkg`` and return its binary ``AndroidManifest.xml`` (None on failure)."""
         temp_apk: Path | None = None
         try:
-            proc = self.run(["shell", "pm", "path", pkg], timeout=8.0)
+            proc = self.run(["shell", "pm", "path", *self._user_args(), pkg], timeout=8.0)
             if proc.returncode != 0:
                 return None
             apk_path = next(
@@ -721,7 +763,7 @@ class AdbClient:
     def wakeup_provider(self, pkg: str) -> dict[str, Any]:
         uri = f"content://{pkg}.catdroid.bootstrap"
         proc = self.run(
-            ["shell", "content", "call", "--uri", uri, "--method", "wakeup"],
+            ["shell", "content", "call", *self._user_args(), "--uri", uri, "--method", "wakeup"],
             timeout=10.0,
         )
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
@@ -751,6 +793,7 @@ class AdbClient:
                 "shell",
                 "am",
                 "start",
+                *self._user_args(),
                 "-W",
                 "-n",
                 comp,

@@ -20,6 +20,7 @@ JsonOpt = Annotated[bool, typer.Option("--json", help="Emit structured JSON outp
 ObserveOpt = Annotated[bool, typer.Option("--observe", help="Capture host-side logcat/AVC/activity window")]
 ObservePkgOpt = Annotated[str | None, typer.Option("--observe-pkg", help="Package PID to monitor for crashes")]
 TimeoutOpt = Annotated[float | None, typer.Option("--timeout", help="Request timeout in seconds")]
+UserOpt = Annotated[int | None, typer.Option("--user", help="Android user id (e.g. work profile) to target")]
 
 console = Console()
 err_console = Console(stderr=True)
@@ -35,6 +36,7 @@ def _ctx_opts(
     observe: bool = False,
     observe_pkg: str | None = None,
     timeout: float | None = None,
+    user: int | None = None,
 ) -> dict[str, Any]:
     base = ctx.obj if isinstance(ctx.obj, dict) else {}
     return {
@@ -45,6 +47,7 @@ def _ctx_opts(
         "observe": observe or bool(base.get("observe", False)),
         "observe_pkg": observe_pkg if observe_pkg is not None else base.get("observe_pkg"),
         "timeout": timeout if timeout is not None else float(base.get("timeout", 10.0)),
+        "user": user if user is not None else base.get("user"),
     }
 
 
@@ -100,9 +103,14 @@ def _session_from(opts: dict[str, Any]) -> Any:
 
     ``CatDroidSession`` is resolved through ``catdroid.cli.main`` at call time so tests and
     embedders can swap it via ``monkeypatch.setattr("catdroid.cli.main.CatDroidSession", ...)``.
+    ``user_id`` is only forwarded when ``--user`` was given so session doubles that predate it
+    keep working.
     """
     import catdroid.cli.main as _main
 
-    return _main.CatDroidSession(
-        serial=opts["serial"], pkg=opts["pkg"], alias=opts["alias"], timeout_s=opts["timeout"]
-    )
+    kwargs: dict[str, Any] = {
+        "serial": opts["serial"], "pkg": opts["pkg"], "alias": opts["alias"], "timeout_s": opts["timeout"]
+    }
+    if opts.get("user") is not None:
+        kwargs["user_id"] = opts["user"]
+    return _main.CatDroidSession(**kwargs)

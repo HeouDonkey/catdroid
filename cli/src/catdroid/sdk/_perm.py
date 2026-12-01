@@ -36,7 +36,9 @@ class _PermMixin:
     ) -> ManifestSpec:
         import catdroid.sdk.session as _session_mod
 
-        rec = _session_mod.state.get_probe_record(self.serial, alias=self.alias, pkg=self.pkg)
+        rec = _session_mod.state.get_probe_record(
+            self.serial, alias=self.alias, pkg=self.pkg, user_id=getattr(self, "user_id", None)
+        )
         if rec and isinstance(rec.get("manifest_spec"), dict):
             try:
                 spec = _session_mod.ManifestSpec(**rec["manifest_spec"])

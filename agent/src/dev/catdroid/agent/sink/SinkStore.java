@@ -253,24 +253,8 @@ public final class SinkStore {
             }
             PendingIntentEntry entry = new PendingIntentEntry();
             entry.id = String.format(Locale.ROOT, "pi_%03d", nextPendingIntentSeq++);
-            entry.pendingIntent = pi;
             entry.source = source;
-            entry.capturedAtMs = System.currentTimeMillis();
-            try {
-                entry.creatorPackage = pi.getCreatorPackage();
-                entry.creatorUid = pi.getCreatorUid();
-            } catch (Throwable ignored) {
-            }
-            // isImmutable()/isActivity()/... only exist on API 31+; the guard keeps minSdk 29 safe.
-            if (Build.VERSION.SDK_INT >= 31) {
-                try {
-                    entry.isImmutable = pi.isImmutable();
-                    entry.isActivity = pi.isActivity();
-                    entry.isBroadcast = pi.isBroadcast();
-                    entry.isService = pi.isService();
-                } catch (Throwable ignored) {
-                }
-            }
+            describePendingIntent(entry, pi);
             pendingIntents.put(entry.id, entry);
             while (pendingIntents.size() > MAX_PENDING_INTENTS) {
                 Iterator<String> it = pendingIntents.keySet().iterator();
@@ -282,6 +266,37 @@ public final class SinkStore {
             }
             return entry.id;
         }
+    }
+
+    /** Fills {@code entry} with the creator identity and API 31+ type flags of {@code pi}. */
+    public static void describePendingIntent(PendingIntentEntry entry, PendingIntent pi) {
+        entry.pendingIntent = pi;
+        entry.capturedAtMs = System.currentTimeMillis();
+        try {
+            entry.creatorPackage = pi.getCreatorPackage();
+            entry.creatorUid = pi.getCreatorUid();
+        } catch (Throwable ignored) {
+        }
+        // isImmutable()/isActivity()/... only exist on API 31+; the guard keeps minSdk 29 safe.
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                entry.isImmutable = pi.isImmutable();
+                entry.isActivity = pi.isActivity();
+                entry.isBroadcast = pi.isBroadcast();
+                entry.isService = pi.isService();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Summary of a registered {@link PendingIntent} in the {@code sink.pending_intents} entry format. */
+    public static JSONObject pendingIntentSummaryJson(PendingIntentEntry entry) throws JSONException {
+        if (entry == null) {
+            return null;
+        }
+        JSONObject out = entry.toJson();
+        out.put("pi_id", entry.id != null ? entry.id : JSONObject.NULL);
+        return out;
     }
 
     /** Registers every {@link PendingIntent} found in {@code intent}'s extras (nested up to depth 3). */

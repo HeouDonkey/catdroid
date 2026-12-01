@@ -21,6 +21,7 @@ from catdroid.cli._common import (
     PkgOpt,
     SerialOpt,
     TimeoutOpt,
+    UserOpt,
     _ctx_opts,
     _emit_json,
     _handle_result,
@@ -59,6 +60,7 @@ __all__ = [
     "PkgOpt",
     "SerialOpt",
     "TimeoutOpt",
+    "UserOpt",
     "_ctx_opts",
     "_emit_json",
     "_handle_result",
@@ -97,6 +99,7 @@ def main_callback(
     serial: str | None = typer.Option(None, "-s", "--serial", help="ADB device serial (or CATDROID_SERIAL)"),
     pkg: str | None = typer.Option(None, "-p", "--pkg", help="Target CatDroid probe package name"),
     alias: str | None = typer.Option(None, "-a", "--alias", help="Target spawned probe alias"),
+    user: int | None = typer.Option(None, "--user", help="Android user id (e.g. work profile) to target"),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
     observe: bool = typer.Option(False, "--observe", help="Capture host-side logcat/AVC/activity window"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg", help="Target package PID to monitor for crashes"),
@@ -106,6 +109,7 @@ def main_callback(
         "serial": serial,
         "pkg": pkg,
         "alias": alias,
+        "user": user,
         "json": json_out,
         "observe": observe,
         "observe_pkg": observe_pkg,
@@ -164,12 +168,13 @@ def doctor(
 def devices(
     ctx: typer.Context,
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
+    users: bool = typer.Option(False, "--users", help="Also list Android users / work profiles per device"),
 ) -> None:
     """List online Android devices and installed CatDroid probe instances."""
     opts = _ctx_opts(ctx, json_out=json_out)
 
     def _run() -> dict[str, Any]:
-        devs = [d.to_dict() for d in list_devices()]
+        devs = [d.to_dict() for d in list_devices(include_users=users)]
         return {"ok": True, "outcome": "allowed", "count": len(devs), "data": {"devices": devs}}
 
     _run_with_errors(_run, as_json=opts["json"], title="Connected Devices")
@@ -219,10 +224,11 @@ def spawn(
         help="Seconds to wait for adb install (auto-confirm handles safe installer prompts automatically)",
     ),
     bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
+    user: int | None = typer.Option(None, "--user", help="Android user id (e.g. work profile) to install into"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Synthesize a custom-manifest CatDroid probe APK in pure Python, sign v2, install, and verify ping."""
-    opts = _ctx_opts(ctx, serial=serial, json_out=json_out)
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out, user=user)
 
     def _run() -> dict[str, Any]:
         resolved_perms = resolve_permissions(perm, perm_preset)
@@ -250,7 +256,12 @@ def spawn(
             sink_read_permission=sink_read_perm,
             sink_write_permission=sink_write_perm,
         )
-        session = CatDroidSession(serial=opts["serial"], pkg=spec.package_name, timeout_s=opts["timeout"])
+        session_kwargs: dict[str, Any] = {
+            "serial": opts["serial"], "pkg": spec.package_name, "timeout_s": opts["timeout"]
+        }
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
         return session.spawn(
             spec,
             alias=alias,
@@ -277,13 +288,17 @@ def install_apk_cmd(
     install_timeout: float = typer.Option(35.0, "--install-timeout", help="Seconds to wait for adb install"),
     serial: SerialOpt = None,
     timeout: TimeoutOpt = None,
+    user: UserOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Install a local APK onto the device with optional UI auto-confirmation and conflict recovery."""
-    opts = _ctx_opts(ctx, serial=serial, pkg=pkg, json_out=json_out, timeout=timeout)
+    opts = _ctx_opts(ctx, serial=serial, pkg=pkg, json_out=json_out, timeout=timeout, user=user)
 
     def _run() -> dict[str, Any]:
-        session = CatDroidSession(serial=opts["serial"], timeout_s=opts["timeout"])
+        session_kwargs: dict[str, Any] = {"serial": opts["serial"], "timeout_s": opts["timeout"]}
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
         return session.install_apk(
             apk_path,
             package_name=opts["pkg"],
@@ -303,14 +318,14 @@ def despawn(
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: int | None = typer.Option(None, "--user", help="Android user id (e.g. work profile) to uninstall from"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Uninstall a spawned CatDroid probe and clean up adb forwards and local state."""
-    opts = _ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out)
+    opts = _ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, user=user)
 
     def _run() -> dict[str, Any]:
-        session = CatDroidSession(serial=opts["serial"], pkg=opts["pkg"], alias=opts["alias"])
-        return session.despawn(alias=opts["alias"], pkg=opts["pkg"])
+        return _session_from(opts).despawn(alias=opts["alias"], pkg=opts["pkg"])
 
     _run_with_errors(_run, as_json=opts["json"], title="Despawn")
 

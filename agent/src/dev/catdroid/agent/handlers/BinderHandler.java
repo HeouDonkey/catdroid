@@ -15,6 +15,9 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.Closeable;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /** Binder enumeration, liveness probing, and declarative transact operations. */
@@ -163,6 +166,7 @@ public final class BinderHandler {
 
         Parcel request = Parcel.obtain();
         Parcel reply = oneway ? null : Parcel.obtain();
+        List<Closeable> closeables = new ArrayList<>();
         String tokenWritten = null;
         try {
             if (!interfaceToken.isEmpty()) {
@@ -177,7 +181,7 @@ public final class BinderHandler {
             }
             data.put("interface_token_written",
                     tokenWritten != null ? tokenWritten : JSONObject.NULL);
-            ParcelCodec.encode(request, args, runtime.getAppContext(), runtime.getHandleRegistry());
+            ParcelCodec.encode(request, args, runtime.getAppContext(), runtime.getHandleRegistry(), closeables);
 
             if (oneway) {
                 boolean accepted = binder.transact(code, request, null, IBinder.FLAG_ONEWAY);
@@ -211,6 +215,8 @@ public final class BinderHandler {
         } catch (SecurityException e) {
             return Outcome.of("denied", data, JsonUtil.errorObject(e));
         } finally {
+            // Pipe read ends were dup'ed into the transaction (or never sent); release our copies.
+            ParcelCodec.closeAll(closeables);
             request.recycle();
             if (reply != null) {
                 reply.recycle();
