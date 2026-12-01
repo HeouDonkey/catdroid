@@ -39,6 +39,7 @@ from catdroid.cli.cmd_ipc import (
     service_app,
     sink_app,
 )
+from catdroid.cli.cmd_campaign import register_campaign_commands
 from catdroid.cli.cmd_m3 import binder_app, dex_app, socket_app
 from catdroid.cli.cmd_perm import perm_app, ui_app
 from catdroid.cli.cmd_recon import register_recon_commands, spike_app, vis_app
@@ -91,6 +92,7 @@ app.add_typer(dex_app, name="dex")
 app.add_typer(perm_app, name="perm")
 app.add_typer(ui_app, name="ui")
 register_recon_commands(app)
+register_campaign_commands(app)
 
 
 @app.callback()

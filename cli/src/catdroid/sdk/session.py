@@ -29,6 +29,7 @@ from catdroid.spawn import (
     resolve_permissions,
 )
 from catdroid.sdk._base import _SessionBase
+from catdroid.sdk._campaign import _CampaignMixin
 from catdroid.sdk._ipc import _IpcMixin
 from catdroid.sdk._lifecycle import _LifecycleMixin
 from catdroid.sdk._lowlevel import _LowLevelMixin
@@ -64,6 +65,7 @@ class CatDroidSession(
     _IpcMixin,
     _LowLevelMixin,
     _PermMixin,
+    _CampaignMixin,
     _SessionBase,
 ):
     """High-level programmatic session bound to one device serial and probe persona."""
