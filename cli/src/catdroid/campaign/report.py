@@ -67,7 +67,8 @@ def _target_pkg(payload: dict[str, Any]) -> str:
 def _kv_table(rows: list[tuple[str, Any]]) -> list[str]:
     lines = ["| Field | Value |", "| --- | --- |"]
     for key, value in rows:
-        lines.append(f"| {key} | {_scalar(value).replace('|', '\\|') or '-'} |")
+        escaped = _scalar(value).replace("|", "\\|") or "-"
+        lines.append(f"| {key} | {escaped} |")
     return lines
 
 
