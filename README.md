@@ -1,5 +1,11 @@
 # CatDroid
 
+[![CI](https://github.com/HeouDonkey/catdroid/actions/workflows/ci.yml/badge.svg)](https://github.com/HeouDonkey/catdroid/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](cli/pyproject.toml)
+[![Android 10-17](https://img.shields.io/badge/Android-10--17%20(API%2029--37)-3DDC84.svg)](docs/SPEC.md)
+[![MCP 2.0](https://img.shields.io/badge/MCP-2.0%20(13%20tools)-6f42c1.svg)](skills/catdroid/SKILL.md)
+
 **AI-agent-native, zero-permission dynamic security probe for non-rooted Android.**
 
 CatDroid installs a throwaway third-party app (the *probe*) and runs every IPC, Binder,
@@ -56,10 +62,11 @@ uv sync                 # runtime + dev deps (mcp, typer, rich, pydantic, crypto
 uv run catdroid doctor  # toolchain + agent DEX + devices
 ```
 
-Plain pip:
+Plain pip (from a local checkout or directly from GitHub):
 
 ```bash
 pip install ./cli        # exposes the `catdroid` entry point
+pip install "git+https://github.com/HeouDonkey/catdroid.git#subdirectory=cli"
 ```
 
 Optional shell completion: `catdroid --install-completion`.
@@ -210,6 +217,11 @@ primitives plus `parcelable:clip_data`, `parcelable:pending_intent`, and `parcel
 - [`skills/catdroid/SKILL.md`](skills/catdroid/SKILL.md) — agent hunting playbook: loop, outcome
   semantics, typed Parcel shorthand, DEX templates.
 - [`examples/`](examples) — DEX snippets and SDK quickstart.
+- [`SECURITY.md`](SECURITY.md) — authorized testing scope, reproducible agent DEX verification, and vulnerability disclosure.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, invariants, and PR checklist.
+- [`CHANGELOG.md`](CHANGELOG.md) — release history.
+- Reproducible agent DEX: `python3 scripts/build_agent.py` rebuilds
+  `cli/src/catdroid/assets/agent-classes.dex` and `catdroid-api.jar` directly from `agent/src/`.
 
 ## Safety and limitations
 

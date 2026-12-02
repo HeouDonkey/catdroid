@@ -1,0 +1,36 @@
+name: Device / OEM ROM Compatibility
+description: Report HiddenApiBypass, ui_confirm, install, or binder quirks on a specific Android device or ROM
+title: "[Device Compat]: "
+labels: ["device-compat", "oem-quirk"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        OEM Android skins (ColorOS, HyperOS, OneUI, OriginOS, MagicOS, etc.) vary in installer popups and ART hidden-API enforcement. Sharing exact diagnostics helps harden CatDroid across devices.
+  - type: input
+    id: device_info
+    attributes:
+      label: Device Model, ROM & Android Version
+      placeholder: "e.g. Xiaomi 14 / HyperOS 2.0 / Android 15 (SDK 35)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - ui_confirm / APK install popup
+        - HiddenApiBypass / spike hidden-api
+        - binder inspect / binder invoke
+        - AXML manifest parsing / surface
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (`catdroid doctor --json` / `catdroid spike hidden-api --json`)
+      description: For `ui_confirm` issues, please also mention visible button text / activity name if possible.
+      render: json
+    validations:
+      required: true

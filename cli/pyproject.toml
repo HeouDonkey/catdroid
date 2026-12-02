@@ -2,7 +2,38 @@
 name = "catdroid"
 version = "0.1.0"
 description = "Modern, CLI & AI-Agent-native zero-permission dynamic Android security probe"
+readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "HeouDonkey" },
+]
+keywords = [
+    "android",
+    "android-security",
+    "security",
+    "pentesting",
+    "dynamic-analysis",
+    "binder",
+    "adb",
+    "mcp",
+    "ai-agents",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "typer>=0.12.0",
     "rich>=13.7.0",
@@ -10,6 +41,13 @@ dependencies = [
     "cryptography>=42.0.0",
     "mcp>=1.2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/HeouDonkey/catdroid"
+Repository = "https://github.com/HeouDonkey/catdroid"
+Issues = "https://github.com/HeouDonkey/catdroid/issues"
+Changelog = "https://github.com/HeouDonkey/catdroid/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/HeouDonkey/catdroid/blob/main/docs/SPEC.md"
 
 [dependency-groups]
 dev = [

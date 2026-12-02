@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/HeouDonkey/catdroid/security/advisories/new
+    about: Report vulnerabilities in CatDroid privately via GitHub Security Advisories.
+  - name: Questions & Hunting Tips
+    url: https://github.com/HeouDonkey/catdroid/discussions
+    about: Ask questions or share probing snippets, MCP setups, and hunting workflows.

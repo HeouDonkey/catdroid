@@ -11,6 +11,7 @@ SDK_CANDIDATES = [
     os.environ.get("ANDROID_HOME"),
     os.environ.get("ANDROID_SDK_ROOT"),
     "/opt/android-sdk",
+    "/usr/local/lib/android/sdk",
     str(Path.home() / "android-sdk"),
     str(Path.home() / "Android" / "Sdk"),
 ]

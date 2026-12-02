@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug in CatDroid CLI, SDK, MCP server, or Java agent
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please ensure your report relates to authorized testing workflows.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact `catdroid` command(s) (with `--json`) or SDK snippet.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command JSON output & tracebacks
+      description: Paste relevant JSON output or stderr tracebacks (redact any target package secrets).
+      render: json
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `catdroid doctor --json` and `catdroid devices --json`.
+      placeholder: |
+        - CatDroid version / commit:
+        - Host OS & Python version:
+        - Device model & Android version / SDK:
+    validations:
+      required: true

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test & Build (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK tools (android.jar, d8, aidl)
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          HAS_JAR=$(find "${SDK_ROOT}/platforms" -maxdepth 2 -name android.jar 2>/dev/null | head -n1 || true)
+          HAS_D8=$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -name d8 2>/dev/null | head -n1 || true)
+          HAS_AIDL=$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -name aidl 2>/dev/null | head -n1 || true)
+          if [ -z "$HAS_JAR" ] || [ -z "$HAS_D8" ] || [ -z "$HAS_AIDL" ]; then
+            SDKMGR=$(command -v sdkmanager || find "${SDK_ROOT}/cmdline-tools" -name sdkmanager 2>/dev/null | head -n1 || true)
+            if [ -z "$SDKMGR" ]; then
+              echo "::error::Could not locate sdkmanager under ${SDK_ROOT}"
+              exit 1
+            fi
+            yes | "$SDKMGR" --licenses >/dev/null || true
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+      - name: Set up uv & Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: cli/uv.lock
+
+      - name: Rebuild Java agent from source & enforce DEX budget
+        shell: bash
+        run: |
+          python3 scripts/build_agent.py
+          python3 -c '
+          from pathlib import Path
+          dex = Path("cli/src/catdroid/assets/agent-classes.dex")
+          jar = Path("cli/src/catdroid/assets/catdroid-api.jar")
+          assert dex.is_file() and jar.is_file()
+          size = dex.stat().st_size
+          print(f"agent-classes.dex: {size} bytes")
+          assert size <= 180_000, f"DEX exceeds 180 KB budget: {size}"
+          '
+
+      - name: Install dependencies & run pytest
+        working-directory: cli
+        run: |
+          uv sync --frozen
+          uv run pytest -q
+
+      - name: Verify wheel & sdist bundle agent assets
+        working-directory: cli
+        run: |
+          uv build --out-dir dist-ci
+          uv run python -c '
+          import glob, zipfile
+          wheels = glob.glob("dist-ci/*.whl")
+          sdists = glob.glob("dist-ci/*.tar.gz")
+          assert len(wheels) == 1 and len(sdists) == 1
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "catdroid/assets/agent-classes.dex" in names
+          assert "catdroid/assets/catdroid-api.jar" in names
+          print(f"Verified wheel: {wheels[0]} ({len(names)} entries)")
+          '
