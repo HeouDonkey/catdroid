@@ -6,9 +6,9 @@ import android.os.Parcel;
 import android.os.RemoteException;
 
 import dev.catdroid.agent.AgentRuntime;
+import dev.catdroid.agent.binder.AidlInspector;
 import dev.catdroid.agent.binder.ParcelCodec;
 import dev.catdroid.agent.binder.ServiceManagerBridge;
-import dev.catdroid.agent.state.HandleRegistry;
 import dev.catdroid.agent.util.JsonUtil;
 
 import org.json.JSONArray;
@@ -81,70 +81,55 @@ public final class BinderHandler {
         return Outcome.allowed(data);
     }
 
+    public static Outcome inspect(AgentRuntime runtime, JSONObject params) throws JSONException {
+        return AidlInspector.inspect(runtime, params);
+    }
+
+    public static Outcome invoke(AgentRuntime runtime, JSONObject params) throws JSONException {
+        return AidlInspector.invoke(runtime, params);
+    }
+
     public static Outcome ping(AgentRuntime runtime, JSONObject params) throws JSONException {
         JSONObject data = new JSONObject();
+        AidlInspector.BinderTarget target = AidlInspector.resolveTarget(runtime, params, data);
+        if (target.failure != null) {
+            return target.failure;
+        }
+        IBinder binder = target.binder;
         String service = params.optString("service", "").trim();
         String handleId = params.optString("handle_id", "").trim();
-        if (service.isEmpty() && handleId.isEmpty()) {
-            throw new IllegalArgumentException("Missing required 'service' or 'handle_id' parameter");
-        }
-
-        IBinder binder;
-        if (!handleId.isEmpty()) {
-            data.put("handle_id", handleId);
-            try {
-                binder = runtime.getHandleRegistry().resolveBinder(handleId);
-            } catch (HandleRegistry.StaleHandleException e) {
-                return Outcome.of("target_died", data, HandleRegistry.errorFor(e));
-            }
-        } else {
-            data.put("service", service);
-            binder = ServiceManagerBridge.checkService(service);
-            if (binder == null) {
-                return Outcome.of("not_found", data,
-                        JsonUtil.simpleError("ERR_SERVICE_NOT_FOUND",
-                                "Service " + service + " is not registered or not findable from this SELinux domain"));
-            }
-        }
 
         data.put("alive", binder.pingBinder());
         String descriptor = ParcelCodec.safeDescriptor(binder);
         data.put("interface_descriptor", descriptor != null ? descriptor : JSONObject.NULL);
         data.put("is_binder_alive", binder.isBinderAlive());
         if (params.optBoolean("cache_handle", false)) {
+            String source = !service.isEmpty() ? "service:" + service : "handle:" + handleId;
             data.put("cached_handle_id",
-                    runtime.getHandleRegistry().registerBinder(binder, "service:" + service));
+                    runtime.getHandleRegistry().registerBinder(binder, source));
         }
         return Outcome.allowed(data);
     }
 
     public static Outcome transact(AgentRuntime runtime, JSONObject params) throws JSONException {
         JSONObject data = new JSONObject();
+        AidlInspector.BinderTarget target = AidlInspector.resolveTarget(runtime, params, data);
+        if (target.failure != null) {
+            return target.failure;
+        }
+        IBinder binder = target.binder;
         String service = params.optString("service", "").trim();
-        String handleId = params.optString("handle_id", "").trim();
-        if (service.isEmpty() && handleId.isEmpty()) {
-            throw new IllegalArgumentException("Missing required 'service' or 'handle_id' parameter");
-        }
 
-        IBinder binder;
-        if (!handleId.isEmpty()) {
-            data.put("handle_id", handleId);
-            try {
-                binder = runtime.getHandleRegistry().resolveBinder(handleId);
-            } catch (HandleRegistry.StaleHandleException e) {
-                return Outcome.of("target_died", data, HandleRegistry.errorFor(e));
-            }
+        String methodName = params.optString("method", "").trim();
+        String interfaceToken = params.optString("interface_token", "");
+        int code;
+        if (!methodName.isEmpty()) {
+            code = AidlInspector.resolveTransactionCode(binder, interfaceToken, methodName);
+            data.put("method", methodName);
+            data.put("resolved_code", code);
         } else {
-            data.put("service", service);
-            binder = ServiceManagerBridge.checkService(service);
-            if (binder == null) {
-                return Outcome.of("not_found", data,
-                        JsonUtil.simpleError("ERR_SERVICE_NOT_FOUND",
-                                "Service " + service + " is not registered or not findable from this SELinux domain"));
-            }
+            code = resolveCode(params);
         }
-
-        int code = resolveCode(params);
         boolean oneway = params.optBoolean("oneway", false);
         boolean readException = params.optBoolean("read_exception", true);
         // System transactions (INTERFACE/PING/DUMP/SHELL, all >= 0x5f000000) return raw
@@ -153,7 +138,6 @@ public final class BinderHandler {
             readException = false;
         }
         boolean autoToken = params.optBoolean("auto_token", true);
-        String interfaceToken = params.optString("interface_token", "");
         int maxReplyBytes = params.optInt("max_reply_bytes", 4096);
         JSONArray args = params.optJSONArray("args");
         JSONArray replySpec = params.optJSONArray("reply_spec");

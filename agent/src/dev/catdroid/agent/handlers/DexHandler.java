@@ -99,7 +99,7 @@ public final class DexHandler {
             methodName = "run";
         }
         boolean capture = params.optBoolean("capture_stdout", true);
-        boolean exempt = params.optBoolean("exempt_hidden_api", false);
+        boolean exempt = params.optBoolean("exempt_hidden_api", true);
         JSONObject args = params.optJSONObject("args");
         if (args == null) {
             args = new JSONObject();
@@ -134,6 +134,10 @@ public final class DexHandler {
         try {
             if (exempt) {
                 data.put("hidden_api_exempt", HiddenApiBypass.exemptAll(null));
+                String strategy = HiddenApiBypass.getActiveStrategy();
+                if (strategy != null) {
+                    data.put("hidden_api_strategy", strategy);
+                }
             }
 
             ClassLoader parent = DexHandler.class.getClassLoader();

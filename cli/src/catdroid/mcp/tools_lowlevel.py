@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from catdroid.mcp._core import _guard, mcp_server
+from catdroid.protocol import parse_invoke_arg
 
 # ---------------------------------------------------------------------------
 # 8. Binder
@@ -14,10 +15,12 @@ from catdroid.mcp._core import _guard, mcp_server
 @mcp_server.tool(
     name="catdroid_binder",
     description=(
-        "Raw Binder access without root. operation='list' enumerates ServiceManager services "
-        "(optionally probing SELinux find reachability); operation='ping' resolves a service or "
-        "cached handle and reads its interface descriptor; operation='transact' performs a "
-        "declarative Parcel transact with typed args and reply decoding. Args accept typed dicts "
+        "Raw & hidden-AIDL Binder access without root. operation='list' enumerates ServiceManager "
+        "services; operation='ping' resolves a service/handle and reads its descriptor; "
+        "operation='inspect' reflects <descriptor>$Stub methods and TRANSACTION_* codes after "
+        "HiddenApiBypass; operation='invoke' calls a hidden AIDL method through Stub.asInterface "
+        "with JSON or typed args; operation='transact' performs a raw Parcel transact (pass code "
+        "or method name to auto-resolve Stub.TRANSACTION_<method>). Args accept typed dicts "
         "{'t','v'} or shorthand strings ('s:x', 'i32:1', 'token:android.app.IActivityManager', "
         "'parcelable:intent:{...}', 'parcel_blob:[...]')."
     ),
@@ -35,6 +38,9 @@ def catdroid_binder(
     limit: int = 100,
     cache_handle: bool = False,
     code: str = "PING",
+    method: str = "",
+    interface_name: str = "",
+    param_types: list[str] | None = None,
     interface_token: str = "",
     auto_token: bool = True,
     args: list[Any] | None = None,
@@ -64,7 +70,28 @@ def catdroid_binder(
             cache_handle=cache_handle,
             observe=observe,
         )
+    if op == "inspect":
+        return session.binder_inspect(
+            service=service,
+            handle_id=handle_id,
+            interface_name=interface_name or interface_token,
+            filter_str=filter_str,
+            limit=limit,
+            observe=observe,
+        )
+    if op == "invoke":
+        parsed = [parse_invoke_arg(item) for item in (args or [])]
+        return session.binder_invoke(
+            method,
+            service=service,
+            handle_id=handle_id,
+            interface_name=interface_name or interface_token,
+            args=parsed,
+            param_types=list(param_types) if param_types else None,
+            observe=observe,
+        )
     if op == "transact":
+        extra: dict[str, Any] = {"method": method} if method else {}
         return session.binder_transact(
             service=service,
             handle_id=handle_id,
@@ -77,8 +104,9 @@ def catdroid_binder(
             read_exception=read_exception,
             max_reply_bytes=max_reply_bytes,
             observe=observe,
+            **extra,
         )
-    raise ValueError("catdroid_binder operation must be list, ping, or transact")
+    raise ValueError("catdroid_binder operation must be list, ping, inspect, invoke, or transact")
 
 
 # ---------------------------------------------------------------------------
@@ -134,11 +162,10 @@ def catdroid_socket(
 @mcp_server.tool(
     name="catdroid_dex_run",
     description=(
-        "Compile Java on the host (javac + d8, SHA-256 cached) and execute it inside the probe "
-        "from an in-memory DEX via InMemoryDexClassLoader. Provide exactly one of code, file, or "
-        "dex_file. Entrypoints may be `public static JSONObject run(Context, JSONObject)` or "
-        "`public static JSONObject run(ProbeContext)`. Returns the snippet result, captured "
-        "stdout/stderr, logs, and compile metadata."
+        "Compile Java (with optional .aidl files and compile-only extra_classpath JARs) on the "
+        "host (aidl + javac + d8, SHA-256 cached) and execute it inside the probe from an "
+        "in-memory DEX via InMemoryDexClassLoader (exempt_hidden_api defaults to true). Provide "
+        "exactly one of code, file, or dex_file."
     ),
 )
 @_guard
@@ -154,11 +181,22 @@ def catdroid_dex_run(
     args: dict[str, Any] | None = None,
     use_cache: bool = True,
     capture_stdout: bool = True,
-    exempt_hidden_api: bool = False,
+    exempt_hidden_api: bool = True,
+    extra_classpath: list[str] | None = None,
+    aidl_files: list[str] | None = None,
+    aidl_include_dirs: list[str] | None = None,
     observe: bool = False,
     observe_pkg: str | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
+
+    extra: dict[str, Any] = {}
+    if extra_classpath:
+        extra["extra_classpath"] = list(extra_classpath)
+    if aidl_files:
+        extra["aidl_files"] = list(aidl_files)
+    if aidl_include_dirs:
+        extra["aidl_include_dirs"] = list(aidl_include_dirs)
 
     return _srv_mod._session(serial, alias, pkg).dex_run_java(
         code=code,
@@ -172,4 +210,5 @@ def catdroid_dex_run(
         exempt_hidden_api=exempt_hidden_api,
         observe=observe,
         observe_pkg=observe_pkg,
+        **extra,
     )

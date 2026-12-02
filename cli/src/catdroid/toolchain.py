@@ -26,6 +26,7 @@ class ToolchainInfo:
     apksigner: str | None
     zipalign: str | None
     android_jars: list[dict[str, object]]
+    aidl: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -36,6 +37,7 @@ class ToolchainInfo:
             "aapt2": self.aapt2,
             "apksigner": self.apksigner,
             "zipalign": self.zipalign,
+            "aidl": self.aidl,
             "android_jars": self.android_jars,
         }
 
@@ -109,4 +111,5 @@ def inspect_toolchain() -> ToolchainInfo:
         apksigner=find_tool("apksigner", roots),
         zipalign=find_tool("zipalign", roots),
         android_jars=find_android_jars(roots),
+        aidl=find_tool("aidl", roots),
     )

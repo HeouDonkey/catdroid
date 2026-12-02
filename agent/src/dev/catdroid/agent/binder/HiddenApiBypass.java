@@ -28,6 +28,7 @@ import java.util.List;
 public final class HiddenApiBypass {
 
     private static volatile boolean sExempted;
+    private static volatile String sActiveStrategy;
     private static DiscoveryResult sCachedDiscovery;
 
     private HiddenApiBypass() {
@@ -79,13 +80,32 @@ public final class HiddenApiBypass {
         }
     }
 
+    public static String getActiveStrategy() {
+        return sActiveStrategy;
+    }
+
+    private static boolean verifyExempted() {
+        try {
+            Class<?> vmRuntimeCls = Class.forName("dalvik.system.VMRuntime");
+            Method exempt = vmRuntimeCls.getDeclaredMethod("setHiddenApiExemptions", String[].class);
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Method getService = smCls.getDeclaredMethod("getService", String.class);
+            return exempt != null && getService != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static synchronized boolean exemptAll(JSONObject diagOut) {
         if (sExempted) {
-            if (diagOut != null && sCachedDiscovery != null) {
+            if (diagOut != null) {
                 try {
-                    diagOut.put("discovery", sCachedDiscovery.toJson());
+                    if (sCachedDiscovery != null) {
+                        diagOut.put("discovery", sCachedDiscovery.toJson());
+                    }
                     diagOut.put("exempted", true);
                     diagOut.put("strategy", "cached");
+                    diagOut.put("active_strategy", sActiveStrategy != null ? sActiveStrategy : "unknown");
                 } catch (JSONException ignored) {
                 }
             }
@@ -93,96 +113,173 @@ public final class HiddenApiBypass {
         }
 
         DiscoveryResult disc = new DiscoveryResult();
-        try {
-            Unsafe unsafe = acquireUnsafe();
-            disc.unsafeOk = true;
+        JSONArray attempts = new JSONArray();
+        Throwable lastError = null;
+        String[] strategies = new String[]{"unsafe_dynamic", "double_reflection", "direct_reflection"};
 
-            Method ma = NeverCall.class.getDeclaredMethod("a");
-            Method mb = NeverCall.class.getDeclaredMethod("b");
-            Method mc = NeverCall.class.getDeclaredMethod("stubStaticNoArg");
-            Constructor<NeverCall> ctor = NeverCall.class.getDeclaredConstructor();
-            ma.setAccessible(true);
-            mb.setAccessible(true);
-            mc.setAccessible(true);
-            ctor.setAccessible(true);
-
-            MethodHandles.Lookup lookup = MethodHandles.lookup();
-            MethodHandle mhA = lookup.unreflect(ma);
-            MethodHandle mhB = lookup.unreflect(mb);
-
-            // 1. Dynamically locate Executable.artMethod and MethodHandle.artFieldOrMethod offsets.
-            long[] pairOffsets = findMatchingNativePtrOffsets(unsafe, ma, mb, mhA, mhB);
-            disc.execArtMethodOffset = pairOffsets[0];
-            disc.mhArtFieldOffset = pairOffsets[1];
-
-            long ptrA = unsafe.getLong(ma, disc.execArtMethodOffset);
-            long ptrB = unsafe.getLong(mb, disc.execArtMethodOffset);
-            long ptrC = unsafe.getLong(mc, disc.execArtMethodOffset);
-            long ptrCtor = unsafe.getLong(ctor, disc.execArtMethodOffset);
-
-            long[] ptrs = new long[]{ptrA, ptrB, ptrC, ptrCtor};
-            Arrays.sort(ptrs);
-
-            long minDiff = Long.MAX_VALUE;
-            for (int i = 1; i < ptrs.length; i++) {
-                long diff = ptrs[i] - ptrs[i - 1];
-                if (diff > 0 && diff < minDiff) {
-                    minDiff = diff;
+        for (String strategy : strategies) {
+            JSONObject attempt = new JSONObject();
+            try {
+                attempt.put("strategy", strategy);
+                String vmRuntimeClass;
+                if ("unsafe_dynamic".equals(strategy)) {
+                    vmRuntimeClass = tryUnsafeDynamic(disc);
+                } else if ("double_reflection".equals(strategy)) {
+                    vmRuntimeClass = tryDoubleReflection();
+                } else {
+                    vmRuntimeClass = tryDirectReflection();
                 }
-            }
-            if (minDiff == Long.MAX_VALUE || minDiff <= 0 || minDiff > 256) {
-                throw new IllegalStateException("Unexpected ArtMethod stride: " + minDiff);
-            }
-            disc.artMethodSize = minDiff;
+                attempt.put("ok", true);
+                attempts.put(attempt);
 
-            // 2. Locate Class.methods without reading unknown native addresses: check heap longs near ptrs[0].
-            long minPtr = ptrs[0];
-            long maxPtr = ptrs[ptrs.length - 1];
-            disc.classMethodsOffset = findClassMethodsOffset(unsafe, NeverCall.class, minPtr, maxPtr);
-
-            long neverMethodsPtr = unsafe.getLong(NeverCall.class, disc.classMethodsOffset);
-            disc.neverCallCount = unsafe.getInt(neverMethodsPtr);
-            disc.artMethodBias = minPtr - neverMethodsPtr;
-            sCachedDiscovery = disc;
-
-            // 3. Locate VMRuntime.getRuntime() & VMRuntime.setHiddenApiExemptions(String[])
-            Class<?> vmRuntimeCls = Class.forName("dalvik.system.VMRuntime");
-            ResolvedArtMethod getRuntime = findArtMethod(unsafe, lookup, mc, disc, vmRuntimeCls, "getRuntime", 0);
-            ResolvedArtMethod setExempt = findArtMethod(unsafe, lookup, mc, disc, vmRuntimeCls, "setHiddenApiExemptions", 1);
-
-            if (getRuntime == null || setExempt == null) {
-                throw new IllegalStateException("Failed to locate VMRuntime methods: getRuntime="
-                        + (getRuntime != null) + " setHiddenApiExemptions=" + (setExempt != null));
-            }
-
-            // 4. Invoke materialized Executable methods directly (MethodHandles.reflectAs bypasses hidden API lookup checks).
-            getRuntime.method.setAccessible(true);
-            Object vmRuntime = getRuntime.method.invoke(null);
-            setExempt.method.setAccessible(true);
-            setExempt.method.invoke(vmRuntime, (Object) new String[]{"L"});
-            disc.invokeMode = "reflect_as_invoke";
-
-            sExempted = true;
-            if (diagOut != null) {
-                diagOut.put("discovery", disc.toJson());
-                diagOut.put("exempted", true);
-                diagOut.put("strategy", "unsafe_dynamic");
-                diagOut.put("vm_runtime_class", vmRuntime != null ? vmRuntime.getClass().getName() : "null");
-            }
-            return true;
-        } catch (Throwable t) {
-            disc.error = t.getClass().getName() + ": " + t.getMessage();
-            sCachedDiscovery = disc;
-            if (diagOut != null) {
-                try {
+                sExempted = true;
+                sActiveStrategy = strategy;
+                sCachedDiscovery = disc;
+                if (diagOut != null) {
                     diagOut.put("discovery", disc.toJson());
-                    diagOut.put("exempted", false);
-                    diagOut.put("error", JsonUtil.errorObject(t));
+                    diagOut.put("attempts", attempts);
+                    diagOut.put("exempted", true);
+                    diagOut.put("strategy", strategy);
+                    diagOut.put("active_strategy", strategy);
+                    diagOut.put("vm_runtime_class", vmRuntimeClass);
+                }
+                return true;
+            } catch (Throwable t) {
+                Throwable root = unwrap(t);
+                lastError = root;
+                if ("unsafe_dynamic".equals(strategy)) {
+                    disc.error = root.getClass().getName() + ": " + root.getMessage();
+                }
+                try {
+                    attempt.put("ok", false);
+                    attempt.put("error", JsonUtil.errorObject(root));
+                    attempts.put(attempt);
                 } catch (JSONException ignored) {
                 }
             }
-            return false;
         }
+
+        sCachedDiscovery = disc;
+        if (diagOut != null) {
+            try {
+                diagOut.put("discovery", disc.toJson());
+                diagOut.put("attempts", attempts);
+                diagOut.put("exempted", false);
+                diagOut.put("active_strategy", JSONObject.NULL);
+                if (lastError != null) {
+                    diagOut.put("error", JsonUtil.errorObject(lastError));
+                }
+            } catch (JSONException ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static String tryUnsafeDynamic(DiscoveryResult disc) throws Exception {
+        Unsafe unsafe = acquireUnsafe();
+        disc.unsafeOk = true;
+
+        Method ma = NeverCall.class.getDeclaredMethod("a");
+        Method mb = NeverCall.class.getDeclaredMethod("b");
+        Method mc = NeverCall.class.getDeclaredMethod("stubStaticNoArg");
+        Constructor<NeverCall> ctor = NeverCall.class.getDeclaredConstructor();
+        ma.setAccessible(true);
+        mb.setAccessible(true);
+        mc.setAccessible(true);
+        ctor.setAccessible(true);
+
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle mhA = lookup.unreflect(ma);
+        MethodHandle mhB = lookup.unreflect(mb);
+
+        // 1. Dynamically locate Executable.artMethod and MethodHandle.artFieldOrMethod offsets.
+        long[] pairOffsets = findMatchingNativePtrOffsets(unsafe, ma, mb, mhA, mhB);
+        disc.execArtMethodOffset = pairOffsets[0];
+        disc.mhArtFieldOffset = pairOffsets[1];
+
+        long ptrA = unsafe.getLong(ma, disc.execArtMethodOffset);
+        long ptrB = unsafe.getLong(mb, disc.execArtMethodOffset);
+        long ptrC = unsafe.getLong(mc, disc.execArtMethodOffset);
+        long ptrCtor = unsafe.getLong(ctor, disc.execArtMethodOffset);
+
+        long[] ptrs = new long[]{ptrA, ptrB, ptrC, ptrCtor};
+        Arrays.sort(ptrs);
+
+        long minDiff = Long.MAX_VALUE;
+        for (int i = 1; i < ptrs.length; i++) {
+            long diff = ptrs[i] - ptrs[i - 1];
+            if (diff > 0 && diff < minDiff) {
+                minDiff = diff;
+            }
+        }
+        if (minDiff == Long.MAX_VALUE || minDiff <= 0 || minDiff > 256) {
+            throw new IllegalStateException("Unexpected ArtMethod stride: " + minDiff);
+        }
+        disc.artMethodSize = minDiff;
+
+        // 2. Locate Class.methods without reading unknown native addresses: check heap longs near ptrs[0].
+        long minPtr = ptrs[0];
+        long maxPtr = ptrs[ptrs.length - 1];
+        disc.classMethodsOffset = findClassMethodsOffset(unsafe, NeverCall.class, minPtr, maxPtr);
+
+        long neverMethodsPtr = unsafe.getLong(NeverCall.class, disc.classMethodsOffset);
+        disc.neverCallCount = unsafe.getInt(neverMethodsPtr);
+        disc.artMethodBias = minPtr - neverMethodsPtr;
+        sCachedDiscovery = disc;
+
+        // 3. Locate VMRuntime.getRuntime() & VMRuntime.setHiddenApiExemptions(String[])
+        Class<?> vmRuntimeCls = Class.forName("dalvik.system.VMRuntime");
+        ResolvedArtMethod getRuntime = findArtMethod(unsafe, lookup, mc, disc, vmRuntimeCls, "getRuntime", 0);
+        ResolvedArtMethod setExempt = findArtMethod(unsafe, lookup, mc, disc, vmRuntimeCls, "setHiddenApiExemptions", 1);
+
+        if (getRuntime == null || setExempt == null) {
+            throw new IllegalStateException("Failed to locate VMRuntime methods: getRuntime="
+                    + (getRuntime != null) + " setHiddenApiExemptions=" + (setExempt != null));
+        }
+
+        // 4. Invoke materialized Executable methods directly (MethodHandles.reflectAs bypasses hidden API lookup checks).
+        getRuntime.method.setAccessible(true);
+        Object vmRuntime = getRuntime.method.invoke(null);
+        setExempt.method.setAccessible(true);
+        setExempt.method.invoke(vmRuntime, (Object) new String[]{"L"});
+        disc.invokeMode = "reflect_as_invoke";
+        if (!verifyExempted()) {
+            throw new IllegalStateException("Post-exemption reflection check failed");
+        }
+        return vmRuntime != null ? vmRuntime.getClass().getName() : "null";
+    }
+
+    private static String tryDoubleReflection() throws Exception {
+        Method forName = Class.class.getDeclaredMethod("forName", String.class);
+        Method getDeclaredMethod = Class.class.getDeclaredMethod(
+                "getDeclaredMethod", String.class, Class[].class);
+        Class<?> vmRuntimeCls = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+        Method getRuntime = (Method) getDeclaredMethod.invoke(
+                vmRuntimeCls, "getRuntime", new Class<?>[0]);
+        Method setExempt = (Method) getDeclaredMethod.invoke(
+                vmRuntimeCls, "setHiddenApiExemptions", new Class<?>[]{String[].class});
+        getRuntime.setAccessible(true);
+        setExempt.setAccessible(true);
+        Object vmRuntime = getRuntime.invoke(null);
+        setExempt.invoke(vmRuntime, (Object) new String[]{"L"});
+        if (!verifyExempted()) {
+            throw new IllegalStateException("Post-exemption reflection check failed");
+        }
+        return vmRuntime != null ? vmRuntime.getClass().getName() : "null";
+    }
+
+    private static String tryDirectReflection() throws Exception {
+        Class<?> vmRuntimeCls = Class.forName("dalvik.system.VMRuntime");
+        Method getRuntime = vmRuntimeCls.getDeclaredMethod("getRuntime");
+        getRuntime.setAccessible(true);
+        Object vmRuntime = getRuntime.invoke(null);
+        Method setExempt = vmRuntimeCls.getDeclaredMethod("setHiddenApiExemptions", String[].class);
+        setExempt.setAccessible(true);
+        setExempt.invoke(vmRuntime, (Object) new String[]{"L"});
+        if (!verifyExempted()) {
+            throw new IllegalStateException("Post-exemption reflection check failed");
+        }
+        return vmRuntime != null ? vmRuntime.getClass().getName() : "null";
     }
 
     public static JSONObject runSpike() throws JSONException {

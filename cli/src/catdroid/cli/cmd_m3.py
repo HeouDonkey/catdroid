@@ -7,7 +7,14 @@ from typing import Any
 
 import typer
 
-from catdroid.protocol.typed import parse_extras, parse_json_object, parse_parcel_arg
+from catdroid.cli._common import UserOpt
+from catdroid.protocol.typed import (
+    parse_extras,
+    parse_invoke_arg,
+    parse_json_array,
+    parse_json_object,
+    parse_parcel_arg,
+)
 
 binder_app = typer.Typer(help="Enumerate services, ping binders, and transact declarative Parcels.")
 socket_app = typer.Typer(help="Probe abstract or filesystem UNIX-domain sockets from the sandbox.")
@@ -23,6 +30,7 @@ def binder_list(
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -30,7 +38,7 @@ def binder_list(
     from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
 
     opts = _ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+        ctx, serial=serial, pkg=pkg, alias=alias, user=user, json_out=json_out, timeout=timeout
     )
 
     def _run() -> dict[str, Any]:
@@ -50,6 +58,7 @@ def binder_ping(
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -57,7 +66,7 @@ def binder_ping(
     from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
 
     opts = _ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+        ctx, serial=serial, pkg=pkg, alias=alias, user=user, json_out=json_out, timeout=timeout
     )
 
     def _run() -> dict[str, Any]:
@@ -68,12 +77,112 @@ def binder_ping(
     _run_with_errors(_run, as_json=opts["json"], title="Binder Ping")
 
 
+@binder_app.command("inspect")
+def binder_inspect(
+    ctx: typer.Context,
+    service: str = typer.Option("", "--service", help="ServiceManager service name"),
+    handle_id: str = typer.Option("", "--handle", "-H", help="Existing b_ handle id"),
+    interface_name: str = typer.Option("", "--interface", help="Explicit AIDL interface class name"),
+    filter_str: str = typer.Option("", "--filter", help="Substring filter on method/transaction name"),
+    limit: int = typer.Option(200, "--limit", help="Maximum methods returned"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect a service binder's hidden AIDL Stub methods and TRANSACTION_* codes."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, user=user, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).binder_inspect(
+            service=service,
+            handle_id=handle_id,
+            interface_name=interface_name,
+            filter_str=filter_str,
+            limit=limit,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Binder AIDL Inspect")
+
+
+@binder_app.command("invoke")
+def binder_invoke(
+    ctx: typer.Context,
+    service: str = typer.Option("", "--service", help="ServiceManager service name"),
+    handle_id: str = typer.Option("", "--handle", "-H", help="Existing b_ handle id"),
+    method: str = typer.Option(..., "--method", "-m", help="AIDL method name on <descriptor>$Stub"),
+    interface_name: str = typer.Option("", "--interface", help="Explicit AIDL interface class name"),
+    arg: list[str] = typer.Option(
+        [],
+        "--arg",
+        help="Method arg (plain string, JSON scalar/container, or typed shorthand like i32:1, parcelable:intent:{...})",
+    ),
+    args_json: str = typer.Option("", "--args-json", help="Method arguments as a JSON array"),
+    param_type: list[str] = typer.Option(
+        [],
+        "--param-type",
+        help="Expected parameter type name per arg to disambiguate overloads (repeatable)",
+    ),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
+    observe: bool = typer.Option(False, "--observe"),
+    observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Invoke a hidden AIDL method via Stub.asInterface(binder) after HiddenApiBypass."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx,
+        serial=serial,
+        pkg=pkg,
+        alias=alias,
+        user=user,
+        json_out=json_out,
+        observe=observe,
+        observe_pkg=observe_pkg,
+        timeout=timeout,
+    )
+
+    def _run() -> dict[str, Any]:
+        if args_json.strip() and arg:
+            raise ValueError("Pass either --args-json or repeatable --arg, not both")
+        parsed_args = (
+            parse_json_array(args_json, what="--args-json")
+            if args_json.strip()
+            else [parse_invoke_arg(raw) for raw in arg]
+        )
+        return _session_from(opts).binder_invoke(
+            method,
+            service=service,
+            handle_id=handle_id,
+            interface_name=interface_name,
+            args=parsed_args,
+            param_types=list(param_type) or None,
+            observe=opts["observe"],
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Binder AIDL Invoke")
+
+
 @binder_app.command("transact")
 def binder_transact(
     ctx: typer.Context,
     service: str = typer.Option("", "--service", help="ServiceManager service name"),
     handle_id: str = typer.Option("", "--handle", "-H", help="Existing b_ handle id"),
     code: str = typer.Option("PING", "--code", help="Numeric code or PING/INTERFACE/DUMP/SHELL/FIRST"),
+    method: str = typer.Option(
+        "", "--method", help="Resolve Stub.TRANSACTION_<method> code automatically via HiddenApiBypass"
+    ),
     interface_token: str = typer.Option("", "--interface-token", help="Explicit writeInterfaceToken value"),
     auto_token: bool = typer.Option(
         True, "--auto-token/--no-auto-token", help="Auto-write binder.getInterfaceDescriptor()"
@@ -88,6 +197,7 @@ def binder_transact(
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
     timeout: float | None = typer.Option(None, "--timeout"),
@@ -101,6 +211,7 @@ def binder_transact(
         serial=serial,
         pkg=pkg,
         alias=alias,
+        user=user,
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
@@ -109,6 +220,7 @@ def binder_transact(
 
     def _run() -> dict[str, Any]:
         args = [parse_parcel_arg(raw) for raw in arg]
+        extra: dict[str, Any] = {"method": method} if method else {}
         return _session_from(opts).binder_transact(
             service=service,
             handle_id=handle_id,
@@ -121,6 +233,7 @@ def binder_transact(
             read_exception=read_exception,
             max_reply_bytes=max_reply_bytes,
             observe=opts["observe"],
+            **extra,
         )
 
     _run_with_errors(_run, as_json=opts["json"], title="Binder Transact")
@@ -188,7 +301,25 @@ def dex_run(
     args_json: str = typer.Option("", "--args-json", help="Entrypoint args as a JSON object"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the SHA-256 DEX compile cache"),
     exempt_hidden_api: bool = typer.Option(
-        False, "--exempt-hidden-api", help="Apply HiddenApiBypass before loading the DEX"
+        True,
+        "--exempt-hidden-api/--no-exempt-hidden-api",
+        help="Apply HiddenApiBypass before loading the DEX (default: enabled)",
+    ),
+    extra_classpath: list[Path] = typer.Option(
+        [],
+        "--cp",
+        "--classpath",
+        help="Compile-only extra JAR or classes directory (repeatable)",
+    ),
+    aidl_files: list[Path] = typer.Option(
+        [],
+        "--aidl",
+        help="AIDL file to compile with aidl -> javac -> d8 before running (repeatable)",
+    ),
+    aidl_include: list[Path] = typer.Option(
+        [],
+        "--aidl-include",
+        help="Additional -I search root for .aidl imports (repeatable)",
     ),
     capture_stdout: bool = typer.Option(
         True, "--capture-stdout/--no-capture-stdout", help="Capture per-thread stdout/stderr"
@@ -196,6 +327,7 @@ def dex_run(
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
     timeout: float | None = typer.Option(None, "--timeout"),
@@ -209,6 +341,7 @@ def dex_run(
         serial=serial,
         pkg=pkg,
         alias=alias,
+        user=user,
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
@@ -223,6 +356,14 @@ def dex_run(
         parsed_args = parse_json_object(args_json, what="--args-json") or {}
         parsed_args.update(parse_extras(arg))
 
+        extra: dict[str, Any] = {}
+        if extra_classpath:
+            extra["extra_classpath"] = [str(p) for p in extra_classpath]
+        if aidl_files:
+            extra["aidl_files"] = [str(p) for p in aidl_files]
+        if aidl_include:
+            extra["aidl_include_dirs"] = [str(p) for p in aidl_include]
+
         return _session_from(opts).dex_run_java(
             code=code,
             file=file,
@@ -235,6 +376,7 @@ def dex_run(
             exempt_hidden_api=exempt_hidden_api,
             observe=opts["observe"],
             observe_pkg=opts["observe_pkg"],
+            **extra,
         )
 
     _run_with_errors(_run, as_json=opts["json"], title="DEX Run")

@@ -338,3 +338,16 @@ def parse_parcel_arg(raw: str) -> dict[str, Any]:
         raise ValueError("parcel_blob must be a JSON array or {'ops': [...], 'include_header_size': bool}")
 
     raise ValueError(f"Unknown parcel argument prefix: {key!r}")
+
+
+def parse_invoke_arg(raw: Any) -> Any:
+    """Parse one ``binder.invoke`` argument: typed shorthand, JSON scalar/container, or plain string."""
+    if not isinstance(raw, str):
+        return raw
+    prefix, sep, _ = raw.partition(":")
+    key = prefix.strip().lower()
+    if not sep and key == "binder_null":
+        return parse_parcel_arg(raw)
+    if sep and (key in _PARCEL_SCALARS or key in {"binder_null", "parcelable"}):
+        return parse_parcel_arg(raw)
+    return _untyped(raw)

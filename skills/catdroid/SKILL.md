@@ -117,9 +117,12 @@ catdroid service bind --action com.target.ACTION --json
 catdroid service msg --handle-id sc_001 --what 1 --data cmd=s:dump --expect-reply --json
 catdroid handle list --json
 
-# Raw Binder (no root)
+# Raw & hidden-AIDL Binder (no root)
 catdroid binder list --json
 catdroid binder ping --service activity --json
+catdroid binder inspect --service activity --filter Monkey --json
+catdroid binder invoke --service activity --method isUserAMonkey --json
+catdroid binder transact --service activity --method isUserAMonkey --reply bool --json
 catdroid binder transact --service activity --code PING --json
 
 # UNIX-domain sockets the sandbox can reach
@@ -135,8 +138,9 @@ catdroid provider query content://com.target.provider/secret --observe --observe
 
 ### 4. Drop into Java for anything the CLI cannot express
 
-`dex run` compiles Java on the host (`javac --release 11` + `d8 --min-api 29`, SHA-256 cached)
-and executes it **from memory** inside the probe — no APK rebuild, no root.
+`dex run` compiles Java on the host (`aidl` + `javac --release 11` + `d8 --min-api 29`, SHA-256
+cached) and executes it **from memory** inside the probe — no APK rebuild, no root.
+`HiddenApiBypass` is active by default (`--no-exempt-hidden-api` disables it).
 
 ```bash
 catdroid dex run --file examples/dex_standalone_env.java \
@@ -144,6 +148,8 @@ catdroid dex run --file examples/dex_standalone_env.java \
 
 catdroid dex run --file examples/dex_service_probe.java \
   --class dev.catdroid.examples.ServiceProbe --arg service=activity --json
+
+catdroid dex run --file Probe.java --cp hidden-stubs.jar --aidl ICustom.aidl --json
 
 catdroid dex run --dex ./classes.dex --class com.x.Entry --method run --json
 ```
@@ -268,7 +274,7 @@ Escalation heuristics:
 
 `--reply` takes an ordered list of codec types (`s`, `i32`, `i64`, `z`, `b64`, `ia`, `bundle`,
 `intent`, `binder`, `pending_intent`, ...). `--code` accepts `PING`, `INTERFACE`, `DUMP`,
-`SHELL`, or a numeric transaction code.
+`SHELL`, or a numeric transaction code (or use `--method <name>` / `binder invoke`).
 
 ## MCP server (for agent runtimes)
 
@@ -334,8 +340,9 @@ which is why sweep/diff/batch stay fast even across dozens of ops.
 
 - No root, no Frida, no runtime hooking, no static decompilation: results reflect the probe's
   real app sandbox.
-- Hidden-API access uses a pure-Java `HiddenApiBypass`; vendor ART forks may need
-  `--exempt-hidden-api` and may still refuse.
+- Hidden-API access uses a pure-Java `HiddenApiBypass` fallback chain (`unsafe_dynamic` →
+  FreeReflection-style `double_reflection` → `direct_reflection`, active by default in
+  `binder` and `dex run`; pass `--no-exempt-hidden-api` on `dex run` to opt out).
 - Default baseline stays at **zero permissions, zero JNI, DEX <= 180 KB**; use `--perm` /
   `--perm-preset` / `catdroid perm` intentionally for differential testing rather than masking
   unrelated denials.

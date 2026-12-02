@@ -207,7 +207,7 @@ public final class ParcelCodec {
         }
     }
 
-    private static ClipData buildClipData(Context ctx, Object raw) {
+    static ClipData buildClipData(Context ctx, Object raw) {
         if (!(raw instanceof JSONObject)) {
             return newClipUri(ctx, "", Uri.parse(String.valueOf(raw)));
         }
@@ -265,7 +265,7 @@ public final class ParcelCodec {
         return value == null || value == JSONObject.NULL ? null : String.valueOf(value);
     }
 
-    private static PendingIntent buildPendingIntent(Context ctx, HandleRegistry registry, Object raw)
+    static PendingIntent buildPendingIntent(Context ctx, HandleRegistry registry, Object raw)
             throws JSONException {
         if (raw instanceof String) {
             String piId = ((String) raw).trim();
@@ -310,7 +310,7 @@ public final class ParcelCodec {
 
     private static final int PIPE_SYNC_MAX_BYTES = 4096;
 
-    private static ParcelFileDescriptor openPipe(Object raw, List<Closeable> closeables) {
+    static ParcelFileDescriptor openPipe(Object raw, List<Closeable> closeables) {
         JSONObject spec = raw instanceof JSONObject ? (JSONObject) raw : null;
         String mode = spec == null ? "pipe_read" : spec.optString("mode", "pipe_read");
         if (!"pipe_read".equals(mode)) {
@@ -362,6 +362,22 @@ public final class ParcelCodec {
         }
     }
 
+    static Object buildUserHandle(Object raw) {
+        int uid = asInt(raw);
+        try {
+            Class<?> cls = Class.forName("android.os.UserHandle");
+            try {
+                Method of = cls.getDeclaredMethod("of", int.class);
+                of.setAccessible(true);
+                return of.invoke(null, uid);
+            } catch (Throwable ignored) {
+                return cls.getMethod("getUserHandleForUid", int.class).invoke(null, uid);
+            }
+        } catch (Throwable t) {
+            throw new IllegalArgumentException("Unable to build UserHandle: " + t);
+        }
+    }
+
     private static void writeUserHandle(Parcel parcel, JSONObject op, Object raw, boolean present) {
         if (op.optBoolean("with_flag", true)) {
             parcel.writeInt(present ? 1 : 0);
@@ -369,18 +385,11 @@ public final class ParcelCodec {
         if (!present) {
             return;
         }
-        int uid = asInt(raw);
+        Object handle = buildUserHandle(raw);
         try {
-            Class<?> cls = Class.forName("android.os.UserHandle");
-            Object handle;
-            try {
-                Method of = cls.getDeclaredMethod("of", int.class);
-                of.setAccessible(true);
-                handle = of.invoke(null, uid);
-            } catch (Throwable ignored) {
-                handle = cls.getMethod("getUserHandleForUid", int.class).invoke(null, uid);
-            }
-            cls.getMethod("writeToParcel", Parcel.class, int.class).invoke(handle, parcel, 0);
+            Class.forName("android.os.UserHandle")
+                    .getMethod("writeToParcel", Parcel.class, int.class)
+                    .invoke(handle, parcel, 0);
         } catch (Throwable t) {
             throw new IllegalArgumentException("Unable to write user_handle: " + t);
         }
@@ -416,12 +425,7 @@ public final class ParcelCodec {
         }
     }
 
-    private static void writeAttributionSource(Parcel parcel, JSONObject op, Context ctx) {
-        boolean withFlag = op.optBoolean("with_flag", true);
-        if (withFlag) {
-            parcel.writeInt(1);
-        }
-        Object raw = op.has("v") ? op.opt("v") : null;
+    static Object buildAttributionSource(Object raw, Context ctx) {
         String tag = null;
         String pkg = ctx != null ? ctx.getPackageName() : "";
         if (raw instanceof JSONObject) {
@@ -430,8 +434,6 @@ public final class ParcelCodec {
             pkg = spec.optString("package", pkg);
         } else if (raw instanceof String) {
             tag = (String) raw;
-        } else if (op.has("tag")) {
-            tag = op.optString("tag", null);
         }
         try {
             Class<?> builderClass = Class.forName("android.content.AttributionSource$Builder");
@@ -440,7 +442,23 @@ public final class ParcelCodec {
             if (tag != null) {
                 builderClass.getMethod("setAttributionTag", String.class).invoke(builder, tag);
             }
-            Object source = builderClass.getMethod("build").invoke(builder);
+            return builderClass.getMethod("build").invoke(builder);
+        } catch (Throwable t) {
+            throw new IllegalArgumentException("Unable to build AttributionSource: " + t);
+        }
+    }
+
+    private static void writeAttributionSource(Parcel parcel, JSONObject op, Context ctx) {
+        boolean withFlag = op.optBoolean("with_flag", true);
+        if (withFlag) {
+            parcel.writeInt(1);
+        }
+        Object raw = op.has("v") ? op.opt("v") : null;
+        if (raw == null && op.has("tag")) {
+            raw = op.optString("tag", null);
+        }
+        Object source = buildAttributionSource(raw, ctx);
+        try {
             Class.forName("android.content.AttributionSource")
                     .getMethod("writeToParcel", Parcel.class, int.class).invoke(source, parcel, 0);
         } catch (Throwable t) {
@@ -594,7 +612,7 @@ public final class ParcelCodec {
         }
     }
 
-    private static JSONObject clipDataJson(ClipData clip) throws JSONException {
+    static JSONObject clipDataJson(ClipData clip) throws JSONException {
         JSONObject out = new JSONObject();
         ClipDescription description = clip.getDescription();
         out.put("label", description != null && description.getLabel() != null
@@ -619,7 +637,7 @@ public final class ParcelCodec {
         return out;
     }
 
-    private static Object pendingIntentJson(PendingIntent pi, String source, int code) throws JSONException {
+    static Object pendingIntentJson(PendingIntent pi, String source, int code) throws JSONException {
         if (pi == null) {
             return JSONObject.NULL;
         }

@@ -4,6 +4,7 @@ from catdroid.protocol.client import AgentClient, ProtocolError, format_tool_err
 from catdroid.protocol.typed import (
     build_intent_spec,
     parse_extras,
+    parse_invoke_arg,
     parse_json_array,
     parse_json_object,
     parse_parcel_arg,
@@ -16,6 +17,7 @@ __all__ = [
     "format_tool_error",
     "build_intent_spec",
     "parse_extras",
+    "parse_invoke_arg",
     "parse_json_array",
     "parse_json_object",
     "parse_parcel_arg",

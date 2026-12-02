@@ -206,6 +206,10 @@ public final class CommandRouter {
                     return fromOutcome(id, startNs, BinderHandler.list(runtime, params));
                 case "binder.ping":
                     return fromOutcome(id, startNs, BinderHandler.ping(runtime, params));
+                case "binder.inspect":
+                    return fromOutcome(id, startNs, BinderHandler.inspect(runtime, params));
+                case "binder.invoke":
+                    return fromOutcome(id, startNs, BinderHandler.invoke(runtime, params));
                 case "binder.transact":
                     return fromOutcome(id, startNs, BinderHandler.transact(runtime, params));
 
