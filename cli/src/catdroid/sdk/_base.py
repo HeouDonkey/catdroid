@@ -16,6 +16,8 @@ class _SessionBase:
         alias: str | None = None,
         timeout_s: float = 10.0,
         user_id: int | None = None,
+        observe_delay_ms: int = 0,
+        observe_filters: list[str] | None = None,
     ) -> None:
         import catdroid.sdk.session as _session_mod
 
@@ -25,6 +27,8 @@ class _SessionBase:
         self.user_id = user_id
         self.pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias, user_id=user_id)
         self.timeout_s = timeout_s
+        self.observe_delay_ms = max(0, int(observe_delay_ms))
+        self.observe_filters = [str(f).strip() for f in (observe_filters or []) if str(f).strip()]
         self.agent = _session_mod.AgentClient(self.adb, self.pkg)
 
     def _call(
@@ -34,6 +38,8 @@ class _SessionBase:
         *,
         observe: bool = False,
         observe_pkg: str | None = None,
+        observe_delay_ms: int | None = None,
+        observe_filters: list[str] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         import catdroid.sdk.session as _session_mod
@@ -42,7 +48,14 @@ class _SessionBase:
         if not observe:
             return self.agent.request(op, params, timeout_s=call_timeout)
 
-        with _session_mod.ObservationSession(self.adb, observe_pkg=observe_pkg) as obs:
+        delay_ms = self.observe_delay_ms if observe_delay_ms is None else max(0, int(observe_delay_ms))
+        filters = self.observe_filters if observe_filters is None else [str(f).strip() for f in observe_filters if str(f).strip()]
+        obs_kwargs: dict[str, Any] = {"observe_pkg": observe_pkg}
+        if delay_ms > 0:
+            obs_kwargs["delay_ms"] = delay_ms
+        if filters:
+            obs_kwargs["extra_filters"] = filters
+        with _session_mod.ObservationSession(self.adb, **obs_kwargs) as obs:
             res = self.agent.request(op, params, timeout_s=call_timeout)
             res["observation"] = obs.collect()
             return res

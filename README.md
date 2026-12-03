@@ -17,13 +17,13 @@ observation, bounded logcat/AVC capture, and instant manifest morphing.
 ```bash
 catdroid spawn --alias hunt1 --json
 catdroid surface com.target.app --json
-catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --json
+catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --observe-delay-ms 300 --observe-filter MyTag --json
 catdroid dex run --file examples/dex_service_probe.java --class dev.catdroid.examples.ServiceProbe --json
 catdroid despawn --alias hunt1 --json
 ```
 
 - **Android 10–17 (API 29–37)**, no root, no Frida, no Gradle.
-- **Zero permissions by default, composable on demand**: zero JNI in the agent; DEX ≤ 180 KB. Add permissions via `--perm` / `--perm-preset` / `--grant`, or toggle them dynamically with `catdroid perm`.
+- **Zero permissions by default, composable on demand**: zero JNI in the agent; DEX ≤ 200 KB. Add permissions via `--perm` / `--perm-preset` / `--grant`, or toggle them dynamically with `catdroid perm`.
 - **Pure-Python `spawn` & automatic `install`**: binary AXML manifest + APK Signature Scheme v2, signed and installed in one call with multi-alias personas, guarded UI auto-confirmation (`--auto-confirm`), and conflict recovery (`--reinstall-on-conflict`).
 - **One JSON envelope everywhere**: `ok` (tool worked) is separate from `outcome`
   (`allowed` / `denied` / `target_exception` / `target_died` / `timeout` / `not_found`).
@@ -76,12 +76,14 @@ Optional shell completion: `catdroid --install-completion`.
 ```bash
 export CATDROID_SERIAL=<serial>        # or pass -s/--serial to every command
 
-catdroid devices --users --json             # serials + users/work profiles + probe aliases
+catdroid devices -s <serial> --users --json # filter by serial + list users + probes
 catdroid doctor --json                 # adb/javac/d8/android.jar/agent DEX
 catdroid spawn --alias hunt1 --json    # synthesize, sign v2, auto-install, ping
 catdroid spawn --alias hunt2 --pkg dev.catdroid.hunt2 --perm-preset network,contacts --grant --json
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
 catdroid ui confirm --kind auto --json # hands-free confirm for install/perm popups
+catdroid ui dump --clickable-only --json # inspect foreground UI hierarchy (pickers/SAF)
+catdroid ui tap --text Allow --wait 5 --json # selector-based tap (also swipe/key/text)
 catdroid perm presets --json           # list 15 built-in composable presets + AppOps
 catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --alias hunt1 --json
 catdroid perm request READ_CONTACTS --alias hunt1 --json
@@ -95,10 +97,10 @@ catdroid surface com.target.app --json # dumpsys + sandbox visibility diff
 Probe components directly:
 
 ```bash
-catdroid activity start --component com.target/.SecretActivity --for-result --auto-read-uri --json
+catdroid activity start --component com.target/.SecretActivity --for-result --persist-grant --auto-read-uri --json
 catdroid broadcast send --action com.target.ACTION --extra "token=s:abc" --ordered --json
 catdroid broadcast listen --action com.target.ACTION --duration-ms 8000 --json
-catdroid provider call content://com.target.provider --method getSecret --json
+catdroid provider call content://com.target.provider/item/1 --method getSecret --json # auto-injects extras["uri"] for non-trivial paths
 catdroid service bind --action com.target.ACTION --json
 catdroid service msg --handle-id sc_001 --what 1 --data cmd=s:dump --expect-reply --json
 catdroid binder list --json
@@ -106,7 +108,7 @@ catdroid binder inspect --service activity --filter Monkey --json
 catdroid binder invoke --service activity --method isUserAMonkey --json
 catdroid binder transact --service activity --method isUserAMonkey --reply bool --json
 catdroid socket probe com.target.socket --namespace abstract --json
-catdroid bait provider --column _id --rows-json '[{"_id":"1"}]' --text bait --json
+catdroid bait provider --column _id --rows-json '[{"_id":"1"}]' --text bait --apply-updates --json
 catdroid sink events --limit 50 --json
 catdroid sink pending-intents --json
 catdroid sink fire-pi pi_001 --action com.target.ACTION --json
@@ -143,7 +145,10 @@ catdroid dex run --file examples/dex_standalone_env.java \
 catdroid dex run --file examples/dex_service_probe.java \
   --class dev.catdroid.examples.ServiceProbe --arg service=activity --json
 
-catdroid dex run --file Probe.java --cp framework-stubs.jar --aidl ICustom.aidl --json
+catdroid dex run --file Probe.java --cp framework-stubs.jar --aidl ICustom.aidl --session s1 --json
+catdroid dex run --session s1 --class dev.catdroid.examples.Probe --method poll --json
+catdroid dex status --session s1 --stack --json
+catdroid dex reset --session s1 --clear-state --interrupt-all --json   # also stops s1's background threads
 ```
 
 Supported entrypoints:
@@ -154,6 +159,7 @@ public static JSONObject run(dev.catdroid.agent.api.ProbeContext ctx)
 ```
 
 `ProbeContext` exposes `getService`, `getHandle`, `registerBinder`, `ensureHiddenApiExempt`,
+`state`/`getState`/`putState`/`removeState` (shared across calls in the same epoch),
 `log`, `epoch`, and the agent `Context`.
 
 ## Python SDK
@@ -208,7 +214,13 @@ The host is a thin, modular Python package:
   permissions, FileProvider paths); `catdroid/protocol/` — NDJSON protocol and `ParcelCodec`.
 
 `AgentClient` keeps the NDJSON socket alive and reuses a cached `adb forward` per probe, so
-sweeps, diffs, and MCP `batch` runs avoid reconnect cost. `ParcelCodec` covers the usual
+sweeps, diffs, and MCP `batch` runs avoid reconnect cost, while warming cold connections before
+non-idempotent ops and guarding against unsafe retries (`ERR_AMBIGUOUS_EXECUTION`,
+`CommandRouter` same-epoch request-ID deduplication). `ProviderHandler` distinguishes missing or
+invisible providers (`not_found`) from exported/permission denials (`denied`, `ERR_PROVIDER_PERMISSION`
+with `missing_permission`); `--queries-*` declares Android 11+ `<queries>` package visibility only
+and never grants access permissions. `SinkStore` atomically persists bait routes and captured sink
+events in app-private files across probe process restarts. `ParcelCodec` covers the usual
 primitives plus `parcelable:clip_data`, `parcelable:pending_intent`, and `parcelable:pfd`.
 
 ## Documentation

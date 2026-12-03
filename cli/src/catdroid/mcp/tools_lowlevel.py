@@ -50,11 +50,18 @@ def catdroid_binder(
     max_reply_bytes: int = 4096,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
-    session = _srv_mod._session(serial, alias, pkg)
+    sess_kwargs: dict[str, Any] = {}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if op == "list":
         return session.binder_list(
@@ -137,10 +144,17 @@ def catdroid_socket(
     timeout_ms: int = 2000,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
-    return _srv_mod._session(serial, alias, pkg).socket_probe(
+    sess_kwargs: dict[str, Any] = {}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    return _srv_mod._session(serial, alias, pkg, **sess_kwargs).socket_probe(
         address,
         namespace=namespace,
         sock_type=sock_type,
@@ -162,14 +176,17 @@ def catdroid_socket(
 @mcp_server.tool(
     name="catdroid_dex_run",
     description=(
-        "Compile Java (with optional .aidl files and compile-only extra_classpath JARs) on the "
-        "host (aidl + javac + d8, SHA-256 cached) and execute it inside the probe from an "
-        "in-memory DEX via InMemoryDexClassLoader (exempt_hidden_api defaults to true). Provide "
-        "exactly one of code, file, or dex_file."
+        "Execute or manage in-memory Java DEX inside the probe. operation='run' (default) "
+        "compiles Java (with optional .aidl files and compile-only extra_classpath JARs) and "
+        "runs it via InMemoryDexClassLoader (supports persistent named session + ProbeContext state). "
+        "operation='status' lists loaded DEX sessions, shared state keys, and live DEX-spawned "
+        "threads. operation='reset' clears sessions/state and optionally interrupts background threads "
+        "(interrupt_all=True for every live DEX-spawned thread, scoped to session when given)."
     ),
 )
 @_guard
 def catdroid_dex_run(
+    operation: str = "run",
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -182,13 +199,56 @@ def catdroid_dex_run(
     use_cache: bool = True,
     capture_stdout: bool = True,
     exempt_hidden_api: bool = True,
+    session: str = "",
+    reset_session: bool = False,
+    all_threads: bool = False,
+    include_stack: bool = False,
+    name_filter: str = "",
+    clear_all: bool = False,
+    clear_state: bool = False,
+    interrupt_all: bool = False,
+    interrupt_thread_id: int | None = None,
+    interrupt_name: str = "",
     extra_classpath: list[str] | None = None,
     aidl_files: list[str] | None = None,
     aidl_include_dirs: list[str] | None = None,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
+
+    sess_kwargs: dict[str, Any] = {}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    sdk_session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
+
+    op = (operation or "run").strip().lower()
+    if op == "status":
+        return sdk_session.dex_status(
+            session=session,
+            all_threads=all_threads,
+            include_stack=include_stack,
+            name_filter=name_filter,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    if op == "reset":
+        return sdk_session.dex_reset(
+            session=session,
+            reset_all=clear_all,
+            clear_state=clear_state,
+            interrupt_all=interrupt_all,
+            interrupt_thread_id=interrupt_thread_id,
+            interrupt_name=interrupt_name,
+            observe=observe,
+            observe_pkg=observe_pkg,
+        )
+    if op != "run":
+        raise ValueError("catdroid_dex_run operation must be 'run', 'status', or 'reset'")
 
     extra: dict[str, Any] = {}
     if extra_classpath:
@@ -197,8 +257,12 @@ def catdroid_dex_run(
         extra["aidl_files"] = list(aidl_files)
     if aidl_include_dirs:
         extra["aidl_include_dirs"] = list(aidl_include_dirs)
+    if session and session.strip():
+        extra["session"] = session.strip()
+    if reset_session:
+        extra["reset_session"] = True
 
-    return _srv_mod._session(serial, alias, pkg).dex_run_java(
+    return sdk_session.dex_run_java(
         code=code,
         file=file,
         dex_file=dex_file,

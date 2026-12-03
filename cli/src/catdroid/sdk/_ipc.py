@@ -98,6 +98,132 @@ def _audit_vector(
     }
 
 
+def _normalize_component(comp: str | None) -> tuple[str, str] | None:
+    if not comp or "/" not in comp:
+        return None
+    pkg, _, cls = comp.strip().partition("/")
+    if not pkg or not cls:
+        return None
+    if cls.startswith("."):
+        cls = pkg + cls
+    return (pkg, cls)
+
+
+_ATM_CMP_RE = re.compile(r"\bcmp=([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)")
+_ATM_BARE_START_RE = re.compile(r"ActivityTaskManager(?:\([^)]*\))?:\s+START\s+(?:u\d+\s+)?([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)")
+
+
+def _extract_started_components(logcat_lines: Any, probe_pkg: str) -> list[str]:
+    """Collect target components the system actually ``START``-ed from ActivityTaskManager logcat.
+
+    Handles both the modern ``START u0 {cmp=pkg/cls} with LAUNCH_x from uid N`` form and the compact
+    ``START pkg/cls`` form. The probe's own TrampolineActivity is excluded: it is the launch
+    vehicle, never the target.
+    """
+    if not isinstance(logcat_lines, (list, tuple)):
+        return []
+    tramp = f"{probe_pkg}/dev.catdroid.agent.TrampolineActivity"
+    tramp_short = f"{probe_pkg}/.TrampolineActivity"
+    out: list[str] = []
+    for raw in logcat_lines:
+        line = raw if isinstance(raw, str) else str(raw)
+        if "ActivityTaskManager" not in line or "START" not in line:
+            continue
+        m = _ATM_CMP_RE.search(line) or _ATM_BARE_START_RE.search(line)
+        if not m:
+            continue
+        comp = m.group(1).strip().rstrip(",")
+        if not comp or comp == tramp or comp == tramp_short:
+            continue
+        if comp not in out:
+            out.append(comp)
+    return out
+
+
+def _annotate_activity_observation(
+    res: dict[str, Any],
+    intent_spec: dict[str, Any],
+    probe_pkg: str,
+) -> None:
+    obs = res.get("observation")
+    if not isinstance(obs, dict):
+        return
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    explicit_comp = str(intent_spec.get("component") or "").strip()
+    resolved_comp = data.get("resolved_component")
+    expected = explicit_comp or (str(resolved_comp) if resolved_comp else None)
+    actual = obs.get("top_activity_after")
+    obs["expected_component"] = expected
+    obs["actual_component"] = actual
+
+    started = _extract_started_components(obs.get("logcat_lines"), probe_pkg)
+    if started:
+        obs["observed_started_components"] = started
+        obs["observed_launched_component"] = started[0]
+    launched = obs.get("observed_launched_component")
+
+    # A denied / failed launch never lands on the target; comparing foreground state would only
+    # produce a spurious "OEM redirect" warning.
+    if res.get("outcome") != "allowed":
+        obs["component_mismatch"] = False
+        return
+
+    for_result = bool(data.get("for_result"))
+    if for_result:
+        # With startActivityForResult the result is sampled AFTER the target finished and the
+        # foreground returned to the prior screen (often Launcher), so top_activity_after says
+        # nothing about what was launched. Trust the ActivityTaskManager START line instead.
+        obs["component_mismatch"] = False
+        if launched:
+            obs["actual_component"] = launched
+            exp_norm = _normalize_component(expected if isinstance(expected, str) else None)
+            act_norm = _normalize_component(launched)
+            if exp_norm is not None and act_norm is not None and exp_norm != act_norm:
+                obs["component_mismatch"] = True
+                obs["package_mismatch"] = exp_norm[0] != act_norm[0]
+                obs["component_mismatch_note"] = (
+                    f"Launched component {launched!r} differs from resolved component {expected!r} "
+                    "(possible OEM intent redirect/rewrite, resolver, or launch hop)."
+                )
+        return
+
+    act_norm = _normalize_component(actual if isinstance(actual, str) else None)
+    trampoline_norm = _normalize_component(f"{probe_pkg}/dev.catdroid.agent.TrampolineActivity")
+    if act_norm is not None and trampoline_norm is not None and act_norm == trampoline_norm:
+        obs["landed_on_trampoline"] = True
+        obs["component_mismatch"] = False
+        return
+
+    exp_norm = _normalize_component(expected)
+    target_pkg = str(intent_spec.get("package") or "").strip()
+    mismatch = False
+    pkg_mismatch = False
+    if exp_norm is not None and act_norm is not None and exp_norm != act_norm:
+        mismatch = True
+        pkg_mismatch = exp_norm[0] != act_norm[0]
+    elif target_pkg and act_norm is not None and act_norm[0] != target_pkg:
+        mismatch = True
+        pkg_mismatch = True
+
+    obs["component_mismatch"] = mismatch
+    if not mismatch:
+        return
+    obs["package_mismatch"] = pkg_mismatch
+    expected_desc = f"resolved component {expected!r}" if expected else f"target package {target_pkg!r}"
+    if obs.get("top_activity_changed") is False:
+        # The foreground never moved, so this is not an OEM rewrite: the launch was blocked/dropped,
+        # the target finished immediately, or it is still cold-starting past the settle window.
+        obs["component_mismatch_note"] = (
+            f"Foreground activity did not change from {actual!r} after launching {expected_desc} "
+            "(launch blocked/dropped, target finished immediately, or still launching)."
+        )
+        return
+    obs["component_mismatch_note"] = (
+        f"Actual foreground activity {actual!r} differs from {expected_desc} "
+        "(possible OEM intent redirect/rewrite, resolver, or launch hop)."
+    )
+
+
 class _IpcMixin:
     """Intent- and Binder-level IPC probes executed from inside the probe's sandbox."""
 
@@ -111,91 +237,184 @@ class _IpcMixin:
         *,
         mode: str = "trampoline",
         for_result: bool = False,
+        persist_grant: bool = False,
         auto_read_uri: bool = False,
         max_uri_bytes: int = 0,
         timeout_s: float | None = None,
         observe: bool = False,
         observe_pkg: str | None = None,
+        observe_delay_ms: int | None = None,
+        observe_filters: list[str] | None = None,
     ) -> dict[str, Any]:
         """Launch an Activity directly or through the two-phase BAL-bypass trampoline.
 
         Trampoline mode: ``activity.prepare`` registers a random launch_id, ``adb shell am start``
-        starts the exported translucent TrampolineActivity, and (with ``for_result``)
-        ``activity.await`` returns the target's result Intent, extras, and granted URI reads.
+        starts the exported translucent TrampolineActivity, and ``activity.await`` waits for the
+        launch outcome (and when ``for_result`` is set, the result Intent, extras, persisted URI
+        grants, and granted URI reads).
         """
+        import catdroid.sdk.session as _session_mod
+
+        if persist_grant and mode == "direct":
+            raise ValueError("persist_grant requires mode='trampoline'")
+        effective_for_result = bool(for_result) or bool(persist_grant)
+
         params = dict(intent_spec)
         if auto_read_uri:
             params["auto_read_uri"] = True
         if max_uri_bytes:
             params["max_uri_bytes"] = max_uri_bytes
+        if persist_grant:
+            params["persist_grant"] = True
 
-        if mode == "direct":
-            return self._call(
-                "activity.start", params, observe=observe, observe_pkg=observe_pkg
-            )
-        if mode != "trampoline":
+        if mode != "trampoline" and mode != "direct":
             raise ValueError(f"Unsupported activity launch mode: {mode!r}")
 
-        params["for_result"] = bool(for_result)
-        prep = self._call(
-            "activity.prepare", params, observe=observe, observe_pkg=observe_pkg
-        )
-        if not prep.get("ok", False):
-            return prep
-        data = prep.get("data") or {}
-        launch_id = data.get("launch_id")
-        if not launch_id:
-            return prep
+        obs_session = None
+        delay_ms = 0
+        if observe:
+            delay_ms = (
+                getattr(self, "observe_delay_ms", 0)
+                if observe_delay_ms is None
+                else max(0, int(observe_delay_ms))
+            )
+            filters = (
+                getattr(self, "observe_filters", [])
+                if observe_filters is None
+                else [str(f).strip() for f in observe_filters if str(f).strip()]
+            )
+            obs_kwargs: dict[str, Any] = {"observe_pkg": observe_pkg}
+            if delay_ms > 0:
+                obs_kwargs["delay_ms"] = delay_ms
+            if filters:
+                obs_kwargs["extra_filters"] = list(filters)
+            obs_session = _session_mod.ObservationSession(self.adb, **obs_kwargs)
 
-        started = self.adb.start_trampoline(self.pkg, str(launch_id))
-        prep["trampoline"] = started
-        if not started.get("started"):
-            # Consume the pending launch immediately so it cannot linger as an open proxy.
+        if mode == "direct":
+            if obs_session is None:
+                return self.agent.request("activity.start", params, timeout_s=self.timeout_s)
+            obs_session.__enter__()
             try:
-                self.agent.request(
-                    "activity.await",
-                    {"launch_id": launch_id, "timeout_ms": 1},
-                    timeout_s=max(self.timeout_s, 5.0),
+                res = self.agent.request("activity.start", params, timeout_s=self.timeout_s)
+                is_allowed = isinstance(res, dict) and res.get("outcome") == "allowed"
+                res["observation"] = obs_session.collect(
+                    settle_from_before=is_allowed and not effective_for_result,
+                    settle_timeout_ms=(2000 if delay_ms == 0 else 500)
+                    if (is_allowed and not effective_for_result)
+                    else 0,
                 )
-            except Exception:
-                pass
-            raw = str(started.get("raw") or "").lower()
-            if "permission denial" in raw or "securityexception" in raw:
-                outcome = "denied"
-            elif "does not exist" in raw or "unable to find" in raw:
-                outcome = "not_found"
-            else:
-                outcome = "target_exception"
-            return {
-                "id": prep.get("id"),
-                "type": "result",
-                "ok": True,
-                "outcome": outcome,
-                "epoch": prep.get("epoch"),
-                "pid": prep.get("pid"),
-                "duration_ms": prep.get("duration_ms", 0),
-                "data": data,
-                "error": {
-                    "code": "ERR_TRAMPOLINE_START_FAILED",
-                    "message": started.get("raw") or "am start failed",
-                },
-                "trampoline": started,
-            }
+                _annotate_activity_observation(res, intent_spec, self.pkg)
+                return res
+            finally:
+                obs_session.__exit__(None, None, None)
 
-        if not for_result:
-            return prep
+        params["for_result"] = effective_for_result
+        if obs_session is not None:
+            obs_session.__enter__()
+        try:
+            prep = self.agent.request("activity.prepare", params, timeout_s=self.timeout_s)
+            if not prep.get("ok", False):
+                if obs_session is not None:
+                    prep["observation"] = obs_session.collect()
+                    _annotate_activity_observation(prep, intent_spec, self.pkg)
+                return prep
+            data = prep.get("data") or {}
+            launch_id = data.get("launch_id")
+            if not launch_id:
+                if obs_session is not None:
+                    prep["observation"] = obs_session.collect()
+                    _annotate_activity_observation(prep, intent_spec, self.pkg)
+                return prep
 
-        await_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 15.0)
-        awaited = self._call(
-            "activity.await",
-            {"launch_id": launch_id, "timeout_ms": int(await_timeout * 1000)},
-            observe=observe,
-            observe_pkg=observe_pkg,
-            timeout_s=await_timeout + 5.0,
-        )
-        if isinstance(awaited, dict):
-            awaited["trampoline"] = started
-        return awaited
+            started = self.adb.start_trampoline(self.pkg, str(launch_id))
+            prep["trampoline"] = started
+            if not started.get("started"):
+                # Consume the pending launch immediately so it cannot linger as an open proxy.
+                try:
+                    self.agent.request(
+                        "activity.await",
+                        {"launch_id": launch_id, "timeout_ms": 1},
+                        timeout_s=max(self.timeout_s, 5.0),
+                    )
+                except Exception:
+                    pass
+                raw = str(started.get("raw") or "").lower()
+                if "permission denial" in raw or "securityexception" in raw:
+                    outcome = "denied"
+                elif "does not exist" in raw or "unable to find" in raw:
+                    outcome = "not_found"
+                else:
+                    outcome = "target_exception"
+                err_res: dict[str, Any] = {
+                    "id": prep.get("id"),
+                    "type": "result",
+                    "ok": True,
+                    "outcome": outcome,
+                    "epoch": prep.get("epoch"),
+                    "pid": prep.get("pid"),
+                    "duration_ms": prep.get("duration_ms", 0),
+                    "data": data,
+                    "error": {
+                        "code": "ERR_TRAMPOLINE_START_FAILED",
+                        "message": started.get("raw") or "am start failed",
+                    },
+                    "trampoline": started,
+                }
+                if obs_session is not None:
+                    err_res["observation"] = obs_session.collect()
+                    _annotate_activity_observation(err_res, intent_spec, self.pkg)
+                return err_res
+
+            await_timeout = (
+                (timeout_s if timeout_s is not None else max(self.timeout_s, 15.0))
+                if effective_for_result
+                else min(timeout_s if timeout_s is not None else self.timeout_s, 5.0)
+            )
+            awaited = self.agent.request(
+                "activity.await",
+                {"launch_id": launch_id, "timeout_ms": int(await_timeout * 1000)},
+                timeout_s=await_timeout + 5.0,
+            )
+            if isinstance(awaited, dict):
+                awaited_data = awaited.get("data")
+                if not isinstance(awaited_data, dict):
+                    awaited_data = {}
+                    awaited["data"] = awaited_data
+                for key in (
+                    "launch_id",
+                    "mode",
+                    "for_result",
+                    "persist_grant",
+                    "component",
+                    "intent",
+                    "resolved_component",
+                    "resolved_package",
+                    "resolved_candidates",
+                ):
+                    if key in data:
+                        awaited_data.setdefault(key, data[key])
+                awaited["trampoline"] = started
+
+            if obs_session is not None and isinstance(awaited, dict):
+                trampoline_comps = (
+                    f"{self.pkg}/dev.catdroid.agent.TrampolineActivity",
+                    f"{self.pkg}/.TrampolineActivity",
+                )
+                is_allowed = awaited.get("outcome") == "allowed"
+                settle_ms = 0
+                if not effective_for_result and is_allowed:
+                    # Cold-starting a heavy app or an OEM picker routinely exceeds 1.5s.
+                    settle_ms = 2000 if delay_ms == 0 else 500
+                awaited["observation"] = obs_session.collect(
+                    settle_from_before=(not effective_for_result and is_allowed),
+                    ignore_activities=trampoline_comps,
+                    settle_timeout_ms=settle_ms,
+                )
+                _annotate_activity_observation(awaited, intent_spec, self.pkg)
+            return awaited
+        finally:
+            if obs_session is not None:
+                obs_session.__exit__(None, None, None)
 
     # ------------------------------------------------------------------
     # Broadcast
@@ -337,14 +556,19 @@ class _IpcMixin:
         uri: str,
         method: str,
         *,
-        arg: str = "",
+        arg: str | None = None,
         extras: dict[str, Any] | None = None,
+        uri_extra: bool | None = None,
         observe: bool = False,
         observe_pkg: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"uri": uri, "method": method, "arg": arg}
+        params: dict[str, Any] = {"uri": uri, "method": method}
+        if arg is not None and arg != "":
+            params["arg"] = arg
         if extras:
             params["extras"] = extras
+        if uri_extra is not None:
+            params["uri_extra"] = bool(uri_extra)
         return self._call("provider.call", params, observe=observe, observe_pkg=observe_pkg)
 
     def provider_read(
@@ -604,6 +828,7 @@ class _IpcMixin:
         mime_type: str | None = None,
         delay_ms: int | None = None,
         call_reply: dict[str, Any] | None = None,
+        apply_updates: bool = False,
         observe: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"path": path}
@@ -625,6 +850,8 @@ class _IpcMixin:
             params["delay_ms"] = int(delay_ms)
         if call_reply:
             params["call_reply"] = call_reply
+        if apply_updates:
+            params["apply_updates"] = True
         return self._call("bait.set_provider", params, observe=observe)
 
     def bait_set_activity(

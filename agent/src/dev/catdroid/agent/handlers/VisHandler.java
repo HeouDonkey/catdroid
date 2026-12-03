@@ -257,6 +257,21 @@ public final class VisHandler {
         data.put("kind", kind);
         data.put("count", matches.length());
         data.put("matches", matches);
+        if ("activity".equals(kind)) {
+            ResolveInfo def = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (def != null && def.activityInfo != null) {
+                ComponentName defCn = new ComponentName(def.activityInfo.packageName, def.activityInfo.name);
+                data.put("default_component", defCn.flattenToString());
+            } else {
+                data.put("default_component", JSONObject.NULL);
+            }
+            if (comp.isEmpty()) {
+                data.put("resolution_note",
+                        "PackageManager resolution reflects static IntentFilter matching; OEM frameworks "
+                                + "(e.g. HyperOS/MIUI/ColorOS) may still rewrite or redirect implicit intents "
+                                + "at runtime — verify the actual foreground activity with activity start --observe.");
+            }
+        }
         return data;
     }
 

@@ -23,6 +23,7 @@ public final class ProbeReceiver extends BroadcastReceiver {
         SinkStore store = runtime.getSinkStore();
         JSONObject event = store.record(TAG_COMPONENT, "onReceive");
         if (intent == null) {
+            store.flushEvents();
             return;
         }
         store.captureIntentPendingIntents(intent, TAG_COMPONENT);
@@ -36,5 +37,6 @@ public final class ProbeReceiver extends BroadcastReceiver {
             } catch (JSONException ignored) {
             }
         }
+        store.flushEvents();
     }
 }

@@ -30,7 +30,7 @@ python3 scripts/build_agent.py
 ```
 
 This regenerates both `cli/src/catdroid/assets/agent-classes.dex` and
-`cli/src/catdroid/assets/catdroid-api.jar`. Keep `agent-classes.dex` **<= 180,000 bytes** and
+`cli/src/catdroid/assets/catdroid-api.jar`. Keep `agent-classes.dex` **<= 200,000 bytes** and
 keep external dependencies at zero.
 
 ## Architecture & Invariants

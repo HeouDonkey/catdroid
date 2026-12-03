@@ -24,12 +24,24 @@ public final class PendingLaunch {
     public final boolean forResult;
     public final boolean autoReadUri;
     public final int maxUriBytes;
+    public final boolean persistGrant;
     public final long createdAtMs;
 
     private final CompletableFuture<JSONObject> future = new CompletableFuture<>();
 
     public PendingLaunch(String launchId, Intent intent, boolean forResult, boolean autoReadUri, int maxUriBytes) {
-        this(launchId, KIND_ACTIVITY, intent, new String[0], forResult, autoReadUri, maxUriBytes);
+        this(launchId, KIND_ACTIVITY, intent, new String[0], forResult, autoReadUri, maxUriBytes, false);
+    }
+
+    public PendingLaunch(
+            String launchId,
+            Intent intent,
+            boolean forResult,
+            boolean autoReadUri,
+            int maxUriBytes,
+            boolean persistGrant
+    ) {
+        this(launchId, KIND_ACTIVITY, intent, new String[0], forResult, autoReadUri, maxUriBytes, persistGrant);
     }
 
     private PendingLaunch(
@@ -39,7 +51,8 @@ public final class PendingLaunch {
             String[] permissions,
             boolean forResult,
             boolean autoReadUri,
-            int maxUriBytes
+            int maxUriBytes,
+            boolean persistGrant
     ) {
         this.launchId = launchId;
         this.kind = kind;
@@ -48,11 +61,12 @@ public final class PendingLaunch {
         this.forResult = forResult;
         this.autoReadUri = autoReadUri;
         this.maxUriBytes = maxUriBytes;
+        this.persistGrant = persistGrant;
         this.createdAtMs = System.currentTimeMillis();
     }
 
     public static PendingLaunch forPermissions(String launchId, String[] permissions) {
-        return new PendingLaunch(launchId, KIND_PERMISSION, null, permissions, true, false, 0);
+        return new PendingLaunch(launchId, KIND_PERMISSION, null, permissions, true, false, 0, false);
     }
 
     public boolean complete(JSONObject value) {

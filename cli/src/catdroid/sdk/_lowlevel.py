@@ -193,22 +193,30 @@ class _LowLevelMixin:
         args: dict[str, Any] | None = None,
         capture_stdout: bool = True,
         exempt_hidden_api: bool = True,
+        session: str = "",
+        reset_session: bool = False,
         timeout_s: float | None = None,
         observe: bool = False,
         observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         if dex_bytes is not None:
             dex_b64 = base64.b64encode(dex_bytes).decode("ascii")
-        if not dex_b64:
-            raise ValueError("dex_run requires dex_b64 or dex_bytes")
+        clean_session = (session or "").strip()
+        if not dex_b64 and not clean_session:
+            raise ValueError("dex_run requires dex_b64 or dex_bytes (unless reusing a session)")
         params: dict[str, Any] = {
-            "dex_b64": dex_b64,
             "class_name": class_name,
             "method_name": method_name,
             "args": dict(args or {}),
             "capture_stdout": bool(capture_stdout),
             "exempt_hidden_api": bool(exempt_hidden_api),
         }
+        if dex_b64:
+            params["dex_b64"] = dex_b64
+        if clean_session:
+            params["session"] = clean_session
+        if reset_session:
+            params["reset_session"] = True
         return self._call(
             "dex.run",
             params,
@@ -229,6 +237,8 @@ class _LowLevelMixin:
         use_cache: bool = True,
         capture_stdout: bool = True,
         exempt_hidden_api: bool = True,
+        session: str = "",
+        reset_session: bool = False,
         extra_classpath: Sequence[str | Path] | None = None,
         aidl_files: Sequence[str | Path] | None = None,
         aidl_include_dirs: Sequence[str | Path] | None = None,
@@ -239,8 +249,37 @@ class _LowLevelMixin:
         import catdroid.sdk.session as _session_mod
 
         provided = [value is not None for value in (code, file, dex_file)]
-        if sum(provided) != 1:
+        count = sum(provided)
+        if count > 1:
             raise ValueError("dex_run_java requires exactly one of code, file, or dex_file")
+
+        clean_session = (session or "").strip()
+        if count == 0:
+            if not (clean_session and class_name and class_name.strip()):
+                raise ValueError(
+                    "dex_run_java requires one of code, file, or dex_file "
+                    "(or session + class_name to reuse an already-loaded DEX session)"
+                )
+            run_kwargs: dict[str, Any] = {
+                "class_name": class_name.strip(),
+                "method_name": method_name,
+                "args": args,
+                "capture_stdout": capture_stdout,
+                "exempt_hidden_api": exempt_hidden_api,
+                "session": clean_session,
+                "observe": observe,
+                "observe_pkg": observe_pkg,
+            }
+            if reset_session:
+                run_kwargs["reset_session"] = True
+            payload = self.dex_run(**run_kwargs)
+            payload["compile"] = {
+                "session": clean_session,
+                "session_cached": True,
+                "class_name": class_name.strip(),
+                "precompiled": False,
+            }
+            return payload
 
         compiled: DexResult
         if dex_file is not None:
@@ -262,16 +301,69 @@ class _LowLevelMixin:
             )
             precompiled = False
 
-        payload = self.dex_run(
-            class_name=compiled.class_name,
-            dex_bytes=compiled.dex_bytes,
-            method_name=method_name,
-            args=args,
-            capture_stdout=capture_stdout,
-            exempt_hidden_api=exempt_hidden_api,
-            observe=observe,
-            observe_pkg=observe_pkg,
-        )
+        run_kwargs = {
+            "class_name": compiled.class_name,
+            "dex_bytes": compiled.dex_bytes,
+            "method_name": method_name,
+            "args": args,
+            "capture_stdout": capture_stdout,
+            "exempt_hidden_api": exempt_hidden_api,
+            "observe": observe,
+            "observe_pkg": observe_pkg,
+        }
+        if clean_session:
+            run_kwargs["session"] = clean_session
+        if reset_session:
+            run_kwargs["reset_session"] = True
+        payload = self.dex_run(**run_kwargs)
         payload["compile"] = compiled.to_dict()
         payload["compile"]["precompiled"] = precompiled
         return payload
+
+    def dex_status(
+        self,
+        *,
+        session: str = "",
+        all_threads: bool = False,
+        include_stack: bool = False,
+        name_filter: str = "",
+        observe: bool = False,
+        observe_pkg: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect loaded DEX sessions, shared state keys, and live DEX-spawned threads."""
+        params: dict[str, Any] = {
+            "all_threads": bool(all_threads),
+            "include_stack": bool(include_stack),
+        }
+        if session and session.strip():
+            params["session"] = session.strip()
+        if name_filter and name_filter.strip():
+            params["name_filter"] = name_filter.strip()
+        return self._call("dex.status", params, observe=observe, observe_pkg=observe_pkg)
+
+    def dex_reset(
+        self,
+        *,
+        session: str = "",
+        reset_all: bool = False,
+        clear_state: bool = False,
+        interrupt_all: bool = False,
+        interrupt_thread_id: int | None = None,
+        interrupt_name: str = "",
+        observe: bool = False,
+        observe_pkg: str | None = None,
+    ) -> dict[str, Any]:
+        """Clear DEX sessions/state and optionally interrupt live DEX-spawned background threads."""
+        params: dict[str, Any] = {
+            "all": bool(reset_all),
+            "clear_state": bool(clear_state),
+        }
+        if session and session.strip():
+            params["session"] = session.strip()
+        if interrupt_all:
+            params["interrupt_all"] = True
+        if interrupt_thread_id is not None:
+            params["interrupt_thread_id"] = int(interrupt_thread_id)
+        if interrupt_name and interrupt_name.strip():
+            params["interrupt_name"] = interrupt_name.strip()
+        return self._call("dex.reset", params, observe=observe, observe_pkg=observe_pkg)

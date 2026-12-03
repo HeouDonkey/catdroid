@@ -1,6 +1,7 @@
 package dev.catdroid.agent.handlers;
 
 import android.content.Context;
+import android.content.UriPermission;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -16,6 +17,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.util.List;
 
 /**
  * Collects runtime sandbox identity, SELinux context, capabilities, permissions, and device info.
@@ -98,6 +100,26 @@ public final class EnvHandler {
             }
         }
         data.put("declared_authorities", authorities);
+
+        JSONArray persistedUris = new JSONArray();
+        try {
+            List<UriPermission> perms = ctx.getContentResolver().getPersistedUriPermissions();
+            if (perms != null) {
+                for (UriPermission perm : perms) {
+                    if (perm == null || perm.getUri() == null) {
+                        continue;
+                    }
+                    JSONObject item = new JSONObject();
+                    item.put("uri", perm.getUri().toString());
+                    item.put("read", perm.isReadPermission());
+                    item.put("write", perm.isWritePermission());
+                    item.put("persisted_time", perm.getPersistedTime());
+                    persistedUris.put(item);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        data.put("persisted_uri_permissions", persistedUris);
 
         JSONObject device = new JSONObject();
         device.put("sdk_int", Build.VERSION.SDK_INT);

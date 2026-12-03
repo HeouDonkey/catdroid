@@ -30,7 +30,7 @@ Prebuilt binaries checked into the repository (`cli/src/catdroid/assets/agent-cl
 python3 scripts/build_agent.py
 ```
 
-CI rebuilds the DEX from Java source on every push and pull request and enforces the 180 KB
+CI rebuilds the DEX from Java source on every push and pull request and enforces the 200 KB
 budget.
 
 ## Reporting a Vulnerability

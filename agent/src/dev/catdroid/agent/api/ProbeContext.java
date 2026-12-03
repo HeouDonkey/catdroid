@@ -12,6 +12,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Stable, in-memory API exposed to DEX snippets loaded by {@code dex.run}.
@@ -78,6 +79,31 @@ public final class ProbeContext {
         if (message != null && logs.size() < 2000) {
             logs.add(message);
         }
+    }
+
+    /** Process-wide shared state map preserved across {@code dex.run} calls in this epoch. */
+    public Map<String, Object> state() {
+        return runtime.getDexState();
+    }
+
+    /** Read a shared state value persisted across {@code dex.run} calls in this process epoch. */
+    public Object getState(String key) {
+        return key != null ? runtime.getDexState().get(key) : null;
+    }
+
+    /** Store (or remove when null) a shared state value across {@code dex.run} calls in this epoch. */
+    public Object putState(String key, Object value) {
+        if (key == null) {
+            throw new IllegalArgumentException("State key must not be null");
+        }
+        return value == null
+                ? runtime.getDexState().remove(key)
+                : runtime.getDexState().put(key, value);
+    }
+
+    /** Remove and return a shared state value from the epoch-scoped dex state map. */
+    public Object removeState(String key) {
+        return key != null ? runtime.getDexState().remove(key) : null;
     }
 
     /** Internal accessor used by {@code DexHandler} to return collected log lines. */

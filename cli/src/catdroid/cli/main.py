@@ -105,6 +105,8 @@ def main_callback(
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
     observe: bool = typer.Option(False, "--observe", help="Capture host-side logcat/AVC/activity window"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg", help="Target package PID to monitor for crashes"),
+    observe_delay_ms: int = typer.Option(0, "--observe-delay-ms", min=0, max=30000, help="Wait this many ms after the probe before collecting --observe output"),
+    observe_filter: list[str] = typer.Option([], "--observe-filter", help="Additional case-insensitive substring filter for --observe logcat lines (repeatable)"),
     timeout: float = typer.Option(10.0, "--timeout", help="Request timeout in seconds"),
 ) -> None:
     ctx.obj = {
@@ -115,6 +117,8 @@ def main_callback(
         "json": json_out,
         "observe": observe,
         "observe_pkg": observe_pkg,
+        "observe_delay_ms": observe_delay_ms,
+        "observe_filter": list(observe_filter),
         "timeout": timeout,
     }
 
@@ -169,14 +173,18 @@ def doctor(
 @app.command()
 def devices(
     ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial", help="Filter output to a single ADB device serial"),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
     users: bool = typer.Option(False, "--users", help="Also list Android users / work profiles per device"),
 ) -> None:
     """List online Android devices and installed CatDroid probe instances."""
     opts = _ctx_opts(ctx, json_out=json_out)
+    target_serial = serial if serial is not None else (ctx.obj or {}).get("serial")
 
     def _run() -> dict[str, Any]:
         devs = [d.to_dict() for d in list_devices(include_users=users)]
+        if target_serial:
+            devs = [d for d in devs if d.get("serial") == target_serial]
         return {"ok": True, "outcome": "allowed", "count": len(devs), "data": {"devices": devs}}
 
     _run_with_errors(_run, as_json=opts["json"], title="Connected Devices")
@@ -201,9 +209,9 @@ def spawn(
     grant: bool = typer.Option(False, "--grant/--no-grant", help="Auto-grant declared runtime and AppOps permissions after install"),
     auto_confirm: bool = typer.Option(True, "--auto-confirm/--no-auto-confirm", help="Auto-tap safe OEM/Play Protect confirmation dialogs during install"),
     reinstall_on_conflict: bool = typer.Option(True, "--reinstall-on-conflict/--no-reinstall-on-conflict", help="Uninstall conflicting existing package and retry on signature/downgrade mismatch"),
-    queries_pkg: list[str] = typer.Option([], "--queries-pkg", help="Add <queries><package> (repeatable)"),
-    queries_action: list[str] = typer.Option([], "--queries-action", help="Add <queries><intent><action>"),
-    queries_authority: list[str] = typer.Option([], "--queries-authority", help="Add <queries><provider>"),
+    queries_pkg: list[str] = typer.Option([], "--queries-pkg", help="Add <queries><package> visibility (does NOT grant permissions; repeatable)"),
+    queries_action: list[str] = typer.Option([], "--queries-action", help="Add <queries><intent><action> visibility (does NOT grant permissions)"),
+    queries_authority: list[str] = typer.Option([], "--queries-authority", help="Add <queries><provider> visibility (does NOT grant permissions)"),
     meta: list[str] = typer.Option([], "--meta", help="Add <meta-data name=value> (repeatable)"),
     activity_filter: list[str] = typer.Option([], "--activity-filter", help="Inject <intent-filter> into ProbeActivity"),
     receiver_filter: list[str] = typer.Option([], "--receiver-filter", help="Inject <intent-filter> into ProbeReceiver"),

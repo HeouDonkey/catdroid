@@ -55,6 +55,7 @@ public final class ProbeActivity extends Activity {
                 }
             }
         }
+        store.flushEvents();
         finish();
     }
 }

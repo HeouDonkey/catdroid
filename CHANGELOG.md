@@ -2,7 +2,7 @@
 
 All notable changes to CatDroid are documented in this file.
 
-## [0.1.0] - 2026-12-02
+## [0.1.0] - 2026-12-03
 
 Initial open-source release of CatDroid — an AI-agent-native, zero-permission dynamic security
 probe for non-rooted Android 10–17 (API 29–37).
@@ -10,7 +10,7 @@ probe for non-rooted Android 10–17 (API 29–37).
 ### Highlights
 
 - **Pure-Python APK morphing & agent protocol (`M1`–`M2`)**
-  - Zero-Gradle `build_agent.py` compiling `agent-classes.dex` (<= 180 KB, zero JNI) and
+  - Zero-Gradle `build_agent.py` compiling `agent-classes.dex` (<= 200 KB, zero JNI) and
     `catdroid-api.jar`.
   - Pure-Python binary AXML synthesizer + APK Signature Scheme v2 signer (`catdroid spawn`).
   - UID-gated `BootstrapProvider` + `LocalServerSocket` NDJSON transport (`CatDroidSession`).
@@ -44,3 +44,20 @@ probe for non-rooted Android 10–17 (API 29–37).
   - MCP 2.0 stdio server (`catdroid mcp`) exposing 13 token-budgeted tools (including
     `catdroid_campaign` with `batch` 1–25 ops) and 3 read-only resources (`catdroid://devices`,
     `catdroid://presets`, `catdroid://probes`).
+- **Reliability, SAF grants, UI automation & DEX sessions**
+  - Replay-safe NDJSON transport (`CommandRouter` epoch-scoped request deduplication,
+    `expected_epoch` enforcement, `ERR_AMBIGUOUS_EXECUTION`, explicit `retried`/`deduped` flags).
+  - ContentProvider permission denial classification (`resolveContentProvider` separating
+    `ERR_PROVIDER_PERMISSION` / `ERR_PROVIDER_NOT_EXPORTED` from `not_found`), stateful
+    `--apply-updates` bait provider, atomic disk-backed `SinkStore` persistence across process
+    restarts, and `devices -s --json`.
+  - Settled `activity start --observe` (`--observe-delay-ms` / `--observe-filter`) with OEM
+    intent redirect detection (`component_mismatch`, `vis resolve`
+    `default_component`/`resolution_note`), `--activity-multiple-task` trampoline isolation,
+    `--for-result --persist-grant` (`takePersistableUriPermission` + `self_grant` fallback + `env`
+    `persisted_uri_permissions`), `provider call` auto `extras["uri"]` injection, and SAF
+    tree/directory listing in `--auto-read-uri`.
+  - Native ADB UI automation (`catdroid ui dump/tap/wait/swipe/key/text` + MCP `catdroid_spawn`
+    UI actions) with Android 17 `uiautomator` teardown resilience.
+  - Persistent named DEX sessions (`catdroid dex run --session`), epoch-scoped `ProbeContext`
+    shared state, and `catdroid dex status` / `dex reset --interrupt-all`.

@@ -9,6 +9,8 @@ import typer
 from catdroid.cli._common import (
     AliasOpt,
     JsonOpt,
+    ObserveDelayOpt,
+    ObserveFilterOpt,
     ObserveOpt,
     ObservePkgOpt,
     PkgOpt,
@@ -68,6 +70,11 @@ def activity_start(
     selector_json: str = typer.Option("", "--selector-json", help="Intent selector as JSON"),
     mode: str = typer.Option("trampoline", "--mode", help="trampoline | direct"),
     for_result: bool = typer.Option(False, "--for-result", help="Await and return startActivityForResult data"),
+    persist_grant: bool = typer.Option(
+        False,
+        "--persist-grant",
+        help="Call takePersistableUriPermission() on returned content:// URIs before Trampoline finishes (implies --for-result)",
+    ),
     auto_read_uri: bool = typer.Option(False, "--auto-read-uri", help="Auto-open and hash Intent data URIs"),
     max_uri_bytes: int = typer.Option(0, "--max-uri-bytes", help="Per-URI read cap (0 = default)"),
     serial: SerialOpt = None,
@@ -75,6 +82,8 @@ def activity_start(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -89,6 +98,8 @@ def activity_start(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -109,6 +120,7 @@ def activity_start(
             spec,
             mode=mode,
             for_result=for_result,
+            **({"persist_grant": True} if persist_grant else {}),
             auto_read_uri=auto_read_uri,
             max_uri_bytes=max_uri_bytes,
             observe=opts["observe"],
@@ -139,6 +151,8 @@ def broadcast_send(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -153,6 +167,8 @@ def broadcast_send(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -197,6 +213,8 @@ def broadcast_listen(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -211,6 +229,8 @@ def broadcast_listen(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -252,6 +272,8 @@ def provider_query(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -266,6 +288,8 @@ def provider_query(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -295,6 +319,8 @@ def provider_audit(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -309,6 +335,8 @@ def provider_audit(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -335,6 +363,8 @@ def provider_insert(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -349,6 +379,8 @@ def provider_insert(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -373,6 +405,8 @@ def provider_update(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -387,6 +421,8 @@ def provider_update(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -414,6 +450,8 @@ def provider_delete(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -428,6 +466,8 @@ def provider_delete(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -448,13 +488,20 @@ def provider_call(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI (authority) to call"),
     method: str = typer.Option(..., "--method", "-m", help="Provider-defined method name"),
-    arg: str = typer.Option("", "--arg", help="String argument"),
+    arg: str | None = typer.Option(None, "--arg", help="String argument"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Typed Bundle extra key=value (repeatable)"),
+    uri_extra: bool | None = typer.Option(
+        None,
+        "--uri-extra/--no-uri-extra",
+        help="Inject positional URI into extras['uri'] (default: auto when URI has a non-empty path)",
+    ),
     serial: SerialOpt = None,
     pkg: PkgOpt = None,
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -469,10 +516,15 @@ def provider_call(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
     def _run() -> dict[str, Any]:
+        extra_kwargs: dict[str, Any] = {}
+        if uri_extra is not None:
+            extra_kwargs["uri_extra"] = uri_extra
         return _main._session_from(opts).provider_call(
             uri,
             method,
@@ -480,6 +532,7 @@ def provider_call(
             extras=parse_extras(extra),
             observe=opts["observe"],
             observe_pkg=opts["observe_pkg"],
+            **extra_kwargs,
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title="Provider Call")
@@ -496,6 +549,8 @@ def provider_read(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -510,6 +565,8 @@ def provider_read(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -533,6 +590,8 @@ def provider_write(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -547,6 +606,8 @@ def provider_write(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -598,6 +659,8 @@ def service_start(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -612,6 +675,8 @@ def service_start(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -639,6 +704,8 @@ def service_stop(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -653,6 +720,8 @@ def service_stop(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -682,6 +751,8 @@ def service_bind(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -696,6 +767,8 @@ def service_bind(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -730,6 +803,8 @@ def service_msg(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -744,6 +819,8 @@ def service_msg(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -877,6 +954,8 @@ def sink_fire_pi(
     alias: AliasOpt = None,
     observe: ObserveOpt = False,
     observe_pkg: ObservePkgOpt = None,
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
@@ -891,6 +970,8 @@ def sink_fire_pi(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -942,6 +1023,11 @@ def bait_provider(
     mime_type: str = typer.Option(None, "--mime-type", help="getType() result"),
     delay_ms: int = typer.Option(None, "--delay-ms", help="Artificial openFile delay"),
     call_reply_json: str = typer.Option("", "--call-reply-json", help="Bundle returned by call() as JSON"),
+    apply_updates: bool = typer.Option(
+        False,
+        "--apply-updates/--no-apply-updates",
+        help="Mutate configured bait rows in-place when update() is called",
+    ),
     serial: SerialOpt = None,
     pkg: PkgOpt = None,
     alias: AliasOpt = None,
@@ -959,18 +1045,21 @@ def bait_provider(
         rows = parse_json_array(rows_json, what="--rows-json")
         if rows is not None and not all(isinstance(row, dict) for row in rows):
             raise ValueError("--rows-json must contain JSON objects")
-        return _main._session_from(opts).bait_set_provider(
-            path=path,
-            columns=list(column),
-            rows=rows,
-            display_name=display_name,
-            size=size,
-            text=text,
-            payload_b64=payload_b64,
-            mime_type=mime_type,
-            delay_ms=delay_ms,
-            call_reply=parse_json_object(call_reply_json, what="--call-reply-json"),
-        )
+        bait_kwargs: dict[str, Any] = {
+            "path": path,
+            "columns": list(column),
+            "rows": rows,
+            "display_name": display_name,
+            "size": size,
+            "text": text,
+            "payload_b64": payload_b64,
+            "mime_type": mime_type,
+            "delay_ms": delay_ms,
+            "call_reply": parse_json_object(call_reply_json, what="--call-reply-json"),
+        }
+        if apply_updates:
+            bait_kwargs["apply_updates"] = True
+        return _main._session_from(opts).bait_set_provider(**bait_kwargs)
 
     _main._run_with_errors(_run, as_json=opts["json"], title="Bait Provider")
 

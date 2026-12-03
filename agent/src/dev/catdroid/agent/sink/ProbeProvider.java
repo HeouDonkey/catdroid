@@ -69,8 +69,9 @@ public final class ProbeProvider extends ContentProvider {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
+        store.flushEvents();
 
-        SinkStore.ProviderRoute route = store.resolveProviderRoute(uri);
+        SinkStore.ProviderRoute route = store.snapshotProviderRoute(uri);
         List<String> columns;
         if (projection != null && projection.length > 0) {
             columns = java.util.Arrays.asList(projection);
@@ -98,7 +99,8 @@ public final class ProbeProvider extends ContentProvider {
         ensure();
         JSONObject event = store.record(TAG_COMPONENT, "getType");
         SinkStore.setUri(event, uri);
-        SinkStore.ProviderRoute route = store.resolveProviderRoute(uri);
+        store.flushEvents();
+        SinkStore.ProviderRoute route = store.snapshotProviderRoute(uri);
         if (route != null && route.mimeType != null && !route.mimeType.isEmpty()) {
             return route.mimeType;
         }
@@ -116,8 +118,9 @@ public final class ProbeProvider extends ContentProvider {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
+        store.flushEvents();
 
-        SinkStore.ProviderRoute route = store.resolveProviderRoute(uri);
+        SinkStore.ProviderRoute route = store.snapshotProviderRoute(uri);
         if (route == null) {
             throw new FileNotFoundException("catdroid bait: no route configured for " + uri);
         }
@@ -177,6 +180,7 @@ public final class ProbeProvider extends ContentProvider {
                 args.put("sha256", TypedValueCodec.sha256Hex(captured));
                 args.put("text_preview", TypedValueCodec.toSafePreview(captured));
                 SinkStore.setArgs(event, args);
+                store.flushEvents();
             } catch (Throwable ignored) {
             } finally {
                 try {
@@ -202,8 +206,13 @@ public final class ProbeProvider extends ContentProvider {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
-        Uri uri = extras != null ? safeUri(extras.getString("uri")) : null;
+        @SuppressWarnings("deprecation")
+        Object rawUri = extras != null ? extras.get("uri") : null;
+        Uri uri = rawUri instanceof Uri
+                ? (Uri) rawUri
+                : safeUri(rawUri instanceof String ? (String) rawUri : null);
         SinkStore.setUri(event, uri);
+        store.flushEvents();
 
         SinkStore.ProviderRoute route = uri != null
                 ? store.resolveProviderRoute(uri)
@@ -231,6 +240,7 @@ public final class ProbeProvider extends ContentProvider {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
+        store.flushEvents();
         return Uri.withAppendedPath(uri, "1");
     }
 
@@ -247,6 +257,7 @@ public final class ProbeProvider extends ContentProvider {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
+        store.flushEvents();
         return 1;
     }
 
@@ -263,8 +274,10 @@ public final class ProbeProvider extends ContentProvider {
                     ? new JSONArray(selectionArgs) : JSONObject.NULL);
         } catch (JSONException ignored) {
         }
+        int updated = store.applyProviderUpdate(uri, values, selection, selectionArgs, args);
         SinkStore.setArgs(event, args);
-        return 1;
+        store.flushEvents();
+        return updated;
     }
 
     private static Uri safeUri(String raw) {

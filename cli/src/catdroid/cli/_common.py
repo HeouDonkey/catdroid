@@ -19,6 +19,22 @@ AliasOpt = Annotated[str | None, typer.Option("-a", "--alias", help="Spawned pro
 JsonOpt = Annotated[bool, typer.Option("--json", help="Emit structured JSON output")]
 ObserveOpt = Annotated[bool, typer.Option("--observe", help="Capture host-side logcat/AVC/activity window")]
 ObservePkgOpt = Annotated[str | None, typer.Option("--observe-pkg", help="Package PID to monitor for crashes")]
+ObserveDelayOpt = Annotated[
+    int,
+    typer.Option(
+        "--observe-delay-ms",
+        min=0,
+        max=30000,
+        help="Wait this many ms after the probe before collecting --observe output",
+    ),
+]
+ObserveFilterOpt = Annotated[
+    list[str],
+    typer.Option(
+        "--observe-filter",
+        help="Additional case-insensitive substring filter for --observe logcat lines (repeatable)",
+    ),
+]
 TimeoutOpt = Annotated[float | None, typer.Option("--timeout", help="Request timeout in seconds")]
 UserOpt = Annotated[int | None, typer.Option("--user", help="Android user id (e.g. work profile) to target")]
 
@@ -35,6 +51,8 @@ def _ctx_opts(
     json_out: bool = False,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filter: list[str] | None = None,
     timeout: float | None = None,
     user: int | None = None,
 ) -> dict[str, Any]:
@@ -46,6 +64,8 @@ def _ctx_opts(
         "json": json_out or bool(base.get("json", False)),
         "observe": observe or bool(base.get("observe", False)),
         "observe_pkg": observe_pkg if observe_pkg is not None else base.get("observe_pkg"),
+        "observe_delay_ms": observe_delay_ms if observe_delay_ms > 0 else int(base.get("observe_delay_ms", 0)),
+        "observe_filter": list(observe_filter) if observe_filter else list(base.get("observe_filter") or []),
         "timeout": timeout if timeout is not None else float(base.get("timeout", 10.0)),
         "user": user if user is not None else base.get("user"),
     }
@@ -113,4 +133,8 @@ def _session_from(opts: dict[str, Any]) -> Any:
     }
     if opts.get("user") is not None:
         kwargs["user_id"] = opts["user"]
+    if opts.get("observe_delay_ms"):
+        kwargs["observe_delay_ms"] = opts["observe_delay_ms"]
+    if opts.get("observe_filter"):
+        kwargs["observe_filters"] = list(opts["observe_filter"])
     return _main.CatDroidSession(**kwargs)

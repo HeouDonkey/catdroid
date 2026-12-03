@@ -67,11 +67,13 @@ def _session(
     *,
     timeout_s: float = 10.0,
     user_id: int | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> CatDroidSession:
     """Build a probe session; ``CatDroidSession`` is resolved through the facade for monkeypatching.
 
-    ``user_id`` is forwarded only when set so older test doubles that predate multi-user
-    support keep accepting the call unchanged.
+    Optional kwargs (``user_id``, ``observe_delay_ms``, ``observe_filters``) are forwarded only
+    when set so older test doubles keep accepting the call unchanged.
     """
     import catdroid.mcp.server as _srv_mod
 
@@ -83,6 +85,10 @@ def _session(
     }
     if user_id is not None:
         kwargs["user_id"] = user_id
+    if observe_delay_ms > 0:
+        kwargs["observe_delay_ms"] = int(observe_delay_ms)
+    if observe_filters:
+        kwargs["observe_filters"] = list(observe_filters)
     return _srv_mod.CatDroidSession(**kwargs)
 
 

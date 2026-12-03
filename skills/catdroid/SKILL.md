@@ -19,8 +19,8 @@ hit, which `adb shell` (`uid=2000`) cannot reproduce. A host-side ADB layer adds
 ## Preflight (always)
 
 ```bash
-catdroid doctor --json            # toolchain, agent DEX, devices
-catdroid devices --json           # serials + installed probe aliases
+catdroid doctor --json                   # toolchain, agent DEX, devices
+catdroid devices -s <serial> --json       # filter devices + installed probe aliases
 export CATDROID_SERIAL=<serial>   # or pass -s on every command
 ```
 
@@ -45,6 +45,7 @@ catdroid spawn --alias hunt1 --perm-preset network,contacts --perm CAMERA --gran
   --queries-pkg com.target.app --queries-action android.intent.action.VIEW \
   --probe-launch-mode singleTask --probe-task-affinity com.target.app \
   --sink-read-perm com.target.permission.READ_BAIT --json
+# Note: --queries-* only adds Android 11+ <queries> visibility; it NEVER grants access permissions.
 # install any standalone target/PoC APK with auto-confirm & conflict recovery:
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
 ```
@@ -64,6 +65,9 @@ catdroid perm revoke READ_CONTACTS --json                 # hot revoke (or morph
 catdroid perm set --preset zero --json                    # converge to exact permission combo
 catdroid perm request READ_CONTACTS --json                # real TrampolineActivity runtime prompt
 catdroid ui confirm --kind auto --json                    # wake + auto-tap visible confirm UI
+catdroid ui dump --clickable-only --json                  # normalize current foreground UI hierarchy
+catdroid ui tap --text Allow --wait 5 --json              # tap element by text/desc/id/class or x/y
+catdroid ui wait --activity DocumentsActivity --json      # wait for activity/element (also swipe/key/text)
 ```
 
 Notes:
@@ -100,7 +104,9 @@ work profile; state is scoped per user so the same alias can coexist across user
 # Activities (BAL bypass trampoline by default)
 catdroid activity start --action com.target.ACTION --component com.target/.SecretActivity --json
 catdroid activity start --component com.target/.FileProviderActivity \
-  --for-result --auto-read-uri --json
+  --for-result --persist-grant --auto-read-uri --json
+catdroid activity start --action android.intent.action.OPEN_DOCUMENT \
+  --mime-type '*/*' --observe --observe-delay-ms 1200 --json  # checks component_mismatch
 
 # Broadcasts (send, or passively listen)
 catdroid broadcast send --action com.target.ACTION --extra "token=s:abc" --ordered --json
@@ -108,7 +114,7 @@ catdroid broadcast listen --action com.target.ACTION --duration-ms 8000 --json
 
 # ContentProviders
 catdroid provider query content://com.target.provider/secret --limit 5 --json
-catdroid provider call content://com.target.provider --method getSecret --json
+catdroid provider call content://com.target.provider/document/1 --method getSecret --json  # auto extras["uri"]
 catdroid provider read content://com.target.provider/files/secret.txt --json
 catdroid provider audit content://com.target.provider --check-write --json   # read/write boundary map
 
@@ -130,10 +136,12 @@ catdroid socket probe com.target.socket --namespace abstract --json
 ```
 
 Every command accepts `--observe` to capture a bounded logcat window with target exceptions,
-`avc: denied` lines, and Activity transitions:
+`avc: denied` lines, and Activity transitions. Add `--observe-delay-ms <ms>` for async
+services/broadcasts and `--observe-filter <substring>` (repeatable, case-insensitive) for custom tags:
 
 ```bash
-catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --json
+catdroid provider query content://com.target.provider/secret \
+  --observe --observe-pkg com.target.app --observe-delay-ms 300 --observe-filter MyTag --json
 ```
 
 ### 4. Drop into Java for anything the CLI cannot express
@@ -152,6 +160,11 @@ catdroid dex run --file examples/dex_service_probe.java \
 catdroid dex run --file Probe.java --cp hidden-stubs.jar --aidl ICustom.aidl --json
 
 catdroid dex run --dex ./classes.dex --class com.x.Entry --method run --json
+
+catdroid dex run --session s1 --code '...' --class com.x.Stateful --json
+catdroid dex run --session s1 --class com.x.Stateful --method poll --json
+catdroid dex status --session s1 --stack --json
+catdroid dex reset --session s1 --clear-state --interrupt-all --json   # or --interrupt-name worker for a subset
 ```
 
 Two entrypoint shapes are supported:
@@ -165,7 +178,8 @@ public static org.json.JSONObject run(dev.catdroid.agent.api.ProbeContext ctx)
 ```
 
 `ProbeContext` gives `context()`, `args()`, `packageName()`, `epoch()`, `getService(name)`,
-`getHandle(id)`, `registerBinder(binder, source)`, `ensureHiddenApiExempt()`, and `log(msg)`.
+`getHandle(id)`, `registerBinder(binder, source)`, `ensureHiddenApiExempt()`,
+`state()`/`getState(k)`/`putState(k, v)`/`removeState(k)`, and `log(msg)`.
 Return a `JSONObject`; captured stdout/stderr and `logs` come back in the result.
 
 ### 5. Passive and active interception
@@ -173,9 +187,9 @@ Return a `JSONObject`; captured stdout/stderr and `logs` come back in the result
 ```bash
 catdroid bait provider --column _id --column name \
   --rows-json '[{"_id":"1","name":"alice"}]' \
-  --text "bait payload" --mime-type text/plain --json    # exported sink provider
+  --text "bait payload" --mime-type text/plain --apply-updates --json # mutating exported sink provider
 catdroid bait activity --result-code -1 --action x.RESULT --extra token=s:ok --json
-catdroid sink events --limit 50 --json                    # what the target sent us
+catdroid sink events --limit 50 --json                    # what the target sent us (persisted across restarts)
 catdroid sink pending-intents --json                      # PendingIntents captured by the sink
 catdroid sink fire-pi pi_001 --action com.target.ACTION --json  # fire one back with a fill-in Intent
 catdroid despawn --alias hunt1 --json                     # cleanup
@@ -226,15 +240,18 @@ measurement* and exits `0`.
 | `false` | `error` | **You** made a mistake: bad args, stale handle, no device, protocol failure. |
 
 Useful error codes: `ERR_NO_DEVICES`, `ERR_DEVICE_OFFLINE`, `ERR_ADB_TIMEOUT`,
-`ERR_INSTALL_FAILED`, `ERR_INSTALL_BLOCKED_BY_UI`, `ERR_STALE_HANDLE`,
-`ERR_PROTOCOL`, `ERR_DEX_COMPILE`, `ERR_SHELL_PERMISSION`.
+`ERR_INSTALL_FAILED`, `ERR_INSTALL_BLOCKED_BY_UI`, `ERR_STALE_HANDLE`, `ERR_AMBIGUOUS_EXECUTION`,
+`ERR_PROVIDER_PERMISSION`, `ERR_PROVIDER_NOT_EXPORTED`, `ERR_PROTOCOL`, `ERR_DEX_COMPILE`,
+`ERR_SHELL_PERMISSION`.
 
 Escalation heuristics:
 
-- `not_found` on a component that `surface` says exists → it is not exported or not visible;
-  add `<queries>`/visibility intent filters on spawn and retry.
-- `denied` with `avc: denied` in `--observe` → SELinux. Try the same action from a different
-  component type or through a different Binder service.
+- `not_found` (`ERR_NO_PROVIDER` / `provider_resolved: false`) on a component that `surface` says
+  exists → it is not visible; add `--queries-pkg` / `--queries-authority` on spawn and retry.
+  `<queries>` only controls package visibility and never grants access permissions.
+- `denied` (`ERR_PROVIDER_PERMISSION` with `error.missing_permission`, `ERR_PROVIDER_NOT_EXPORTED`,
+  or `avc: denied` in `--observe`) → permission/SELinux enforcement. Do NOT expect `<queries>` to
+  bypass this; inspect permissions, test from another entry point, or use `--perm` intentionally.
 - `target_exception` → often a missing permission check or a null-extra dereference; craft the
   intent precisely (extras, data URI, MIME, clip data) and replay.
 - `allowed` + no visible data → look for side channels (`fs check`, `sink events`, logcat).
@@ -343,7 +360,7 @@ which is why sweep/diff/batch stay fast even across dozens of ops.
 - Hidden-API access uses a pure-Java `HiddenApiBypass` fallback chain (`unsafe_dynamic` →
   FreeReflection-style `double_reflection` → `direct_reflection`, active by default in
   `binder` and `dex run`; pass `--no-exempt-hidden-api` on `dex run` to opt out).
-- Default baseline stays at **zero permissions, zero JNI, DEX <= 180 KB**; use `--perm` /
+- Default baseline stays at **zero permissions, zero JNI, DEX <= 200 KB**; use `--perm` /
   `--perm-preset` / `catdroid perm` intentionally for differential testing rather than masking
   unrelated denials.
 - Long-lived handles (`b_*`, `sc_*`) are epoch-scoped; a target restart invalidates them

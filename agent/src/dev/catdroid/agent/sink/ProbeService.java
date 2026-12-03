@@ -57,6 +57,7 @@ public final class ProbeService extends Service {
         } catch (JSONException ignored) {
         }
         SinkStore.setArgs(event, args);
+        store.flushEvents();
         return START_NOT_STICKY;
     }
 
@@ -72,6 +73,7 @@ public final class ProbeService extends Service {
                     ? TypedValueCodec.serializeIntent(intent, this, false, 0) : null);
         } catch (JSONException ignored) {
         }
+        store.flushEvents();
         return messenger != null ? messenger.getBinder() : null;
     }
 
@@ -79,6 +81,7 @@ public final class ProbeService extends Service {
     public void onDestroy() {
         if (store != null) {
             store.record(TAG_COMPONENT, "onDestroy");
+            store.flushEvents();
         }
         if (thread != null) {
             thread.quitSafely();
@@ -139,6 +142,7 @@ public final class ProbeService extends Service {
                 } catch (JSONException ignored) {
                 }
             }
+            store.flushEvents();
         }
     }
 }

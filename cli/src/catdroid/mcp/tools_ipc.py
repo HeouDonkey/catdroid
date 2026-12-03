@@ -15,9 +15,10 @@ from catdroid.mcp._core import _guard, _intent_spec, mcp_server
     name="catdroid_activity",
     description=(
         "Launch an Activity from the zero-permission sandbox. mode='trampoline' (default) uses "
-        "the two-phase translucent BAL-bypass with optional for_result/auto_read_uri; "
+        "the two-phase translucent BAL-bypass with optional for_result/persist_grant/auto_read_uri; "
         "mode='direct' calls startActivity from the probe. Returns outcome denied/not_found "
-        "with the target's exception details instead of raising."
+        "with the target's exception details, and --observe reports settled top_activity_after plus "
+        "component_mismatch when OEM routing diverges from PackageManager resolution."
     ),
 )
 @_guard
@@ -36,11 +37,14 @@ def catdroid_activity(
     clip_uris: list[str] | None = None,
     mode: str = "trampoline",
     for_result: bool = False,
+    persist_grant: bool = False,
     auto_read_uri: bool = False,
     max_uri_bytes: int = 65536,
     timeout_s: float = 10.0,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -55,7 +59,13 @@ def catdroid_activity(
         extras=extras,
         clip_uris=clip_uris,
     )
-    return _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s).activity_start(
+    sess_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    extra_act: dict[str, Any] = {"persist_grant": True} if persist_grant else {}
+    return _srv_mod._session(serial, alias, pkg, **sess_kwargs).activity_start(
         spec,
         mode=mode,
         for_result=for_result,
@@ -64,6 +74,7 @@ def catdroid_activity(
         timeout_s=timeout_s,
         observe=observe,
         observe_pkg=observe_pkg,
+        **extra_act,
     )
 
 
@@ -102,16 +113,18 @@ def catdroid_broadcast(
     exported: bool = True,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
-    session = _srv_mod._session(
-        serial,
-        alias,
-        pkg,
-        timeout_s=max(10.0, duration_ms / 1000.0 + 10.0),
-    )
+    sess_kwargs: dict[str, Any] = {"timeout_s": max(10.0, duration_ms / 1000.0 + 10.0)}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if op == "send":
         spec = _intent_spec(
@@ -184,12 +197,15 @@ def catdroid_provider(
     method: str = "",
     arg: str | None = None,
     extras: dict[str, Any] | None = None,
+    uri_extra: bool | None = None,
     mode: str = "r",
     max_bytes: int = 65536,
     text: str | None = None,
     data_b64: str | None = None,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -197,7 +213,12 @@ def catdroid_provider(
     target_uri = uri or (f"content://{authority}" if authority else "")
     if not target_uri:
         raise ValueError("catdroid_provider requires uri or authority")
-    session = _srv_mod._session(serial, alias, pkg)
+    sess_kwargs: dict[str, Any] = {}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if op == "query":
         return session.provider_query(
@@ -238,13 +259,17 @@ def catdroid_provider(
     if op == "call":
         if not method:
             raise ValueError("catdroid_provider operation='call' requires method")
+        call_kwargs: dict[str, Any] = {}
+        if uri_extra is not None:
+            call_kwargs["uri_extra"] = uri_extra
         return session.provider_call(
             target_uri,
             method,
-            arg=arg or "",
+            arg=arg,
             extras=extras,
             observe=observe,
             observe_pkg=observe_pkg,
+            **call_kwargs,
         )
     if op == "read":
         return session.provider_read(
@@ -297,11 +322,18 @@ def catdroid_service(
     timeout_s: float = 10.0,
     observe: bool = False,
     observe_pkg: str | None = None,
+    observe_delay_ms: int = 0,
+    observe_filters: list[str] | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
-    session = _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s)
+    sess_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if op == "handle_list":
         return session.handle_list(observe=observe)
@@ -382,6 +414,7 @@ def catdroid_sink_bait(
     columns: list[str] | None = None,
     rows: list[list[Any]] | None = None,
     call_reply: dict[str, Any] | None = None,
+    apply_updates: bool = False,
     result_code: int = -1,
     reply_intent: dict[str, Any] | None = None,
     auto_read_uri: bool = True,
@@ -403,18 +436,21 @@ def catdroid_sink_bait(
             raise ValueError("sink_fire_pending_intent requires pi_id")
         return session.sink_fire_pending_intent(pi_id.strip(), code=request_code, fill_in_intent=fill_in_intent)
     if op == "bait_provider":
-        return session.bait_set_provider(
-            path=path,
-            columns=list(columns or []),
-            rows=_srv_mod._bait_rows(rows, columns),
-            display_name=display_name,
-            size=size,
-            text=text,
-            payload_b64=payload_b64,
-            mime_type=mime_type,
-            delay_ms=delay_ms,
-            call_reply=call_reply,
-        )
+        bait_kwargs: dict[str, Any] = {
+            "path": path,
+            "columns": list(columns or []),
+            "rows": _srv_mod._bait_rows(rows, columns),
+            "display_name": display_name,
+            "size": size,
+            "text": text,
+            "payload_b64": payload_b64,
+            "mime_type": mime_type,
+            "delay_ms": delay_ms,
+            "call_reply": call_reply,
+        }
+        if apply_updates:
+            bait_kwargs["apply_updates"] = True
+        return session.bait_set_provider(**bait_kwargs)
     if op == "bait_activity":
         return session.bait_set_activity(
             result_code=max(0, result_code),

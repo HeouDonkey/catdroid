@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -557,20 +558,57 @@ class AdbClient:
         return {"package_name": pkg, "uninstalled": "Success" in combined, "adb_output": combined}
 
     def dump_ui_hierarchy(self) -> str:
-        proc = self.shell(
-            "uiautomator dump /data/local/tmp/catdroid_ui.xml >/dev/null && "
-            "cat /data/local/tmp/catdroid_ui.xml; "
-            "rm -f /data/local/tmp/catdroid_ui.xml",
-            timeout=8.0,
-        )
-        text = proc.stdout or ""
-        idx = text.find("<?xml")
-        if idx < 0:
-            idx = text.find("<hierarchy")
-        return text[idx:].strip() if idx >= 0 else ""
+        # On Android 17 `uiautomator dump` can write the full XML and then be SIGKILLed (exit 137)
+        # during teardown, so a `&&`-chained `cat` never runs. Use `;`, a per-call path, and
+        # `rm -f` beforehand so a stale file from an earlier call cannot be mistaken for this one.
+        for attempt in range(2):
+            compressed = " --compressed" if attempt == 1 else ""
+            proc = self.shell(
+                'f=/data/local/tmp/catdroid_ui_$$.xml; rm -f "$f"; '
+                f'uiautomator dump{compressed} "$f" >/dev/null 2>&1; '
+                '[ -s "$f" ] && cat "$f"; rm -f "$f"',
+                timeout=10.0,
+            )
+            text = proc.stdout or ""
+            idx = text.find("<?xml")
+            if idx < 0:
+                idx = text.find("<hierarchy")
+            if idx >= 0:
+                end = text.rfind("</hierarchy>")
+                if end >= idx:
+                    return text[idx : end + len("</hierarchy>")].strip()
+                return text[idx:].strip()
+            if attempt == 0:
+                time.sleep(0.3)
+        return ""
 
     def tap(self, x: int, y: int) -> None:
         self.run(["shell", "input", "tap", str(int(x)), str(int(y))], timeout=5.0)
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> None:
+        dur = max(50, min(int(duration_ms), 5000))
+        self.run(
+            ["shell", "input", "swipe", str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)), str(dur)],
+            timeout=8.0,
+        )
+
+    def keyevent(self, key: str | int) -> None:
+        raw = str(key).strip()
+        if not raw:
+            raise ValueError("key must not be empty")
+        if raw.isdigit():
+            code = raw
+        elif raw.upper().startswith("KEYCODE_"):
+            code = raw.upper()
+        else:
+            code = f"KEYCODE_{raw.upper()}"
+        self.run(["shell", "input", "keyevent", code], timeout=5.0)
+
+    def input_text(self, text: str) -> None:
+        if not text:
+            raise ValueError("text must not be empty")
+        encoded = text.replace(" ", "%s")
+        self.run(["shell", "input", "text", shlex.quote(encoded)], timeout=8.0)
 
     def is_screen_locked(self) -> bool:
         try:
@@ -795,6 +833,7 @@ class AdbClient:
                 "start",
                 *self._user_args(),
                 "-W",
+                "--activity-multiple-task",
                 "-n",
                 comp,
                 "--es",
@@ -827,11 +866,19 @@ class AdbClient:
         proc = self.shell("dumpsys activity activities | grep -E 'topResumedActivity|ResumedActivity'", timeout=8.0)
         if proc.returncode != 0:
             return None
+        # Android 12+ emits both `topResumedActivity=` and plain `ResumedActivity`/`mResumedActivity`
+        # lines. During a transition the latter can name the pausing activity or a secondary display's
+        # activity, so only fall back to it when no `topResumedActivity=` line matched.
+        fallback: str | None = None
         for line in proc.stdout.splitlines():
             m = re.search(r"ActivityRecord\{[^\s]+\s+u\d+\s+([^\s\}]+)", line)
-            if m:
+            if not m:
+                continue
+            if "topResumedActivity=" in line:
                 return m.group(1)
-        return None
+            if fallback is None:
+                fallback = m.group(1)
+        return fallback
 
     def pidof(self, pkg: str) -> int | None:
         proc = self.run(["shell", "pidof", "-s", pkg], timeout=5.0)

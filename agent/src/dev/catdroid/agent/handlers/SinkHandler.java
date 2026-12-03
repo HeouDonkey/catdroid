@@ -105,6 +105,7 @@ public final class SinkHandler {
         data.put("mime_type", route.mimeType != null ? route.mimeType : JSONObject.NULL);
         data.put("payload_bytes", route.payload.length);
         data.put("delay_ms", route.delayMs);
+        data.put("apply_updates", route.applyUpdates);
         data.put("call_reply", new JSONObject(route.callReply.toString()));
         return data;
     }

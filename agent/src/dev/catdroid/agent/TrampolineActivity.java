@@ -4,7 +4,9 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.util.Log;
 
 import dev.catdroid.agent.handlers.ActivityHandler;
@@ -18,6 +20,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -168,6 +171,9 @@ public final class TrampolineActivity extends Activity {
             try {
                 out.put("outcome", "allowed");
                 out.put("result_code", resultCode);
+                if (launch.persistGrant) {
+                    out.put("persisted_grants", persistGrantedUris(data));
+                }
                 out.put("result_intent", TypedValueCodec.serializeIntent(
                         data, this, launch.autoReadUri, launch.maxUriBytes));
             } catch (Throwable t) {
@@ -181,6 +187,109 @@ public final class TrampolineActivity extends Activity {
             launch = null;
         }
         finish();
+    }
+
+    private JSONArray persistGrantedUris(Intent data) {
+        JSONArray results = new JSONArray();
+        List<Uri> uris = TypedValueCodec.collectContentUris(data);
+        if (uris.isEmpty()) {
+            return results;
+        }
+        int rawFlags = data != null ? data.getFlags() : 0;
+        int rwMask = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        int requestedFlags = rawFlags & rwMask;
+        // Some OEM pickers return the Intent without grant flags even though READ+WRITE were
+        // granted, so a zero flag set must not collapse to READ-only: try RW, then READ, then WRITE.
+        int[] candidates = (requestedFlags == rwMask || requestedFlags == 0)
+                ? new int[]{rwMask, Intent.FLAG_GRANT_READ_URI_PERMISSION, Intent.FLAG_GRANT_WRITE_URI_PERMISSION}
+                : new int[]{requestedFlags};
+
+        for (Uri uri : uris) {
+            JSONObject entry = new JSONObject();
+            try {
+                entry.put("uri", uri.toString());
+                entry.put("is_tree_uri", safeIsTreeUri(uri));
+
+                int takenFlags = 0;
+                SecurityException persistEx = null;
+                for (int mode : candidates) {
+                    try {
+                        getContentResolver().takePersistableUriPermission(uri, mode);
+                        takenFlags = mode;
+                        persistEx = null;
+                        break;
+                    } catch (SecurityException se) {
+                        persistEx = se;
+                    }
+                }
+
+                if (takenFlags != 0) {
+                    entry.put("persisted", true);
+                    entry.put("method", "persistable");
+                    entry.put("mode_flags", takenFlags);
+                    entry.put("mode_names", modeNames(takenFlags));
+                } else {
+                    entry.put("persisted", false);
+                    JSONObject persistErr = persistEx != null ? JsonUtil.errorObject(persistEx) : null;
+                    if (persistErr != null) {
+                        entry.put("persist_error", persistErr);
+                    }
+                    int selfGranted = 0;
+                    Throwable selfEx = null;
+                    for (int mode : candidates) {
+                        try {
+                            grantUriPermission(getPackageName(), uri, mode);
+                            selfGranted = mode;
+                            selfEx = null;
+                            break;
+                        } catch (Throwable t) {
+                            selfEx = t;
+                        }
+                    }
+                    if (selfGranted != 0) {
+                        entry.put("self_granted", true);
+                        entry.put("method", "self_grant");
+                        entry.put("mode_flags", selfGranted);
+                        entry.put("mode_names", modeNames(selfGranted));
+                    } else {
+                        entry.put("self_granted", false);
+                        if (persistErr != null) {
+                            entry.put("error", persistErr);
+                        }
+                        if (selfEx != null) {
+                            entry.put("self_grant_error", JsonUtil.errorObject(selfEx));
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                try {
+                    entry.put("persisted", false);
+                    entry.put("error", JsonUtil.errorObject(t));
+                } catch (JSONException ignored) {
+                }
+            }
+            results.put(entry);
+        }
+        return results;
+    }
+
+    private static boolean safeIsTreeUri(Uri uri) {
+        try {
+            return DocumentsContract.isTreeUri(uri);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static JSONArray modeNames(int modeFlags) {
+        JSONArray names = new JSONArray();
+        if ((modeFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+            names.put("READ");
+        }
+        if ((modeFlags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+            names.put("WRITE");
+        }
+        return names;
     }
 
     @Override

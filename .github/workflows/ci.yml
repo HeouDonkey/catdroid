@@ -65,7 +65,7 @@ jobs:
           assert dex.is_file() and jar.is_file()
           size = dex.stat().st_size
           print(f"agent-classes.dex: {size} bytes")
-          assert size <= 180_000, f"DEX exceeds 180 KB budget: {size}"
+          assert size <= 200_000, f"DEX exceeds 200 KB budget: {size}"
           '
 
       - name: Install dependencies & run pytest

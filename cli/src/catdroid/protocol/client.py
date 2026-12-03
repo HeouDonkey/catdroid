@@ -48,6 +48,27 @@ class _Connection:
             pass
 
 
+IDEMPOTENT_OPS: frozenset[str] = frozenset({
+    "ping",
+    "env.info",
+    "vis.packages",
+    "vis.package",
+    "vis.resolve",
+    "fs.check",
+    "provider.query",
+    "provider.read",
+    "broadcast.listen",
+    "handle.list",
+    "sink.events",
+    "sink.pending_intents",
+    "bait.get",
+    "binder.list",
+    "binder.ping",
+    "binder.inspect",
+    "dex.status",
+})
+
+
 class AgentClient:
     """Communicates with a specific installed CatDroid probe package over adb-forwarded NDJSON.
 
@@ -64,6 +85,8 @@ class AgentClient:
         self.keep_alive = keep_alive
         self._lock = threading.Lock()
         self._conn: _Connection | None = None
+        self._last_epoch: str | None = None
+        self._send_trace = threading.local()
 
     # ------------------------------------------------------------------
     # Keep-alive connection cache
@@ -105,6 +128,181 @@ class AgentClient:
     # Request path
     # ------------------------------------------------------------------
 
+    def _record_epoch(self, res: dict[str, Any]) -> None:
+        epoch = res.get("epoch")
+        if isinstance(epoch, str) and epoch:
+            self._last_epoch = epoch
+
+    @staticmethod
+    def _annotate_retry(res: dict[str, Any], *, count: int, reason: str) -> dict[str, Any]:
+        if count > 0:
+            res["retried"] = True
+            res["retry_count"] = count
+            res["retry_reason"] = reason
+        return res
+
+    def _warm_non_idempotent(self, timeout_s: float) -> str | None:
+        ping_res = self.request("ping", {}, timeout_s=min(timeout_s, 5.0))
+        epoch = ping_res.get("epoch")
+        if isinstance(epoch, str) and epoch:
+            self._last_epoch = epoch
+            return epoch
+        return self._last_epoch
+
+    def _build_ping_line(self, timeout_s: float) -> bytes:
+        ping_id = f"req_{uuid.uuid4().hex[:8]}"
+        return (
+            json.dumps(
+                {
+                    "id": ping_id,
+                    "op": "ping",
+                    "timeout_ms": int(min(timeout_s, 3.0) * 1000),
+                    "params": {},
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+    def _probe_same_epoch(self, timeout_s: float) -> tuple[str | None, int | None]:
+        try:
+            port = self._ensure_forward()
+            res = self._open_and_send(port, self._build_ping_line(timeout_s), min(timeout_s, 3.0))
+            epoch = res.get("epoch")
+            if isinstance(epoch, str) and epoch:
+                self._last_epoch = epoch
+                return epoch, port
+            return None, port
+        except (OSError, ProtocolError):
+            return None, None
+
+    def _send_with_cached_or_new(self, port: int, raw_line: bytes, timeout_s: float) -> dict[str, Any]:
+        conn = self._take_conn(port)
+        self._send_trace.attempted = False
+        if conn is not None:
+            return self._exchange(conn, raw_line, timeout_s)
+        return self._open_and_send(port, raw_line, timeout_s)
+
+    def _request_non_idempotent(
+        self,
+        op: str,
+        req_id: str,
+        payload: dict[str, Any],
+        raw_line: bytes,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        expected_epoch = self._warm_non_idempotent(timeout_s)
+        port = self._ensure_forward()
+        retry_count = 0
+        retry_reason = ""
+
+        try:
+            res = self._send_with_cached_or_new(port, raw_line, timeout_s)
+            self._record_epoch(res)
+            return res
+        except (OSError, ProtocolError) as first_exc:
+            exc: Exception = first_exc
+            if not getattr(self._send_trace, "attempted", False):
+                # Connect failed before any bytes were written: wake via idempotent ping first
+                # (never pass a non-idempotent payload into _request_with_wakeup's retry loop).
+                ping_res = self._request_with_wakeup(
+                    self._build_ping_line(timeout_s), min(timeout_s, 5.0)
+                )
+                self._record_epoch(ping_res)
+                ping_epoch = ping_res.get("epoch")
+                if isinstance(ping_epoch, str) and ping_epoch:
+                    expected_epoch = ping_epoch
+                retry_count = 1
+                retry_reason = "pre_send_connect_wakeup"
+                port = self._ensure_forward()
+                try:
+                    res = self._send_with_cached_or_new(port, raw_line, timeout_s)
+                    self._record_epoch(res)
+                    return self._annotate_retry(res, count=retry_count, reason=retry_reason)
+                except (OSError, ProtocolError) as second_exc:
+                    exc = second_exc
+                    if not getattr(self._send_trace, "attempted", False):
+                        raise ProtocolError(
+                            "ERR_AGENT_UNREACHABLE",
+                            f"Probe {self.pkg} remained unreachable before sending {op!r}: {second_exc}",
+                            {"package_name": self.pkg, "socket": self.socket_name, "op": op, "req_id": req_id},
+                        ) from second_exc
+
+            if isinstance(exc, ProtocolError) and exc.code == "ERR_SOCKET_TIMEOUT":
+                raise ProtocolError(
+                    "ERR_AMBIGUOUS_EXECUTION",
+                    f"Non-idempotent op {op!r} ({req_id}) timed out after send ({exc}); "
+                    "refusing automatic retry because execution state is ambiguous.",
+                    {
+                        "op": op,
+                        "req_id": req_id,
+                        "expected_epoch": expected_epoch,
+                        "reason": "socket_timeout",
+                    },
+                ) from exc
+
+            current_epoch, probe_port = self._probe_same_epoch(timeout_s)
+            if (
+                expected_epoch is not None
+                and current_epoch == expected_epoch
+                and probe_port is not None
+            ):
+                # Enforce expected_epoch atomically on the agent so even if the probe restarts
+                # between _probe_same_epoch and this retry, a new epoch refuses execution.
+                guarded_payload = dict(payload)
+                guarded_payload["expected_epoch"] = expected_epoch
+                guarded_line = (json.dumps(guarded_payload, separators=(",", ":")) + "\n").encode("utf-8")
+                try:
+                    res = self._send_with_cached_or_new(probe_port, guarded_line, timeout_s)
+                except (OSError, ProtocolError) as retry_exc:
+                    raise ProtocolError(
+                        "ERR_AMBIGUOUS_EXECUTION",
+                        f"Non-idempotent op {op!r} ({req_id}) failed again on same-epoch "
+                        f"dedupe retry ({retry_exc}); refusing further automatic retries.",
+                        {
+                            "op": op,
+                            "req_id": req_id,
+                            "expected_epoch": expected_epoch,
+                            "current_epoch": current_epoch,
+                            "reason": "dedupe_retry_failed",
+                        },
+                    ) from retry_exc
+                err_obj = res.get("error") if isinstance(res, dict) else None
+                if (
+                    not res.get("ok", True)
+                    and isinstance(err_obj, dict)
+                    and err_obj.get("code") == "ERR_EPOCH_MISMATCH"
+                ):
+                    actual_epoch = err_obj.get("actual_epoch") or res.get("epoch")
+                    raise ProtocolError(
+                        "ERR_AMBIGUOUS_EXECUTION",
+                        f"Refusing retry for non-idempotent op {op!r} ({req_id}): agent epoch "
+                        f"changed before dedupe retry ({expected_epoch!r} -> {actual_epoch!r}).",
+                        {
+                            "op": op,
+                            "req_id": req_id,
+                            "expected_epoch": expected_epoch,
+                            "current_epoch": actual_epoch,
+                            "reason": "epoch_mismatch",
+                        },
+                    )
+                self._record_epoch(res)
+                return self._annotate_retry(res, count=retry_count + 1, reason="same_epoch_dedupe")
+
+            raise ProtocolError(
+                "ERR_AMBIGUOUS_EXECUTION",
+                f"Refusing automatic retry for non-idempotent op {op!r} ({req_id}) after "
+                f"transport failure: agent epoch changed or restarted "
+                f"({expected_epoch!r} -> {current_epoch!r}). Verify target state before re-issuing.",
+                {
+                    "op": op,
+                    "req_id": req_id,
+                    "expected_epoch": expected_epoch,
+                    "current_epoch": current_epoch,
+                    "reason": "epoch_changed",
+                },
+            ) from exc
+
     def request(
         self,
         op: str,
@@ -121,19 +319,32 @@ class AgentClient:
         }
         raw_line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
+        if op not in IDEMPOTENT_OPS:
+            return self._request_non_idempotent(op, req_id, payload, raw_line, timeout_s)
+
         port = self._ensure_forward()
         conn = self._take_conn(port)
         # A reused keep-alive socket may be stale (server closed it), so allow exactly one
         # silent reconnect before the wakeup path; fresh connections get a single try, as before.
         attempts = 2 if conn is not None else 1
-        for _ in range(attempts):
+        retry_count = 0
+        retry_reason = ""
+        for idx in range(attempts):
             try:
                 if conn is not None:
-                    return self._exchange(conn, raw_line, timeout_s)
-                return self._open_and_send(port, raw_line, timeout_s)
+                    res = self._exchange(conn, raw_line, timeout_s)
+                else:
+                    res = self._open_and_send(port, raw_line, timeout_s)
+                self._record_epoch(res)
+                return self._annotate_retry(res, count=retry_count, reason=retry_reason)
             except (OSError, ProtocolError):
                 conn = None
-        return self._request_with_wakeup(raw_line, timeout_s)
+                if idx == 0 and attempts == 2:
+                    retry_count = 1
+                    retry_reason = "stale_keepalive_reconnect"
+        res = self._request_with_wakeup(raw_line, timeout_s)
+        self._record_epoch(res)
+        return self._annotate_retry(res, count=retry_count + 1, reason="agent_wakeup")
 
     def _request_with_wakeup(self, raw_line: bytes, timeout_s: float) -> dict[str, Any]:
         # Wake probe via BootstrapProvider (clears Cached App Freezer / cold start) and retry
@@ -191,16 +402,22 @@ class AgentClient:
         """
         sock = conn.sock
         sock.settimeout(timeout_s)
+        self._send_trace.attempted = True
         sock.sendall(raw_line)
         events: list[Any] = []
         reader = conn.reader
         while True:
             try:
                 line = reader.readline()
-            except OSError as exc:
+            except TimeoutError as exc:
                 raise ProtocolError(
                     "ERR_SOCKET_TIMEOUT",
                     f"Timed out waiting for probe response after {timeout_s}s: {exc}",
+                ) from exc
+            except OSError as exc:
+                raise ProtocolError(
+                    "ERR_SOCKET_IO",
+                    f"Socket I/O error waiting for probe response: {exc}",
                 ) from exc
             if not line:
                 if events:

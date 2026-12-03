@@ -1,6 +1,6 @@
 """NDJSON protocol transport and typed-value shorthands for CatDroid device probes."""
 
-from catdroid.protocol.client import AgentClient, ProtocolError, format_tool_error
+from catdroid.protocol.client import IDEMPOTENT_OPS, AgentClient, ProtocolError, format_tool_error
 from catdroid.protocol.typed import (
     build_intent_spec,
     parse_extras,
@@ -12,6 +12,7 @@ from catdroid.protocol.typed import (
 )
 
 __all__ = [
+    "IDEMPOTENT_OPS",
     "AgentClient",
     "ProtocolError",
     "format_tool_error",

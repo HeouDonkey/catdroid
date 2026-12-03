@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.app.PendingIntent;
 import android.os.Parcelable;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 
@@ -501,12 +502,13 @@ public final class TypedValueCodec {
     // Granted URI auto-read
     // ------------------------------------------------------------------
 
-    private static JSONArray readGrantedUris(Context ctx, Intent intent, int maxUriBytes) throws JSONException {
-        JSONArray out = new JSONArray();
-        if (ctx == null || intent == null) {
-            return out;
-        }
+    public static final int MAX_TREE_CHILDREN = 50;
+
+    public static List<Uri> collectContentUris(Intent intent) {
         LinkedHashSet<Uri> uris = new LinkedHashSet<>();
+        if (intent == null) {
+            return new ArrayList<>();
+        }
         collectUri(uris, intent.getData());
         ClipData clip = null;
         try {
@@ -534,7 +536,15 @@ public final class TypedValueCodec {
             }
         } catch (Throwable ignored) {
         }
+        return new ArrayList<>(uris);
+    }
 
+    private static JSONArray readGrantedUris(Context ctx, Intent intent, int maxUriBytes) throws JSONException {
+        JSONArray out = new JSONArray();
+        if (ctx == null || intent == null) {
+            return out;
+        }
+        List<Uri> uris = collectContentUris(intent);
         int cap = clampMaxUriBytes(maxUriBytes);
         for (Uri uri : uris) {
             out.put(readOneUri(ctx, uri, cap));
@@ -548,11 +558,85 @@ public final class TypedValueCodec {
         }
     }
 
+    /** {@link DocumentsContract#isTreeUri} throws on malformed URIs; never let that abort a read. */
+    public static boolean safeIsTreeUri(Uri uri) {
+        if (uri == null) {
+            return false;
+        }
+        try {
+            return DocumentsContract.isTreeUri(uri);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** {@link DocumentsContract#isDocumentUri} throws on malformed URIs; never let that abort a read. */
+    public static boolean safeIsDocumentUri(Context ctx, Uri uri) {
+        if (uri == null || ctx == null) {
+            return false;
+        }
+        try {
+            return DocumentsContract.isDocumentUri(ctx, uri);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private static JSONObject readOneUri(Context ctx, Uri uri, int maxBytes) {
         JSONObject entry = new JSONObject();
         try {
             entry.put("uri", uri.toString());
             ContentResolver resolver = ctx.getContentResolver();
+            boolean isTree = safeIsTreeUri(uri);
+            boolean isDoc = safeIsDocumentUri(ctx, uri);
+
+            if (isTree && !isDoc) {
+                entry.put("uri_kind", "tree");
+                entry.put("is_tree_uri", true);
+                String treeDocId = null;
+                try {
+                    treeDocId = DocumentsContract.getTreeDocumentId(uri);
+                } catch (Throwable t) {
+                    entry.put("readable", false);
+                    entry.put("listable", false);
+                    entry.put("accessible", false);
+                    entry.put("metadata", new JSONObject());
+                    entry.put("error", JsonUtil.errorObject(t));
+                    return entry;
+                }
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(uri, treeDocId);
+                Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(uri, treeDocId);
+                entry.put("tree_document_id", treeDocId);
+                entry.put("document_uri", docUri.toString());
+                entry.put("children_uri", childrenUri.toString());
+                entry.put("metadata", queryDocumentMetadata(resolver, docUri));
+                listTreeChildren(resolver, uri, childrenUri, entry);
+                return entry;
+            }
+
+            if (isDoc) {
+                String docMime = queryDocumentMimeType(resolver, uri);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(docMime)) {
+                    entry.put("uri_kind", "directory");
+                    entry.put("is_tree_uri", isTree);
+                    entry.put("metadata", queryDocumentMetadata(resolver, uri));
+                    if (isTree) {
+                        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                                uri, DocumentsContract.getDocumentId(uri));
+                        entry.put("children_uri", childrenUri.toString());
+                        listTreeChildren(resolver, uri, childrenUri, entry);
+                    } else {
+                        entry.put("readable", false);
+                        entry.put("listable", false);
+                        entry.put("accessible", true);
+                        entry.put("note", "Directory document URI is not openable as a byte stream");
+                    }
+                    return entry;
+                }
+            }
+
+            entry.put("uri_kind", isDoc ? "document" : "content");
+            entry.put("is_tree_uri", isTree);
 
             JSONObject metadata = new JSONObject();
             Cursor cursor = null;
@@ -609,6 +693,9 @@ public final class TypedValueCodec {
             } catch (Throwable t) {
                 entry.put("readable", false);
                 entry.put("error", JsonUtil.errorObject(t));
+                if (t instanceof UnsupportedOperationException) {
+                    entry.put("non_streamable", true);
+                }
             } finally {
                 if (in != null) {
                     try {
@@ -620,6 +707,148 @@ public final class TypedValueCodec {
         } catch (JSONException ignored) {
         }
         return entry;
+    }
+
+    private static String queryDocumentMimeType(ContentResolver resolver, Uri docUri) {
+        try {
+            String type = resolver.getType(docUri);
+            if (type != null && !type.isEmpty()) {
+                return type;
+            }
+        } catch (Throwable ignored) {
+        }
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                    docUri,
+                    new String[]{DocumentsContract.Document.COLUMN_MIME_TYPE},
+                    null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    return cursor.getString(idx);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject queryDocumentMetadata(ContentResolver resolver, Uri docUri) throws JSONException {
+        JSONObject metadata = new JSONObject();
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                    docUri,
+                    new String[]{
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            DocumentsContract.Document.COLUMN_FLAGS,
+                            DocumentsContract.Document.COLUMN_SIZE,
+                    },
+                    null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                int flagsIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS);
+                int sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    metadata.put("display_name", cursor.getString(nameIdx));
+                }
+                if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
+                    metadata.put("mime_type", cursor.getString(mimeIdx));
+                }
+                if (flagsIdx >= 0 && !cursor.isNull(flagsIdx)) {
+                    metadata.put("flags", cursor.getInt(flagsIdx));
+                }
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    metadata.put("size", cursor.getLong(sizeIdx));
+                }
+            }
+        } catch (Throwable t) {
+            metadata.put("error", JsonUtil.errorObject(t));
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+        return metadata;
+    }
+
+    private static void listTreeChildren(
+            ContentResolver resolver,
+            Uri treeUri,
+            Uri childrenUri,
+            JSONObject entry
+    ) throws JSONException {
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                    childrenUri,
+                    new String[]{
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            DocumentsContract.Document.COLUMN_SIZE,
+                            DocumentsContract.Document.COLUMN_FLAGS,
+                    },
+                    null, null, null);
+            if (cursor == null) {
+                entry.put("readable", false);
+                entry.put("listable", false);
+                entry.put("accessible", false);
+                entry.put("error", JsonUtil.simpleError("ERR_NULL_CURSOR", "Child query returned null cursor"));
+                return;
+            }
+            JSONArray children = new JSONArray();
+            int total = cursor.getCount();
+            int idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            int sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+            int flagsIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS);
+            int count = 0;
+            while (cursor.moveToNext() && count < MAX_TREE_CHILDREN) {
+                JSONObject item = new JSONObject();
+                String childId = (idIdx >= 0 && !cursor.isNull(idIdx)) ? cursor.getString(idIdx) : null;
+                item.put("document_id", childId != null ? childId : JSONObject.NULL);
+                item.put("display_name", (nameIdx >= 0 && !cursor.isNull(nameIdx))
+                        ? cursor.getString(nameIdx) : JSONObject.NULL);
+                item.put("mime_type", (mimeIdx >= 0 && !cursor.isNull(mimeIdx))
+                        ? cursor.getString(mimeIdx) : JSONObject.NULL);
+                item.put("size", (sizeIdx >= 0 && !cursor.isNull(sizeIdx))
+                        ? cursor.getLong(sizeIdx) : JSONObject.NULL);
+                item.put("flags", (flagsIdx >= 0 && !cursor.isNull(flagsIdx))
+                        ? cursor.getInt(flagsIdx) : JSONObject.NULL);
+                if (childId != null) {
+                    item.put("document_uri", DocumentsContract.buildDocumentUriUsingTree(treeUri, childId).toString());
+                } else {
+                    item.put("document_uri", JSONObject.NULL);
+                }
+                children.put(item);
+                count++;
+            }
+            boolean truncated = (total >= 0 && total > count) || (count >= MAX_TREE_CHILDREN && cursor.moveToNext());
+            entry.put("readable", false);
+            entry.put("listable", true);
+            entry.put("accessible", true);
+            entry.put("children", children);
+            entry.put("child_count", children.length());
+            entry.put("truncated", truncated);
+        } catch (Throwable t) {
+            entry.put("readable", false);
+            entry.put("listable", false);
+            entry.put("accessible", false);
+            entry.put("error", JsonUtil.errorObject(t));
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
     }
 
     // ------------------------------------------------------------------

@@ -2,6 +2,11 @@ package dev.catdroid.agent.server;
 
 import android.os.Process;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 import dev.catdroid.agent.AgentRuntime;
 import dev.catdroid.agent.binder.HiddenApiBypass;
 import dev.catdroid.agent.handlers.ActivityHandler;
@@ -32,7 +37,22 @@ import org.json.JSONObject;
  */
 public final class CommandRouter {
 
+    private static final int MAX_DEDUPE_ENTRIES = 128;
+
+    private static final class RequestSlot {
+        final CountDownLatch latch = new CountDownLatch(1);
+        volatile JSONObject result;
+    }
+
     private final AgentRuntime runtime;
+    private final Object dedupeLock = new Object();
+    private final Map<String, RequestSlot> dedupeCache = new LinkedHashMap<String, RequestSlot>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, RequestSlot> eldest) {
+            // Keep incomplete in-flight entries so concurrent retries can still await them.
+            return size() > MAX_DEDUPE_ENTRIES && eldest.getValue().result != null;
+        }
+    };
 
     public CommandRouter(AgentRuntime runtime) {
         this.runtime = runtime;
@@ -46,15 +66,92 @@ public final class CommandRouter {
         long startNs = System.nanoTime();
         String id = req.optString("id", "unknown");
         String op = req.optString("op", "");
-        JSONObject params = req.optJSONObject("params");
-        if (params == null) {
-            params = new JSONObject();
-        }
         if (op.isEmpty()) {
             return buildResult(id, false, "error", elapsedMs(startNs), null,
                     JsonUtil.simpleError("ERR_MISSING_OP", "Missing 'op' field"));
         }
 
+        String expectedEpoch = req.optString("expected_epoch", "");
+        if (!expectedEpoch.isEmpty() && !expectedEpoch.equals(runtime.getEpoch())) {
+            JSONObject err = JsonUtil.simpleError("ERR_EPOCH_MISMATCH",
+                    "Agent epoch mismatch: expected " + expectedEpoch + ", actual " + runtime.getEpoch());
+            try {
+                err.put("expected_epoch", expectedEpoch);
+                err.put("actual_epoch", runtime.getEpoch());
+            } catch (JSONException ignored) {
+            }
+            return buildResult(id, false, "error", elapsedMs(startNs), null, err);
+        }
+
+        boolean trackDedupe = !"unknown".equals(id) && !id.isEmpty();
+        String dedupeKey = trackDedupe ? (runtime.getEpoch() + "\0" + op + "\0" + id) : null;
+        RequestSlot ownSlot = null;
+        RequestSlot existingSlot = null;
+        if (trackDedupe) {
+            synchronized (dedupeLock) {
+                existingSlot = dedupeCache.get(dedupeKey);
+                if (existingSlot == null) {
+                    ownSlot = new RequestSlot();
+                    dedupeCache.put(dedupeKey, ownSlot);
+                }
+            }
+        }
+
+        if (existingSlot != null) {
+            long waitMs = Math.max(1000L, req.optLong("timeout_ms", 10000L));
+            try {
+                if (!existingSlot.latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                    return buildResult(id, false, "error", elapsedMs(startNs), null,
+                            JsonUtil.simpleError("ERR_DUPLICATE_IN_FLIGHT",
+                                    "Request " + id + " is still executing"));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return buildResult(id, false, "error", elapsedMs(startNs), null,
+                        JsonUtil.simpleError("ERR_INTERRUPTED", "Interrupted waiting for " + id));
+            }
+            JSONObject cached = existingSlot.result;
+            if (cached != null) {
+                try {
+                    JSONObject cloned = new JSONObject(cached.toString());
+                    cloned.put("deduped", true);
+                    return cloned;
+                } catch (JSONException ignored) {
+                }
+            }
+            return buildResult(id, false, "error", elapsedMs(startNs), null,
+                    JsonUtil.simpleError("ERR_DEDUPE_FAILED", "Cached result unavailable for " + id));
+        }
+
+        JSONObject result = null;
+        try {
+            result = executeDispatch(startNs, id, op, req, emitter);
+            return result;
+        } finally {
+            if (ownSlot != null) {
+                if (result == null) {
+                    synchronized (dedupeLock) {
+                        dedupeCache.remove(dedupeKey);
+                    }
+                } else {
+                    ownSlot.result = result;
+                }
+                ownSlot.latch.countDown();
+            }
+        }
+    }
+
+    private JSONObject executeDispatch(
+            long startNs,
+            String id,
+            String op,
+            JSONObject req,
+            EventEmitter emitter
+    ) {
+        JSONObject params = req.optJSONObject("params");
+        if (params == null) {
+            params = new JSONObject();
+        }
         try {
             switch (op) {
                 case "ping": {
@@ -220,6 +317,10 @@ public final class CommandRouter {
                     DexHandler.Result res = DexHandler.run(runtime, params);
                     return buildResult(id, res.ok, res.outcome, elapsedMs(startNs), res.data, res.error);
                 }
+                case "dex.status":
+                    return fromOutcome(id, startNs, DexHandler.status(runtime, params));
+                case "dex.reset":
+                    return fromOutcome(id, startNs, DexHandler.reset(runtime, params));
 
                 default:
                     return buildResult(id, false, "error", elapsedMs(startNs), null,

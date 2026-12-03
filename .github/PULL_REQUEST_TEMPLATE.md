@@ -12,7 +12,7 @@
 ## Verification Checklist
 
 - [ ] `cd cli && uv run pytest -q` passes with zero failures
-- [ ] If Java agent changed: `python3 scripts/build_agent.py` rebuilt `agent-classes.dex` and size stays `<= 180,000` bytes
+- [ ] If Java agent changed: `python3 scripts/build_agent.py` rebuilt `agent-classes.dex` and size stays `<= 200,000` bytes
 - [ ] `import catdroid.mcp.server` produces zero `stdout` output
 - [ ] No device serials, private keys, or target secrets committed
 - [ ] Feature stays strictly within authorized, defensive, non-root testing scope

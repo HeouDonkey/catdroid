@@ -13,10 +13,18 @@ from catdroid.adb import (
     AdbClient,
     ObservationSession,
     auto_confirm_ui,
+    find_ui_nodes,
     merge_manifest_surface,
     merge_sandbox_visibility,
     parse_dumpsys_package,
+    parse_ui_nodes,
     try_auto_confirm_once,
+    ui_dump,
+    ui_key,
+    ui_swipe,
+    ui_tap,
+    ui_text,
+    ui_wait,
 )
 from catdroid.dex import compile_java, load_precompiled_dex
 from catdroid.protocol import AgentClient, ProtocolError
@@ -48,14 +56,22 @@ __all__ = [
     "auto_confirm_ui",
     "build_probe_apk",
     "compile_java",
+    "find_ui_nodes",
     "list_permission_presets",
     "load_precompiled_dex",
     "merge_manifest_surface",
     "merge_sandbox_visibility",
     "parse_dumpsys_package",
+    "parse_ui_nodes",
     "resolve_permissions",
     "state",
     "try_auto_confirm_once",
+    "ui_dump",
+    "ui_key",
+    "ui_swipe",
+    "ui_tap",
+    "ui_text",
+    "ui_wait",
 ]
 
 

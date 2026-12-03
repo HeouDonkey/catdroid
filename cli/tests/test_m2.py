@@ -254,20 +254,28 @@ def test_session_trampoline_two_phase(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res["data"]["result_code"] == -1
 
 
-def test_session_trampoline_without_result_skips_await(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_session_trampoline_without_result_awaits_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     adb = _FakeAdb()
     session = CatDroidSession(serial="S", pkg="dev.catdroid.agent", timeout_s=2.0)
     session.adb = adb  # type: ignore[assignment]
-    ops: list[str] = []
+    ops: list[tuple[str, dict[str, Any]]] = []
 
     def fake_request(op: str, params: dict[str, Any] | None = None, *, timeout_s: float = 10.0) -> dict[str, Any]:
-        ops.append(op)
-        return _result(data={"launch_id": "L1"})
+        ops.append((op, dict(params or {})))
+        if op == "activity.prepare":
+            return _result(data={"launch_id": "L1", "mode": "trampoline", "for_result": False})
+        if op == "activity.await":
+            return _result(outcome="allowed", data={"launch_id": "L1"})
+        raise AssertionError(op)
 
     monkeypatch.setattr(session.agent, "request", fake_request)
     res = session.activity_start({"component": "com.t/.Bait"}, for_result=False)
-    assert ops == ["activity.prepare"]
+    assert [op for op, _ in ops] == ["activity.prepare", "activity.await"]
+    assert ops[0][1]["for_result"] is False
+    assert adb.trampolines == [("dev.catdroid.agent", "L1")]
+    assert res["trampoline"]["started"] is True
     assert res["data"]["launch_id"] == "L1"
+    assert res["outcome"] == "allowed"
 
 
 @pytest.mark.parametrize(
@@ -336,9 +344,9 @@ def test_start_trampoline_command_shape(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(client, "run", fake_run)
     res = client.start_trampoline("dev.catdroid.agent", "deadbeef")
 
-    assert seen[0][:5] == ["shell", "am", "start", "-W", "-n"]
-    assert seen[0][5] == "dev.catdroid.agent/dev.catdroid.agent.TrampolineActivity"
-    assert seen[0][6:] == ["--es", "catdroid_launch_id", "deadbeef"]
+    assert seen[0][:6] == ["shell", "am", "start", "-W", "--activity-multiple-task", "-n"]
+    assert seen[0][6] == "dev.catdroid.agent/dev.catdroid.agent.TrampolineActivity"
+    assert seen[0][7:] == ["--es", "catdroid_launch_id", "deadbeef"]
     assert res["started"] is True
 
 

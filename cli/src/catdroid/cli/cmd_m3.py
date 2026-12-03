@@ -7,7 +7,7 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import UserOpt
+from catdroid.cli._common import ObserveDelayOpt, ObserveFilterOpt, UserOpt
 from catdroid.protocol.typed import (
     parse_extras,
     parse_invoke_arg,
@@ -135,6 +135,8 @@ def binder_invoke(
     user: UserOpt = None,
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -150,6 +152,8 @@ def binder_invoke(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -200,6 +204,8 @@ def binder_transact(
     user: UserOpt = None,
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -215,6 +221,8 @@ def binder_transact(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -255,6 +263,8 @@ def socket_probe(
     alias: str | None = typer.Option(None, "-a", "--alias"),
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -269,6 +279,8 @@ def socket_probe(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
@@ -324,12 +336,20 @@ def dex_run(
     capture_stdout: bool = typer.Option(
         True, "--capture-stdout/--no-capture-stdout", help="Capture per-thread stdout/stderr"
     ),
+    session: str = typer.Option(
+        "", "--session", help="Reuse or update a named persistent DEX session inside the probe"
+    ),
+    reset_session: bool = typer.Option(
+        False, "--reset-session", help="Discard the named DEX session and reload the DEX cleanly"
+    ),
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),
     user: UserOpt = None,
     observe: bool = typer.Option(False, "--observe"),
     observe_pkg: str | None = typer.Option(None, "--observe-pkg"),
+    observe_delay_ms: ObserveDelayOpt = 0,
+    observe_filter: ObserveFilterOpt = [],
     timeout: float | None = typer.Option(None, "--timeout"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -345,13 +365,21 @@ def dex_run(
         json_out=json_out,
         observe=observe,
         observe_pkg=observe_pkg,
+        observe_delay_ms=observe_delay_ms,
+        observe_filter=observe_filter,
         timeout=timeout,
     )
 
     def _run() -> dict[str, Any]:
         provided = [value is not None for value in (code, file, dex_file)]
-        if sum(provided) != 1:
-            raise ValueError("dex run requires exactly one of --code, --file, or --dex")
+        count = sum(provided)
+        if count > 1:
+            raise ValueError("dex run requires at most one of --code, --file, or --dex")
+        if count == 0 and not (session.strip() and class_name and class_name.strip()):
+            raise ValueError(
+                "dex run requires one of --code, --file, or --dex "
+                "(or --session + --class to reuse an already-loaded session)"
+            )
 
         parsed_args = parse_json_object(args_json, what="--args-json") or {}
         parsed_args.update(parse_extras(arg))
@@ -363,6 +391,10 @@ def dex_run(
             extra["aidl_files"] = [str(p) for p in aidl_files]
         if aidl_include:
             extra["aidl_include_dirs"] = [str(p) for p in aidl_include]
+        if session.strip():
+            extra["session"] = session.strip()
+        if reset_session:
+            extra["reset_session"] = True
 
         return _session_from(opts).dex_run_java(
             code=code,
@@ -380,3 +412,71 @@ def dex_run(
         )
 
     _run_with_errors(_run, as_json=opts["json"], title="DEX Run")
+
+
+@dex_app.command("status")
+def dex_status(
+    ctx: typer.Context,
+    session: str = typer.Option("", "--session", help="Filter sessions and threads to one DEX session name"),
+    all_threads: bool = typer.Option(False, "--all-threads", help="Include all JVM threads, not just DEX-spawned ones"),
+    stack: bool = typer.Option(False, "--stack", help="Include Java stack frames for each live thread"),
+    filter_str: str = typer.Option("", "--filter", help="Substring filter on thread name"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect persistent DEX sessions, shared state keys, and live DEX-spawned threads."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, user=user, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).dex_status(
+            session=session,
+            all_threads=all_threads,
+            include_stack=stack,
+            name_filter=filter_str,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="DEX Status")
+
+
+@dex_app.command("reset")
+def dex_reset(
+    ctx: typer.Context,
+    session: str = typer.Option("", "--session", help="Clear one named DEX session"),
+    reset_all: bool = typer.Option(False, "--all", help="Clear all DEX sessions and shared state"),
+    clear_state: bool = typer.Option(False, "--clear-state", help="Clear ProbeContext shared state map"),
+    interrupt_all: bool = typer.Option(False, "--interrupt-all", help="Interrupt all live DEX-spawned threads (scoped to --session when given)"),
+    interrupt_thread_id: int | None = typer.Option(None, "--interrupt-thread-id", help="Interrupt a live DEX-spawned thread by numeric ID"),
+    interrupt_name: str = typer.Option("", "--interrupt-name", help="Interrupt live DEX-spawned threads matching substring"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    user: UserOpt = None,
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Clear DEX sessions/state and optionally interrupt live DEX-spawned background threads."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, user=user, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).dex_reset(
+            session=session,
+            reset_all=reset_all,
+            clear_state=clear_state,
+            interrupt_all=interrupt_all,
+            interrupt_thread_id=interrupt_thread_id,
+            interrupt_name=interrupt_name,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="DEX Reset")

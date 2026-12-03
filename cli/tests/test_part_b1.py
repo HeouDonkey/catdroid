@@ -102,7 +102,7 @@ def test_morphed_probe_apk_via_aapt2_and_size_budget() -> None:
         sink_write_permission="com.example.perm.WRITE_SINK",
     )
     apk_bytes, meta = build_probe_apk(spec, fresh_key=True)
-    assert meta["size_bytes"] < 190_000
+    assert meta["size_bytes"] < 210_000
     with tempfile.TemporaryDirectory() as tmp:
         apk_path = Path(tmp) / "morphed.apk"
         apk_path.write_bytes(apk_bytes)

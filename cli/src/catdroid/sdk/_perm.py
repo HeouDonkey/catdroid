@@ -698,9 +698,14 @@ class _PermMixin:
                 added_to_manifest = missing
 
         await_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 15.0)
-        obs_session = (
-            _session_mod.ObservationSession(self.adb, observe_pkg=observe_pkg) if observe else None
-        )
+        obs_session = None
+        if observe:
+            obs_kwargs: dict[str, Any] = {"observe_pkg": observe_pkg}
+            if getattr(self, "observe_delay_ms", 0) > 0:
+                obs_kwargs["delay_ms"] = self.observe_delay_ms
+            if getattr(self, "observe_filters", None):
+                obs_kwargs["extra_filters"] = list(self.observe_filters)
+            obs_session = _session_mod.ObservationSession(self.adb, **obs_kwargs)
         if obs_session is not None:
             obs_session.__enter__()
         try:

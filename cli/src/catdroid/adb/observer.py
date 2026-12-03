@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 from catdroid.adb.client import AdbClient
@@ -22,14 +23,33 @@ INTERESTING_LOGCAT_TOKENS = (
 )
 
 
+def _norm_component(comp: str | None) -> tuple[str, str] | None:
+    if not comp or "/" not in comp:
+        return None
+    pkg, _, cls = comp.strip().partition("/")
+    if not pkg or not cls:
+        return None
+    if cls.startswith("."):
+        cls = pkg + cls
+    return (pkg, cls)
+
+
 @dataclass
 class ObservationSession:
     adb: AdbClient
     observe_pkg: str | None = None
+    delay_ms: int = 0
+    extra_filters: list[str] | tuple[str, ...] = field(default_factory=tuple)
     marker_ts: str = ""
     previous_lines: set[str] = field(default_factory=set)
     top_before: str | None = None
     pid_before: int | None = None
+
+    def __post_init__(self) -> None:
+        self.delay_ms = max(0, min(int(self.delay_ms), 30000))
+        cleaned = [str(f).strip() for f in (self.extra_filters or []) if str(f).strip()]
+        self.extra_filters = cleaned
+        self._extra_filters_lc = [f.lower() for f in cleaned]
 
     def __enter__(self) -> ObservationSession:
         self.marker_ts, self.previous_lines = self.adb.device_logcat_marker()
@@ -41,8 +61,48 @@ class ObservationSession:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         return None
 
-    def collect(self, max_lines: int = 40, max_bytes: int = 8192) -> dict[str, Any]:
+    def collect(
+        self,
+        max_lines: int = 40,
+        max_bytes: int = 8192,
+        *,
+        settle_from_before: bool = False,
+        ignore_activities: set[str] | tuple[str, ...] = (),
+        settle_timeout_ms: int = 0,
+        settle_poll_ms: int = 150,
+    ) -> dict[str, Any]:
+        if self.delay_ms > 0:
+            time.sleep(self.delay_ms / 1000.0)
         top_after = self.adb.top_activity()
+
+        if settle_timeout_ms > 0:
+            ignore_raw = {a for a in ignore_activities if a}
+            ignore_norm = {
+                norm for norm in (_norm_component(a) for a in ignore_raw) if norm is not None
+            }
+
+            def _is_transient(candidate: str | None) -> bool:
+                if candidate is None:
+                    return True
+                if candidate in ignore_raw:
+                    return True
+                cand_norm = _norm_component(candidate)
+                if cand_norm is not None and cand_norm in ignore_norm:
+                    return True
+                if settle_from_before and candidate == self.top_before:
+                    return True
+                return False
+
+            if _is_transient(top_after):
+                deadline = time.monotonic() + (max(0, int(settle_timeout_ms)) / 1000.0)
+                poll_s = max(0.05, int(settle_poll_ms) / 1000.0)
+                while time.monotonic() < deadline and _is_transient(top_after):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(poll_s, remaining))
+                    top_after = self.adb.top_activity()
+
         pid_after = self.adb.pidof(self.observe_pkg) if self.observe_pkg else None
         raw_lines = self.adb.logcat_since(self.marker_ts, self.previous_lines)
 
@@ -53,9 +113,11 @@ class ObservationSession:
             if "avc: denied" in line or "avc:  denied" in line:
                 if len(avc_denials) < 20:
                     avc_denials.append(line)
+            line_lc = line.lower() if self._extra_filters_lc else ""
             if (
                 any(tok in line for tok in INTERESTING_LOGCAT_TOKENS)
                 or (self.observe_pkg and self.observe_pkg in line)
+                or (self._extra_filters_lc and any(f in line_lc for f in self._extra_filters_lc))
             ):
                 if len(filtered) < max_lines and total_bytes + len(line) <= max_bytes:
                     filtered.append(line)
@@ -74,6 +136,10 @@ class ObservationSession:
             "logcat_lines": filtered,
             "logcat_total_window_lines": len(raw_lines),
         }
+        if self.delay_ms > 0:
+            result["observe_delay_ms"] = self.delay_ms
+        if self.extra_filters:
+            result["observe_filters"] = list(self.extra_filters)
         if self.observe_pkg:
             result["observe_pkg"] = self.observe_pkg
             result["target_pid_before"] = self.pid_before
