@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -1302,7 +1303,8 @@ def test_dex_reset_interrupt_all_sdk_cli_mcp_and_java(monkeypatch: pytest.Monkey
     assert cli_seen[-1]["interrupt_all"] is False
     # Help text advertises the flag
     h = _cli_runner().invoke(cli_app, ["dex", "reset", "--help"])
-    assert "--interrupt-all" in h.output
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", h.output)
+    assert "--interrupt-all" in plain_help
 
     # MCP tool
     monkeypatch.setattr(mcp_server_module, "_session", lambda *a, **k: _FakeCli())
