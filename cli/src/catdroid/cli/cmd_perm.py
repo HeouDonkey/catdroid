@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -406,3 +407,22 @@ def ui_text_cmd(
         return session.ui_text(text)
 
     _run_with_errors(_run, as_json=opts["json"], title="UI Text")
+
+
+@ui_app.command("screenshot")
+def ui_screenshot_cmd(
+    ctx: typer.Context,
+    out_path: Path = typer.Argument(..., help="Local PNG path to write the screenshot to"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Capture the current screen as a PNG via ADB screencap."""
+    from catdroid.cli.main import CatDroidSession, _ctx_opts, _run_with_errors
+
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out)
+
+    def _run() -> dict[str, Any]:
+        session = CatDroidSession(serial=opts["serial"], timeout_s=opts["timeout"])
+        return session.ui_screenshot(out_path)
+
+    _run_with_errors(_run, as_json=opts["json"], title="UI Screenshot")
