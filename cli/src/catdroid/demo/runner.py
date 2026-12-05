@@ -56,6 +56,7 @@ _APP_INFO_MARKERS = (
 _STATUS_ERROR_CODES = {
     "blocked_device_locked": "ERR_DEVICE_LOCKED",
     "blocked_unlock_failed": "ERR_UNLOCK_FAILED",
+    "blocked_environment": "ERR_ENVIRONMENT_BLOCKED",
     "blocked_recording_failed": "ERR_RECORDING_FAILED",
     "invalid_variables": "ERR_INVALID_VARIABLES",
     "invalid_scenario": "ERR_INVALID_SCENARIO",
@@ -128,7 +129,10 @@ def _envelope(
     t0: float,
     ok: bool = True,
 ) -> dict[str, Any]:
-    outcome = "allowed" if trace.get("passed") else "denied"
+    if trace.get("status") == "blocked_environment":
+        outcome = "environment_blocked"
+    else:
+        outcome = "allowed" if trace.get("passed") else "denied"
     error: dict[str, Any] | None = None
     if not trace.get("passed"):
         code = _STATUS_ERROR_CODES.get(trace.get("status"), "ERR_DEMO_FAILED")
@@ -1129,12 +1133,20 @@ class DemoRunner:
                             or unlock_err
                             or "device remained locked after unlock attempt"
                         )
-                        result["status"] = "blocked_unlock_failed"
+                        is_env_blocked = bool((unlock_res or {}).get("environment_blocked")) or (
+                            not bool((unlock_res or {}).get("attempted"))
+                            and (unlock_res or {}).get("blocker")
+                            in ("aod_or_dozing", "screen_asleep", "anti_mistouch")
+                        )
+                        result["status"] = "blocked_environment" if is_env_blocked else "blocked_unlock_failed"
                         if unlock_res is not None:
                             result["unlock"] = unlock_res
-                        result["errors"] = [
-                            f"failed to unlock device with --unlock-pin-file: {detail_reason}"
-                        ]
+                        prefix = (
+                            "device environment blocked before unlock"
+                            if is_env_blocked
+                            else "failed to unlock device with --unlock-pin-file"
+                        )
+                        result["errors"] = [f"{prefix}: {detail_reason}"]
                     else:
                         result["status"] = "blocked_device_locked"
                         result["errors"] = [

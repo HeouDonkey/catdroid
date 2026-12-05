@@ -1010,13 +1010,22 @@ def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible
     pin_file.write_text(f"{secret}\n", encoding="utf-8")
 
     # 1. Persistent AOD / Dozing stops cleanly without sending PIN
+    now_aod = {"t": 0.0}
+    monkeypatch.setattr("catdroid.adb.client.time.monotonic", lambda: now_aod["t"])
+    monkeypatch.setattr("catdroid.adb.client.time.sleep", lambda s: now_aod.__setitem__("t", now_aod["t"] + float(s)))
+
     client_aod = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
     monkeypatch.setattr(client_aod, "ensure_screen_awake", lambda: {"woke": True, "still_locked": True, "wakefulness": "dozing"})
     monkeypatch.setattr(client_aod, "is_screen_locked", lambda: True)
     monkeypatch.setattr(client_aod, "_get_wakefulness", lambda: "dozing")
     monkeypatch.setattr(client_aod, "_is_keyguard_showing", lambda: True)
     monkeypatch.setattr(client_aod, "_is_device_locked_trust", lambda: True)
-    monkeypatch.setattr(client_aod, "run", lambda args, **kw: subprocess.CompletedProcess(args, 0, "", ""))
+    aod_runs: list[list[str]] = []
+    monkeypatch.setattr(
+        client_aod,
+        "run",
+        lambda args, **kw: aod_runs.append(list(args)) or subprocess.CompletedProcess(args, 0, "", ""),
+    )
     subproc_calls: list[Any] = []
     monkeypatch.setattr(
         "catdroid.adb.client.subprocess.run",
@@ -1027,16 +1036,26 @@ def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible
     assert res_aod["attempted"] is False
     assert res_aod["unlocked"] is False
     assert res_aod["still_locked"] is True
+    assert res_aod["environment_blocked"] is True
     assert res_aod["blocker"] == "aod_or_dozing"
     assert res_aod["device_locked"] is True
+    assert res_aod["next_steps"]
+    assert ["shell", "input", "keyevent", "KEYCODE_POWER"] in aod_runs
     assert subproc_calls == []
 
-    # 2. Anti-mistouch overlay stops cleanly without sending PIN
+    # 2. Anti-mistouch overlay stops cleanly without sending PIN when still active after VOLUME_UP
     client_anti = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
     monkeypatch.setattr(client_anti, "ensure_screen_awake", lambda: {"woke": False, "still_locked": True, "wakefulness": "awake"})
     monkeypatch.setattr(client_anti, "is_screen_locked", lambda: True)
     monkeypatch.setattr(client_anti, "_is_keyguard_showing", lambda: True)
     monkeypatch.setattr(client_anti, "_is_device_locked_trust", lambda: True)
+    monkeypatch.setattr(client_anti, "_is_proximity_guide_visible", lambda: False)
+    anti_runs: list[list[str]] = []
+    monkeypatch.setattr(
+        client_anti,
+        "run",
+        lambda args, **kw: anti_runs.append(list(args)) or subprocess.CompletedProcess(args, 0, "", ""),
+    )
     monkeypatch.setattr(
         client_anti,
         "dump_ui_hierarchy",
@@ -1045,7 +1064,10 @@ def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible
     res_anti = client_anti.unlock_device(pin_file)
     assert res_anti["attempted"] is False
     assert res_anti["unlocked"] is False
+    assert res_anti["environment_blocked"] is True
     assert res_anti["blocker"] == "anti_mistouch"
+    assert res_anti["next_steps"]
+    assert ["shell", "input", "keyevent", "KEYCODE_VOLUME_UP"] in anti_runs
     assert subproc_calls == []
 
     # 3. Visible PIN keypad skips swipe and enters digits + fallback ENTER once if still locked
@@ -1058,6 +1080,7 @@ def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible
     monkeypatch.setattr(client_pad, "_get_wakefulness", lambda: "awake")
     monkeypatch.setattr(client_pad, "_is_keyguard_showing", lambda: True)
     monkeypatch.setattr(client_pad, "_is_device_locked_trust", lambda: True)
+    monkeypatch.setattr(client_pad, "_is_proximity_guide_visible", lambda: False)
     keyevents: list[Any] = []
     monkeypatch.setattr(client_pad, "is_screen_locked", lambda: "KEYCODE_ENTER" not in keyevents)
     monkeypatch.setattr(
@@ -1076,3 +1099,97 @@ def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible
     assert res_pad["unlocked"] is True
     assert res_pad["input_method"] == "digit_keyevents"
     assert secret not in json.dumps(res_pad)
+
+
+def test_f10_hyperos_power_fallback_and_volume_up_dismisses_proximity_guide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = {"t": 0.0}
+    monkeypatch.setattr("catdroid.adb.client.time.monotonic", lambda: now["t"])
+    monkeypatch.setattr("catdroid.adb.client.time.sleep", lambda s: now.__setitem__("t", now["t"] + float(s)))
+
+    client = AdbClient(serial="192.168.7.206:35047", adb_path="/usr/bin/adb")
+    state: dict[str, Any] = {"wakefulness": "Dozing", "guide": False, "guide_exit_at": None}
+    keys: list[str] = []
+
+    def fake_run(args: list[str], *, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+        if len(args) >= 4 and args[:3] == ["shell", "input", "keyevent"]:
+            key = args[3]
+            keys.append(key)
+            if key == "KEYCODE_WAKEUP":
+                # HyperOS immediately goes back to Dozing when proximity sensor is covered
+                state["wakefulness"] = "Dozing"
+            elif key == "KEYCODE_POWER":
+                state["wakefulness"] = "Awake"
+                state["guide"] = True
+                state["guide_exit_at"] = None
+            elif key == "KEYCODE_VOLUME_UP":
+                # Simulate HyperOS ~525ms fade-out animation after VOLUME_UP
+                state["guide_exit_at"] = now["t"] + 0.55
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fake_shell(cmd: str, *, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+        if "mWakefulness=" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, f"  mWakefulness={state['wakefulness']}\n", "")
+        if "ScreenOnProximitySensorGuide" in cmd:
+            if state["guide_exit_at"] is not None and now["t"] >= float(state["guide_exit_at"]):
+                state["guide"] = False
+            out = "  Window{e45b657 ScreenOnProximitySensorGuide}\n" if state["guide"] else ""
+            return subprocess.CompletedProcess(["adb"], 0 if state["guide"] else 1, out, "")
+        if "dumpsys window" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "  mKeyguardShowing=true\n", "")
+        if "dumpsys trust" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, '  User "Owner" (id=0): deviceLocked=1\n', "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    monkeypatch.setattr(client, "run", fake_run)
+    monkeypatch.setattr(client, "shell", fake_shell)
+
+    res = client.ensure_screen_awake()
+    assert keys == ["KEYCODE_WAKEUP", "KEYCODE_POWER", "KEYCODE_VOLUME_UP"]
+    assert res["woke"] is True
+    assert res["wakefulness"] == "awake"
+    assert res["wake_method"] == "power_key_fallback"
+    assert res["dismissed_anti_mistouch"] is True
+    assert res["still_locked"] is True
+
+
+def test_f10_environment_blocked_error_code_and_outcome(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from catdroid.protocol import format_tool_error
+
+    pin_file = tmp_path / "pin.txt"
+    pin_file.write_text("9876\n", encoding="utf-8")
+
+    client = AdbClient(serial="192.168.7.206:35047", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    monkeypatch.setattr(
+        client,
+        "unlock_device",
+        lambda _p: {
+            "attempted": False,
+            "unlocked": False,
+            "still_locked": True,
+            "environment_blocked": True,
+            "wakefulness": "dozing",
+            "keyguard_showing": True,
+            "device_locked": True,
+            "blocker": "aod_or_dozing",
+            "reason": "Device remained in wakefulness=dozing (AOD/sleep) after KEYCODE_WAKEUP and KEYCODE_POWER fallback",
+            "next_steps": ["Uncover the proximity sensor and wake with the power button."],
+        },
+    )
+
+    with pytest.raises(AdbError) as exc:
+        client.install_apk(b"fake-apk", auto_confirm=True, unlock_pin_file=pin_file)
+    assert exc.value.code == "ERR_ENVIRONMENT_BLOCKED"
+    assert exc.value.details["environment_blocked"] is True
+    assert exc.value.details["blocker"] == "aod_or_dozing"
+    assert exc.value.details["next_steps"] == ["Uncover the proximity sensor and wake with the power button."]
+
+    formatted = format_tool_error(exc.value)
+    assert formatted["ok"] is False
+    assert formatted["outcome"] == "environment_blocked"
+    assert formatted["error"]["code"] == "ERR_ENVIRONMENT_BLOCKED"

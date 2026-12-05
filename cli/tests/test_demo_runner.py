@@ -1272,3 +1272,27 @@ def test_b8_demo_runner_reports_err_unlock_failed_with_diagnostics(
     assert result["data"]["unlock"]["device_locked"] is True
     assert "4321" not in json.dumps(result)
 
+    # Environment-blocked unlock failure reports outcome="environment_blocked" + ERR_ENVIRONMENT_BLOCKED
+    adb.unlock_device = lambda _p: {  # type: ignore[attr-defined]
+        "attempted": False,
+        "unlocked": False,
+        "still_locked": True,
+        "environment_blocked": True,
+        "blocker": "aod_or_dozing",
+        "wakefulness": "dozing",
+        "device_locked": True,
+        "reason": "Device remained in wakefulness=dozing",
+        "next_steps": ["Uncover proximity sensor."],
+    }
+    res_env = run_demo_scenario(
+        adb,
+        ACCEPTANCE_SCENARIO,
+        output_dir=tmp_path / "demo-out-env",
+        no_record=True,
+        unlock_pin_file=pin_file,
+    )
+    assert res_env["outcome"] == "environment_blocked"
+    assert res_env["error"]["code"] == "ERR_ENVIRONMENT_BLOCKED"
+    assert res_env["data"]["status"] == "blocked_environment"
+    assert res_env["data"]["unlock"]["blocker"] == "aod_or_dozing"
+

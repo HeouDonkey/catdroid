@@ -459,11 +459,16 @@ def format_tool_error(err: AdbError | ProtocolError | Exception) -> dict[str, An
         else:
             err_dict = {"code": "ERR_INTERNAL", "message": str(err)}
         err_dict.setdefault("type", type(err).__name__)
+    outcome = (
+        "environment_blocked"
+        if err_dict.get("code") == "ERR_ENVIRONMENT_BLOCKED"
+        else "error"
+    )
     return {
         "id": None,
         "type": "result",
         "ok": False,
-        "outcome": "error",
+        "outcome": outcome,
         "epoch": None,
         "pid": None,
         "duration_ms": 0,
