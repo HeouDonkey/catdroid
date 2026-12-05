@@ -1237,3 +1237,38 @@ def test_d3_schema_init_examples_and_mcp_demo_schema(tmp_path: Path) -> None:
     tools = asyncio.run(mcp_server.list_tools())
     assert len(tools) == 13
 
+
+def test_b8_demo_runner_reports_err_unlock_failed_with_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+    pin_file = tmp_path / "pin.txt"
+    pin_file.write_text("4321\n", encoding="utf-8")
+
+    adb = FakeAdb()
+    adb.is_screen_locked = lambda: True  # type: ignore[method-assign]
+    adb.unlock_device = lambda _p: {  # type: ignore[attr-defined]
+        "attempted": True,
+        "unlocked": False,
+        "still_locked": True,
+        "input_method": "digit_keyevents",
+        "wakefulness": "awake",
+        "keyguard_showing": True,
+        "device_locked": True,
+        "reason": "Device remained locked after digit_keyevents unlock attempt",
+    }
+
+    result = run_demo_scenario(
+        adb,
+        ACCEPTANCE_SCENARIO,
+        output_dir=tmp_path / "demo-out",
+        no_record=True,
+        unlock_pin_file=pin_file,
+    )
+    assert result["outcome"] == "denied"
+    assert result["error"]["code"] == "ERR_UNLOCK_FAILED"
+    assert result["data"]["status"] == "blocked_unlock_failed"
+    assert result["data"]["unlock"]["still_locked"] is True
+    assert result["data"]["unlock"]["device_locked"] is True
+    assert "4321" not in json.dumps(result)
+

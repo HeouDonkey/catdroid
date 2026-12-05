@@ -44,7 +44,40 @@ _KEYGUARD_LOCKED_MARKERS = (
     "iskeyguardshowing=true",
     "mdreaminglockscreen=true",
 )
+_ANTI_MISTOUCH_PHRASES = (
+    "防误触",
+    "请勿遮挡",
+    "遮挡屏幕",
+    "do not cover",
+    "don't cover",
+    "pocket mode",
+    "mistouch",
+)
+_PIN_KEYPAD_ID_MARKERS = (
+    "keyguard_pin_view",
+    "keyguard_password_view",
+    "pinentry",
+    "passwordentry",
+    "miui_num_pad",
+    "num_pad",
+    "numeric_keyboard",
+)
+_DIGIT_BUTTON_RE = re.compile(
+    r"""(?:text|content-desc)=["']([0-9])["']|resource-id=["'][^"']*?(?:key|digit|num|pad)_?([0-9])["']""",
+    re.IGNORECASE,
+)
 _DEFAULT_SCREEN_SIZE = (1080, 2400)
+
+
+def _is_pin_keypad_visible(ui_xml: str) -> bool:
+    """Return True when the UI hierarchy already shows a PIN/password entry keypad."""
+    if not ui_xml or not ui_xml.strip():
+        return False
+    lowered = ui_xml.lower()
+    if any(marker in lowered for marker in _PIN_KEYPAD_ID_MARKERS):
+        return True
+    digits = {m.group(1) or m.group(2) for m in _DIGIT_BUTTON_RE.finditer(ui_xml)}
+    return len(digits) >= 3
 
 # (serial, socket_name) -> host TCP port of the adb forward. Avoids one `adb forward --list`
 # round trip per request; evicted by remove_forward_for_socket()/invalidate_forward_cache().
@@ -420,7 +453,14 @@ class AdbClient:
                                 # One in-flight unlock attempt: the installer prompt stays on screen
                                 # while the keyguard is dismissed, then polling resumes.
                                 unlock_attempted = True
-                                self.unlock_device(unlock_pin_file)
+                                in_flight_unlock = self.unlock_device(unlock_pin_file)
+                                if not in_flight_unlock.get("unlocked") or in_flight_unlock.get("still_locked"):
+                                    proc.kill()
+                                    try:
+                                        proc.communicate(timeout=2.0)
+                                    except subprocess.SubprocessError:
+                                        pass
+                                    self._raise_unlock_failed(in_flight_unlock, stage="in_flight_install")
                                 continue
                             proc.kill()
                             try:
@@ -535,6 +575,8 @@ class AdbClient:
         unlock_res: dict[str, Any] | None = None
         if unlock_pin_file is not None:
             unlock_res = self.unlock_device(unlock_pin_file)
+            if not unlock_res.get("unlocked") or unlock_res.get("still_locked"):
+                self._raise_unlock_failed(unlock_res, stage="pre_install")
         all_steps: list[dict[str, Any]] = []
         reinstalled_after_conflict = False
         try:
@@ -585,19 +627,30 @@ class AdbClient:
                     combined = f"{out}\n{err}".strip()
 
             if rc != 0 or "Success" not in combined:
-                raise AdbError(
-                    "ERR_INSTALL_FAILED",
-                    f"adb install failed: {combined or f'exit={rc}'}",
-                    {
-                        "device_sdk": dev_sdk,
-                        "bypass_low_target_sdk": use_bypass,
-                        "grant_permissions": grant_permissions,
-                        "auto_confirm": auto_confirm,
-                        "auto_confirmed_steps": all_steps,
-                        "reinstalled_after_conflict": reinstalled_after_conflict,
-                        "install_timeout": install_timeout,
-                    },
-                )
+                locked_now = False
+                if "INSTALL_FAILED_USER_RESTRICTED" in combined:
+                    try:
+                        locked_now = self.is_screen_locked()
+                    except Exception:
+                        locked_now = False
+                err_details: dict[str, Any] = {
+                    "device_sdk": dev_sdk,
+                    "bypass_low_target_sdk": use_bypass,
+                    "grant_permissions": grant_permissions,
+                    "auto_confirm": auto_confirm,
+                    "auto_confirmed_steps": all_steps,
+                    "reinstalled_after_conflict": reinstalled_after_conflict,
+                    "install_timeout": install_timeout,
+                }
+                err_msg = f"adb install failed: {combined or f'exit={rc}'}"
+                if locked_now:
+                    err_details["screen_locked"] = True
+                    err_details["lockscreen_detected"] = True
+                    err_details["hint"] = _LOCKSCREEN_UNLOCK_HINT
+                    err_msg = (
+                        f"{err_msg} (device screen is locked; unlock it or retry with --unlock-pin-file <path>)"
+                    )
+                raise AdbError("ERR_INSTALL_FAILED", err_msg, err_details)
             out: dict[str, Any] = {
                 "installed": True,
                 "device_sdk": dev_sdk,
@@ -676,7 +729,17 @@ class AdbClient:
         encoded = text.replace(" ", "%s")
         self.run(["shell", "input", "text", shlex.quote(encoded)], timeout=8.0)
 
-    def is_screen_locked(self) -> bool:
+    def _get_wakefulness(self) -> str:
+        try:
+            proc = self.shell("dumpsys power | grep -E 'mWakefulness='", timeout=5.0)
+        except Exception:
+            return "unknown"
+        if proc.returncode != 0:
+            return "unknown"
+        m = re.search(r"mWakefulness=(Awake|Dozing|Dreaming|Asleep)", proc.stdout or "", re.IGNORECASE)
+        return m.group(1).lower() if m else "unknown"
+
+    def _is_keyguard_showing(self) -> bool:
         try:
             proc = self.shell(
                 "dumpsys window policy | grep -E 'showing=|KeyguardShowing=|isStatusBarKeyguard=|mDreamingLockscreen='",
@@ -700,6 +763,80 @@ class AdbClient:
         lowered = proc.stdout.lower()
         return any(marker in lowered for marker in _KEYGUARD_LOCKED_MARKERS[1:])
 
+    def _is_device_locked_trust(self) -> bool | None:
+        try:
+            proc = self.shell("dumpsys trust | grep -i 'deviceLocked='", timeout=5.0)
+        except Exception:
+            return None
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        uid = self.user_id if self.user_id is not None else 0
+        lines = [line.strip() for line in proc.stdout.splitlines() if "devicelocked=" in line.lower()]
+        if not lines:
+            return None
+        selected = lines[0]
+        user_pat = re.compile(rf"(?:\(id={uid}\)|user\s+{uid}\b)", re.IGNORECASE)
+        for line in lines:
+            if user_pat.search(line):
+                selected = line
+                break
+        m = re.search(r"deviceLocked=(1|0|true|false)", selected, re.IGNORECASE)
+        if not m:
+            return None
+        return m.group(1).lower() in ("1", "true")
+
+    def _detect_lockscreen_blocker(self, wakefulness: str, ui_xml: str = "") -> str | None:
+        if wakefulness in ("dozing", "dreaming"):
+            return "aod_or_dozing"
+        if wakefulness == "asleep":
+            return "screen_asleep"
+        lowered = (ui_xml or "").lower()
+        if any(phrase in lowered for phrase in _ANTI_MISTOUCH_PHRASES):
+            return "anti_mistouch"
+        return None
+
+    def get_lock_state(self) -> dict[str, Any]:
+        """Return structured wakefulness, keyguard, and TrustManager ``deviceLocked`` state."""
+        wakefulness = self._get_wakefulness()
+        kg = self._is_keyguard_showing()
+        dev_locked = self._is_device_locked_trust()
+        return {
+            "wakefulness": wakefulness,
+            "keyguard_showing": kg,
+            "device_locked": dev_locked,
+            "locked": bool(kg or (dev_locked is True)),
+            "aod_or_dozing": wakefulness in ("dozing", "dreaming"),
+        }
+
+    def is_screen_locked(self) -> bool:
+        if self._is_keyguard_showing():
+            return True
+        return self._is_device_locked_trust() is True
+
+    def _raise_unlock_failed(self, unlock_res: dict[str, Any], *, stage: str) -> None:
+        blocker = unlock_res.get("blocker")
+        wakefulness = unlock_res.get("wakefulness")
+        reason = unlock_res.get("reason")
+        if not reason:
+            if blocker == "aod_or_dozing":
+                reason = f"device remained in AOD/dozing state (wakefulness={wakefulness}) before {stage}"
+            elif blocker == "anti_mistouch":
+                reason = "anti-mistouch / pocket mode overlay is blocking the lockscreen"
+            else:
+                reason = "device remained locked after --unlock-pin-file unlock attempt"
+        details: dict[str, Any] = {
+            "stage": stage,
+            "attempted": bool(unlock_res.get("attempted", False)),
+            "unlocked": bool(unlock_res.get("unlocked", False)),
+            "still_locked": bool(unlock_res.get("still_locked", True)),
+            "screen_locked": True,
+            "lockscreen_detected": True,
+        }
+        for key in ("wakefulness", "keyguard_showing", "device_locked", "blocker", "input_method"):
+            if key in unlock_res and unlock_res[key] is not None:
+                details[key] = unlock_res[key]
+        raise AdbError("ERR_UNLOCK_FAILED", f"Device unlock failed ({stage}): {reason}", details)
+
     def unlock_device(self, pin_file: str | Path) -> dict[str, Any]:
         """Dismiss a secure keyguard with a PIN read from ``pin_file`` (or stdin when ``-``).
 
@@ -716,64 +853,175 @@ class AdbClient:
         if any(ch in secret for ch in ("\n", "\r", "\x00")):
             raise ValueError("PIN must be a single line without control characters")
 
-        self.ensure_screen_awake()
+        awake_res = self.ensure_screen_awake()
         if not self.is_screen_locked():
             return {"attempted": False, "unlocked": True, "already_unlocked": True, "still_locked": False}
 
-        width, height = _DEFAULT_SCREEN_SIZE
-        try:
-            size_proc = self.run(["shell", "wm", "size"], timeout=5.0)
-            size_out = size_proc.stdout or ""
-            m = re.search(r"Override size:\s*(\d+)x(\d+)", size_out) or re.search(
-                r"Physical size:\s*(\d+)x(\d+)", size_out
-            )
-            if m:
-                width, height = int(m.group(1)), int(m.group(2))
-        except AdbError:
-            pass
-        # Swipe up from the bottom edge to reveal the PIN keypad.
-        self.swipe(width // 2, int(height * 0.80), width // 2, int(height * 0.25), 300)
-        time.sleep(0.4)
+        wakefulness = str(awake_res.get("wakefulness") or self._get_wakefulness())
+        if wakefulness in ("asleep", "dozing", "dreaming"):
+            try:
+                self.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=5.0)
+            except AdbError:
+                pass
+            time.sleep(0.5)
+            wakefulness = self._get_wakefulness()
+            if wakefulness in ("asleep", "dozing", "dreaming"):
+                blocker = "aod_or_dozing" if wakefulness in ("dozing", "dreaming") else "screen_asleep"
+                return {
+                    "attempted": False,
+                    "unlocked": False,
+                    "still_locked": True,
+                    "wakefulness": wakefulness,
+                    "keyguard_showing": self._is_keyguard_showing(),
+                    "device_locked": self._is_device_locked_trust(),
+                    "blocker": blocker,
+                    "reason": f"Device remained in wakefulness={wakefulness} (AOD/sleep) after KEYCODE_WAKEUP",
+                }
 
-        encoded = secret.replace(" ", "%s")
+        try:
+            ui_xml = self.dump_ui_hierarchy()
+        except Exception:
+            ui_xml = ""
+        pre_blocker = self._detect_lockscreen_blocker(wakefulness, ui_xml)
+        if pre_blocker == "anti_mistouch":
+            return {
+                "attempted": False,
+                "unlocked": False,
+                "still_locked": True,
+                "wakefulness": wakefulness,
+                "keyguard_showing": self._is_keyguard_showing(),
+                "device_locked": self._is_device_locked_trust(),
+                "blocker": "anti_mistouch",
+                "reason": "Anti-mistouch / pocket mode overlay detected on lockscreen (uncover proximity sensor and retry)",
+            }
+
+        if not _is_pin_keypad_visible(ui_xml):
+            width, height = _DEFAULT_SCREEN_SIZE
+            try:
+                size_proc = self.run(["shell", "wm", "size"], timeout=5.0)
+                size_out = size_proc.stdout or ""
+                m = re.search(r"Override size:\s*(\d+)x(\d+)", size_out) or re.search(
+                    r"Physical size:\s*(\d+)x(\d+)", size_out
+                )
+                if m:
+                    width, height = int(m.group(1)), int(m.group(2))
+            except AdbError:
+                pass
+            # Swipe up from the bottom edge to reveal the PIN keypad.
+            self.swipe(width // 2, int(height * 0.80), width // 2, int(height * 0.25), 300)
+            time.sleep(0.45)
+
+        if secret.isdigit():
+            input_method = "digit_keyevents"
+            stdin_script = "\nsleep 0.08\n".join(f"input keyevent KEYCODE_{ch}" for ch in secret) + "\n"
+        else:
+            input_method = "input_text"
+            encoded = secret.replace(" ", "%s")
+            stdin_script = f"input text {shlex.quote(encoded)}\ninput keyevent KEYCODE_ENTER\n"
+
         try:
             subprocess.run(
                 [self.adb, "-s", self.serial, "shell", "sh"],
-                input=f"input text {shlex.quote(encoded)}\ninput keyevent KEYCODE_ENTER\n",
+                input=stdin_script,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=12.0,
             )
         except subprocess.TimeoutExpired:
             raise AdbError("ERR_ADB_TIMEOUT", "ADB unlock input command timed out") from None
 
         locked = self.is_screen_locked()
-        deadline = time.monotonic() + 2.4
+        poll_window = 1.5 if input_method == "digit_keyevents" else 2.4
+        deadline = time.monotonic() + poll_window
         while locked and time.monotonic() < deadline:
             time.sleep(0.3)
             locked = self.is_screen_locked()
-        return {"attempted": True, "unlocked": not locked, "still_locked": locked}
 
-    def ensure_screen_awake(self) -> dict[str, bool]:
+        # Numeric keyguard views on some ROMs auto-submit on the last digit while others require
+        # ENTER; submit one KEYCODE_ENTER without re-typing digits so failed attempts don't lock out.
+        if locked and input_method == "digit_keyevents":
+            try:
+                self.keyevent("KEYCODE_ENTER")
+            except AdbError:
+                pass
+            locked = self.is_screen_locked()
+            enter_deadline = time.monotonic() + 2.0
+            while locked and time.monotonic() < enter_deadline:
+                time.sleep(0.3)
+                locked = self.is_screen_locked()
+
+        final_wakefulness = self._get_wakefulness()
+        if not locked:
+            return {
+                "attempted": True,
+                "unlocked": True,
+                "still_locked": False,
+                "input_method": input_method,
+                "wakefulness": final_wakefulness,
+                "keyguard_showing": False,
+                "device_locked": False,
+            }
+
+        kg = self._is_keyguard_showing()
+        dev_locked = self._is_device_locked_trust()
+        try:
+            after_xml = self.dump_ui_hierarchy()
+        except Exception:
+            after_xml = ""
+        final_blocker = self._detect_lockscreen_blocker(final_wakefulness, after_xml)
+        if final_blocker == "anti_mistouch":
+            reason = "Anti-mistouch / pocket mode overlay blocked lockscreen unlock"
+        elif final_blocker in ("aod_or_dozing", "screen_asleep"):
+            reason = f"Device fell back to wakefulness={final_wakefulness} during unlock"
+        else:
+            reason = (
+                f"Device remained locked after {input_method} unlock attempt "
+                f"(keyguard_showing={kg}, device_locked={dev_locked})"
+            )
+        out: dict[str, Any] = {
+            "attempted": True,
+            "unlocked": False,
+            "still_locked": True,
+            "input_method": input_method,
+            "wakefulness": final_wakefulness,
+            "keyguard_showing": kg,
+            "device_locked": dev_locked,
+            "reason": reason,
+        }
+        if final_blocker:
+            out["blocker"] = final_blocker
+        return out
+
+    def ensure_screen_awake(self) -> dict[str, Any]:
         """Wake the display and dismiss non-secure keyguards (never bypasses PIN/password)."""
         woke = False
+        wakefulness = self._get_wakefulness()
         try:
             proc = self.shell("dumpsys power | grep -E 'mWakefulness='", timeout=5.0)
-            if proc.returncode == 0 and "mwakefulness=awake" not in proc.stdout.lower():
-                self.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=5.0)
-                time.sleep(0.25)
-                woke = True
+            non_awake_output = proc.returncode == 0 and bool((proc.stdout or "").strip()) and "mwakefulness=awake" not in proc.stdout.lower()
         except Exception:
-            pass
+            non_awake_output = False
+        if wakefulness in ("asleep", "dozing", "dreaming") or non_awake_output:
+            try:
+                self.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=5.0)
+                woke = True
+            except Exception:
+                pass
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                wakefulness = self._get_wakefulness()
+                if wakefulness == "awake":
+                    break
         still_locked = False
         try:
             if self.is_screen_locked():
                 self.run(["shell", "wm", "dismiss-keyguard"], timeout=5.0)
-                time.sleep(0.2)
+                time.sleep(0.25)
                 still_locked = self.is_screen_locked()
         except Exception:
             pass
-        return {"woke": woke, "still_locked": still_locked}
+        return {"woke": woke, "still_locked": still_locked, "wakefulness": wakefulness}
 
     def pm_grant(self, pkg: str, permission: str) -> dict[str, Any]:
         proc = self.run(["shell", "pm", "grant", *self._user_args(), pkg, permission], timeout=10.0)

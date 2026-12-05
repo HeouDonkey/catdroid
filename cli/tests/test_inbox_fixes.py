@@ -480,12 +480,34 @@ def test_f4_unlock_device_reads_file_and_stdin_without_leaking_secret(
 
     monkeypatch.setattr("catdroid.adb.client.subprocess.run", fake_subproc)
     res = client.unlock_device(pin_file)
-    assert res == {"attempted": True, "unlocked": True, "still_locked": False}
+    assert res["attempted"] is True
+    assert res["unlocked"] is True
+    assert res["still_locked"] is False
+    assert res["input_method"] == "digit_keyevents"
+    assert res["keyguard_showing"] is False
+    assert res["device_locked"] is False
     assert secret_pin not in json.dumps(res)
     assert swipes == [(600, 2080, 600, 650, 300)]
     assert seen_subproc[0]["cmd"] == ["/usr/bin/adb", "-s", "8dc3679c", "shell", "sh"]
-    assert all(secret_pin not in str(arg) for arg in seen_subproc[0]["cmd"])
-    assert secret_pin in (seen_subproc[0]["input"] or "")
+    assert all(ch not in str(arg) for arg in seen_subproc[0]["cmd"] for ch in (secret_pin, "KEYCODE_2"))
+    for ch in secret_pin:
+        assert f"input keyevent KEYCODE_{ch}" in (seen_subproc[0]["input"] or "")
+
+    # 3b. Alphanumeric password uses input text via stdin (never argv), and KEYCODE_ENTER
+    # is sent if digits alone leave screen locked
+    pass_file = tmp_path / "pass.txt"
+    pass_secret = "Pass#2026"
+    pass_file.write_text(f"{pass_secret}\n", encoding="utf-8")
+    lock_states_pass = iter([True, False])
+    monkeypatch.setattr(client, "is_screen_locked", lambda: next(lock_states_pass, False))
+    res_pass = client.unlock_device(pass_file)
+    assert res_pass["unlocked"] is True
+    assert res_pass["input_method"] == "input_text"
+    assert pass_secret not in json.dumps(res_pass)
+    assert seen_subproc[1]["cmd"] == ["/usr/bin/adb", "-s", "8dc3679c", "shell", "sh"]
+    assert all(pass_secret not in str(arg) for arg in seen_subproc[1]["cmd"])
+    assert pass_secret in (seen_subproc[1]["input"] or "")
+    assert "KEYCODE_ENTER" in (seen_subproc[1]["input"] or "")
 
     # 4. Stdin '-' path and TimeoutExpired never leak PIN
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{secret_pin}\n"))
@@ -838,3 +860,219 @@ def test_f8_uninstall_sdk_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     res_mcp_err = tools_core.catdroid_spawn(action="uninstall_apk", serial="SER")
     assert res_mcp_err["ok"] is False
     assert "pkg is required" in res_mcp_err["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# B8: Fail-fast ERR_UNLOCK_FAILED, deviceLocked gate, HyperOS numeric PIN & blockers
+# ---------------------------------------------------------------------------
+
+
+def test_b8_install_apk_fails_fast_with_err_unlock_failed_when_still_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pin_file = tmp_path / "pin.txt"
+    pin_file.write_text("9876\n", encoding="utf-8")
+
+    client = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    monkeypatch.setattr(
+        client,
+        "unlock_device",
+        lambda _p: {
+            "attempted": True,
+            "unlocked": False,
+            "still_locked": True,
+            "input_method": "digit_keyevents",
+            "wakefulness": "awake",
+            "keyguard_showing": True,
+            "device_locked": True,
+            "reason": "Device remained locked after digit_keyevents unlock attempt",
+        },
+    )
+
+    popen_called = False
+
+    def _forbid_popen(*a: Any, **kw: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("adb install must not run after unlock failure")
+
+    monkeypatch.setattr("catdroid.adb.client.subprocess.Popen", _forbid_popen)
+
+    with pytest.raises(AdbError) as exc:
+        client.install_apk(b"fake-apk", auto_confirm=True, unlock_pin_file=pin_file)
+    assert popen_called is False
+    assert exc.value.code == "ERR_UNLOCK_FAILED"
+    assert exc.value.details["stage"] == "pre_install"
+    assert exc.value.details["still_locked"] is True
+    assert exc.value.details["device_locked"] is True
+    assert exc.value.details["keyguard_showing"] is True
+    assert "9876" not in json.dumps(exc.value.to_dict())
+
+
+def test_b8_in_flight_unlock_failure_kills_install_and_raises_err_unlock_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pin_file = tmp_path / "pin.txt"
+    pin_file.write_text("9876\n", encoding="utf-8")
+
+    client = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    unlock_seq = iter(
+        [
+            {"attempted": False, "unlocked": True, "already_unlocked": True, "still_locked": False},
+            {
+                "attempted": True,
+                "unlocked": False,
+                "still_locked": True,
+                "device_locked": True,
+                "keyguard_showing": True,
+                "wakefulness": "awake",
+                "reason": "anti-mistouch overlay blocked unlock",
+                "blocker": "anti_mistouch",
+            },
+        ]
+    )
+    monkeypatch.setattr(client, "unlock_device", lambda _p: next(unlock_seq))
+    monkeypatch.setattr(client, "is_screen_locked", lambda: True)
+    monkeypatch.setattr(client, "ensure_screen_awake", lambda: {"woke": False, "still_locked": True, "wakefulness": "awake"})
+    monkeypatch.setattr(
+        "catdroid.adb.client.try_auto_confirm_once",
+        lambda *a, **k: {"status": "auth_required", "activity": "AdbInstallActivity", "reason": "解锁"},
+    )
+
+    killed = {"val": False}
+
+    class _BlockedPopen:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.alive = True
+            self.returncode = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if self.alive:
+                raise subprocess.TimeoutExpired("adb", timeout or 0.5)
+            return "", ""
+
+        def poll(self) -> int | None:
+            return None if self.alive else -9
+
+        def kill(self) -> None:
+            killed["val"] = True
+            self.alive = False
+
+    ticks = iter([0.0, 0.9, 1.0, 2.0])
+    monkeypatch.setattr("catdroid.adb.client.subprocess.Popen", _BlockedPopen)
+    monkeypatch.setattr("catdroid.adb.client.time.monotonic", lambda: next(ticks, 3.0))
+
+    with pytest.raises(AdbError) as exc:
+        client.install_apk(b"apk", auto_confirm=True, unlock_pin_file=pin_file)
+    assert killed["val"] is True
+    assert exc.value.code == "ERR_UNLOCK_FAILED"
+    assert exc.value.details["stage"] == "in_flight_install"
+    assert exc.value.details["blocker"] == "anti_mistouch"
+
+
+def test_b8_is_screen_locked_checks_dumpsys_trust_device_locked(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb", user_id=0)
+    trust_output = {"text": 'User "Owner" (id=0): trusted=false trustManaged=true deviceLocked=1\n'}
+
+    def fake_shell(cmd: str, *, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+        if "dumpsys window" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "mKeyguardShowing=false\n", "")
+        if "dumpsys trust" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, trust_output["text"], "")
+        if "dumpsys power" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "mWakefulness=Awake\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    monkeypatch.setattr(client, "shell", fake_shell)
+    assert client.is_screen_locked() is True
+    state = client.get_lock_state()
+    assert state == {
+        "wakefulness": "awake",
+        "keyguard_showing": False,
+        "device_locked": True,
+        "locked": True,
+        "aod_or_dozing": False,
+    }
+
+    trust_output["text"] = 'User "Owner" (id=0): trusted=true trustManaged=true deviceLocked=0\n'
+    assert client.is_screen_locked() is False
+    assert client.get_lock_state()["locked"] is False
+
+
+def test_b8_unlock_device_diagnoses_blockers_and_skips_swipe_when_keypad_visible(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("catdroid.adb.client.time.sleep", lambda _s: None)
+    pin_file = tmp_path / "pin.txt"
+    secret = "2468"
+    pin_file.write_text(f"{secret}\n", encoding="utf-8")
+
+    # 1. Persistent AOD / Dozing stops cleanly without sending PIN
+    client_aod = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client_aod, "ensure_screen_awake", lambda: {"woke": True, "still_locked": True, "wakefulness": "dozing"})
+    monkeypatch.setattr(client_aod, "is_screen_locked", lambda: True)
+    monkeypatch.setattr(client_aod, "_get_wakefulness", lambda: "dozing")
+    monkeypatch.setattr(client_aod, "_is_keyguard_showing", lambda: True)
+    monkeypatch.setattr(client_aod, "_is_device_locked_trust", lambda: True)
+    monkeypatch.setattr(client_aod, "run", lambda args, **kw: subprocess.CompletedProcess(args, 0, "", ""))
+    subproc_calls: list[Any] = []
+    monkeypatch.setattr(
+        "catdroid.adb.client.subprocess.run",
+        lambda cmd, **kw: subproc_calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    res_aod = client_aod.unlock_device(pin_file)
+    assert res_aod["attempted"] is False
+    assert res_aod["unlocked"] is False
+    assert res_aod["still_locked"] is True
+    assert res_aod["blocker"] == "aod_or_dozing"
+    assert res_aod["device_locked"] is True
+    assert subproc_calls == []
+
+    # 2. Anti-mistouch overlay stops cleanly without sending PIN
+    client_anti = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client_anti, "ensure_screen_awake", lambda: {"woke": False, "still_locked": True, "wakefulness": "awake"})
+    monkeypatch.setattr(client_anti, "is_screen_locked", lambda: True)
+    monkeypatch.setattr(client_anti, "_is_keyguard_showing", lambda: True)
+    monkeypatch.setattr(client_anti, "_is_device_locked_trust", lambda: True)
+    monkeypatch.setattr(
+        client_anti,
+        "dump_ui_hierarchy",
+        lambda: '<hierarchy><node text="防误触模式：请勿遮挡屏幕上方区域"/></hierarchy>',
+    )
+    res_anti = client_anti.unlock_device(pin_file)
+    assert res_anti["attempted"] is False
+    assert res_anti["unlocked"] is False
+    assert res_anti["blocker"] == "anti_mistouch"
+    assert subproc_calls == []
+
+    # 3. Visible PIN keypad skips swipe and enters digits + fallback ENTER once if still locked
+    now = {"t": 0.0}
+    monkeypatch.setattr("catdroid.adb.client.time.monotonic", lambda: now["t"])
+    monkeypatch.setattr("catdroid.adb.client.time.sleep", lambda s: now.__setitem__("t", now["t"] + float(s)))
+
+    client_pad = AdbClient(serial="8dc3679c", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client_pad, "ensure_screen_awake", lambda: {"woke": False, "still_locked": True, "wakefulness": "awake"})
+    monkeypatch.setattr(client_pad, "_get_wakefulness", lambda: "awake")
+    monkeypatch.setattr(client_pad, "_is_keyguard_showing", lambda: True)
+    monkeypatch.setattr(client_pad, "_is_device_locked_trust", lambda: True)
+    keyevents: list[Any] = []
+    monkeypatch.setattr(client_pad, "is_screen_locked", lambda: "KEYCODE_ENTER" not in keyevents)
+    monkeypatch.setattr(
+        client_pad,
+        "dump_ui_hierarchy",
+        lambda: '<hierarchy><node resource-id="com.android.systemui:id/keyguard_pin_view"/></hierarchy>',
+    )
+    swipes: list[Any] = []
+    monkeypatch.setattr(client_pad, "swipe", lambda *a, **k: swipes.append(a))
+    monkeypatch.setattr(client_pad, "keyevent", lambda k: keyevents.append(k))
+
+    res_pad = client_pad.unlock_device(pin_file)
+    assert swipes == []
+    assert len(subproc_calls) == 1
+    assert keyevents == ["KEYCODE_ENTER"]
+    assert res_pad["unlocked"] is True
+    assert res_pad["input_method"] == "digit_keyevents"
+    assert secret not in json.dumps(res_pad)

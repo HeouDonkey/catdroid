@@ -55,6 +55,7 @@ _APP_INFO_MARKERS = (
 
 _STATUS_ERROR_CODES = {
     "blocked_device_locked": "ERR_DEVICE_LOCKED",
+    "blocked_unlock_failed": "ERR_UNLOCK_FAILED",
     "blocked_recording_failed": "ERR_RECORDING_FAILED",
     "invalid_variables": "ERR_INVALID_VARIABLES",
     "invalid_scenario": "ERR_INVALID_SCENARIO",
@@ -1106,18 +1107,40 @@ class DemoRunner:
 
             if self._is_locked():
                 unlocked = False
+                unlock_res: dict[str, Any] | None = None
+                unlock_err: str | None = None
                 if self.unlock_pin_file and hasattr(self.adb, "unlock_device"):
                     try:
-                        self.adb.unlock_device(self.unlock_pin_file)
-                        unlocked = not self._is_locked()
-                    except Exception:
+                        raw_unlock = self.adb.unlock_device(self.unlock_pin_file)
+                        if isinstance(raw_unlock, dict):
+                            unlock_res = raw_unlock
+                        unlocked = (
+                            bool((unlock_res or {}).get("unlocked", True))
+                            and not bool((unlock_res or {}).get("still_locked", False))
+                            and not self._is_locked()
+                        )
+                    except Exception as exc:
+                        unlock_err = str(exc)
                         unlocked = False
                 if not unlocked:
-                    result["status"] = "blocked_device_locked"
-                    result["errors"] = [
-                        "device screen is locked by a secure lockscreen (PIN/pattern/password); "
-                        "unlock it manually or provide --unlock-pin-file and retry"
-                    ]
+                    if self.unlock_pin_file:
+                        detail_reason = (
+                            (unlock_res or {}).get("reason")
+                            or unlock_err
+                            or "device remained locked after unlock attempt"
+                        )
+                        result["status"] = "blocked_unlock_failed"
+                        if unlock_res is not None:
+                            result["unlock"] = unlock_res
+                        result["errors"] = [
+                            f"failed to unlock device with --unlock-pin-file: {detail_reason}"
+                        ]
+                    else:
+                        result["status"] = "blocked_device_locked"
+                        result["errors"] = [
+                            "device screen is locked by a secure lockscreen (PIN/pattern/password); "
+                            "unlock it manually or provide --unlock-pin-file and retry"
+                        ]
                     return result
 
             result["screen"] = {"dismissed_usb_dialog": self._dismiss_usb_dialog()}
