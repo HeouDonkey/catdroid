@@ -59,7 +59,10 @@ def _collect(label: str, fn: Any) -> dict[str, Any]:
         "deep-link URIs; action='provider_audit' probes a ContentProvider read/write boundary "
         "(authority_or_uri, paths, check_write); action='batch' runs 1..25 agent ops sequentially on "
         "one keep-alive connection (ops=[{op, params}], stop_on_error); action='report' exports "
-        "evidence.json + report.md into out_dir. Unknown actions return ok=false."
+        "evidence.json + report.md into out_dir. action='demo_validate' validates a declarative "
+        "demo scenario offline (no device); action='demo_run' executes a declarative demo scenario "
+        "on the device with screen recording (scenario path/object, variables, out_dir, video_path, "
+        "dry_run, no_record, max_size_mb, unlock_pin_file). Unknown actions return ok=false."
     ),
 )
 @_guard
@@ -96,6 +99,13 @@ def catdroid_campaign(
     title: str | None = None,
     observe: bool = False,
     timeout_s: float = 15.0,
+    scenario: str | dict[str, Any] | None = None,
+    video_path: str | None = None,
+    variables: list[str] | None = None,
+    dry_run: bool = False,
+    no_record: bool = False,
+    max_size_mb: int = 18,
+    unlock_pin_file: str | None = None,
 ) -> dict[str, Any]:
     if action == "sweep":
         if not target_pkg:
@@ -225,6 +235,28 @@ def catdroid_campaign(
                 "sweep", lambda: session.sweep(audit_target, observe=observe)
             )
         return session.export_report(payload, out_dir, title=title)
+
+    if action == "demo_validate":
+        if scenario is None:
+            raise ValueError("demo_validate requires scenario")
+        import catdroid.mcp.server as _srv_mod
+
+        return _srv_mod.CatDroidSession.demo_validate(scenario, var_overrides=list(variables or []))
+
+    if action == "demo_run":
+        if scenario is None:
+            raise ValueError("demo_run requires scenario")
+        session = _make_session(serial, alias, pkg, user_id, timeout_s)
+        return session.demo_run(
+            scenario,
+            output_dir=out_dir or None,
+            video_path=video_path,
+            var_overrides=list(variables or []),
+            dry_run=dry_run,
+            no_record=no_record,
+            max_size_mb=max_size_mb,
+            unlock_pin_file=unlock_pin_file,
+        )
 
     raise ValueError(f"unknown catdroid_campaign action: {action!r}")
 

@@ -154,16 +154,27 @@ def find_ui_nodes(
     text: str | None = None,
     text_contains: str | None = None,
     desc: str | None = None,
+    desc_contains: str | None = None,
+    desc_exact: bool = False,
     resource_id: str | None = None,
+    resource_id_suffix: bool = False,
     class_name: str | None = None,
     package: str | None = None,
     clickable_only: bool = False,
     enabled_only: bool = True,
 ) -> list[dict[str, Any]]:
-    """Filter normalized UI nodes by exact/substring text, description, resource id, class, or package."""
+    """Filter normalized UI nodes by exact/substring text, description, resource id, class, or package.
+
+    ``desc_contains`` is a case-insensitive substring match on ``content_desc``. ``desc_exact``
+    switches ``desc`` from its default substring match to an exact match. ``resource_id_suffix``
+    additionally matches resource ids by suffix.
+    """
     text_lc = text.strip().lower() if text is not None and text.strip() else None
     contains_lc = text_contains.strip().lower() if text_contains is not None and text_contains.strip() else None
     desc_lc = desc.strip().lower() if desc is not None and desc.strip() else None
+    desc_contains_lc = (
+        desc_contains.strip().lower() if desc_contains is not None and desc_contains.strip() else None
+    )
     rid_lc = resource_id.strip().lower() if resource_id is not None and resource_id.strip() else None
     cls_val = class_name.strip() if class_name is not None and class_name.strip() else None
     pkg_val = package.strip() if package is not None and package.strip() else None
@@ -183,12 +194,21 @@ def find_ui_nodes(
             if contains_lc not in n_text.lower() and contains_lc not in n_desc.lower():
                 continue
         if desc_lc is not None:
-            if desc_lc not in n_desc.lower():
+            if desc_exact:
+                if n_desc.lower() != desc_lc:
+                    continue
+            elif desc_lc not in n_desc.lower():
+                continue
+        if desc_contains_lc is not None:
+            if desc_contains_lc not in n_desc.lower():
                 continue
         if rid_lc is not None:
             full_id = str(node.get("resource_id") or "").lower()
             short_id = str(node.get("resource_id_short") or "").lower()
-            if full_id != rid_lc and short_id != rid_lc:
+            matched_rid = full_id == rid_lc or short_id == rid_lc
+            if resource_id_suffix and not matched_rid:
+                matched_rid = full_id.endswith(rid_lc) or short_id.endswith(rid_lc)
+            if not matched_rid:
                 continue
         if cls_val is not None:
             full_cls = str(node.get("class") or "")
