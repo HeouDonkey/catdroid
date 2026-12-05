@@ -19,6 +19,7 @@ from catdroid.adb.ui_confirm import (
     auto_confirm_ui,
     detect_auth_blocker,
     find_confirm_target,
+    is_lockscreen_auth_reason,
     parse_bounds,
     try_auto_confirm_once,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "detect_auth_blocker",
     "find_confirm_target",
     "find_ui_nodes",
+    "is_lockscreen_auth_reason",
     "list_devices",
     "merge_manifest_surface",
     "merge_sandbox_visibility",

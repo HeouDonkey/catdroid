@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from catdroid import state
-from catdroid.adb.ui_confirm import INSTALLER_ACTIVITY_MARKERS, try_auto_confirm_once
+from catdroid.adb.ui_confirm import (
+    INSTALLER_ACTIVITY_MARKERS,
+    is_lockscreen_auth_reason,
+    try_auto_confirm_once,
+)
 from catdroid.toolchain import find_tool
 
 INTERACTIVE_INSTALLER_MARKERS = INSTALLER_ACTIVITY_MARKERS
@@ -25,6 +30,21 @@ _INSTALL_CONFLICT_MARKERS = (
     "INSTALL_FAILED_VERSION_DOWNGRADE",
     "INSTALL_FAILED_SHARED_USER_INCOMPATIBLE",
 )
+
+_LOCKSCREEN_UNLOCK_HINT = (
+    "Device screen is locked. Unlock the device or retry with --unlock-pin-file <path> "
+    "(PIN is read from file/stdin and never logged)."
+)
+# Keyguard markers emitted by `dumpsys window policy` / `dumpsys window` on stock and OEM builds.
+_KEYGUARD_LOCKED_MARKERS = (
+    "showing=true",
+    "mshowinglockscreen=true",
+    "showingkeyguard=true",
+    "isstatusbarkeyguard=true",
+    "iskeyguardshowing=true",
+    "mdreaminglockscreen=true",
+)
+_DEFAULT_SCREEN_SIZE = (1080, 2400)
 
 # (serial, socket_name) -> host TCP port of the adb forward. Avoids one `adb forward --list`
 # round trip per request; evicted by remove_forward_for_socket()/invalidate_forward_cache().
@@ -135,14 +155,29 @@ def parse_pm_list_users_output(text: str) -> list[dict[str, Any]]:
 
 
 def list_devices(
-    adb_path: str | None = None, *, include_details: bool = True, include_users: bool = False
+    adb_path: str | None = None,
+    *,
+    include_details: bool = True,
+    include_users: bool = False,
+    serial: str | None = None,
+    all_devices: bool = False,
 ) -> list[DeviceRecord]:
+    """List connected devices, probing only the selected one.
+
+    ``serial`` wins over everything; otherwise ``CATDROID_SERIAL`` scopes the probe unless
+    ``all_devices=True``. Filtering happens before any per-device ADB call so ``read_props``,
+    ``detect_installed_probes`` and ``list_users`` never touch a non-target device.
+    """
     adb = _resolve_adb(adb_path)
+    env_serial = (os.environ.get("CATDROID_SERIAL") or "").strip() or None
+    effective_serial = serial if serial else (None if all_devices else env_serial)
     proc = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=10)
     if proc.returncode != 0:
         raise AdbError("ERR_ADB_FAILED", proc.stderr.strip() or "adb devices failed")
 
     raw_list = parse_adb_devices_output(proc.stdout)
+    if effective_serial:
+        raw_list = [entry for entry in raw_list if entry.get("serial") == effective_serial]
     records: list[DeviceRecord] = []
     for entry in raw_list:
         serial = entry["serial"] or ""
@@ -202,7 +237,7 @@ class AdbClient:
         chosen = serial or os.environ.get("CATDROID_SERIAL")
         if chosen:
             return chosen
-        devs = list_devices(self.adb, include_details=False)
+        devs = list_devices(self.adb, include_details=False, all_devices=True)
         online = [d.serial for d in devs if d.state == "device"]
         if len(online) == 1:
             return online[0]
@@ -294,6 +329,7 @@ class AdbClient:
         use_bypass: bool,
         install_timeout: float,
         auto_confirm: bool,
+        unlock_pin_file: str | Path | None = None,
     ) -> tuple[int, str, str, list[dict[str, Any]]]:
         tapped_steps: list[dict[str, Any]] = []
         if not auto_confirm:
@@ -325,6 +361,7 @@ class AdbClient:
         deadline = start + max(1.0, install_timeout)
         last_tap: tuple[str, str, int, int, float] | None = None
         woke_once = False
+        unlock_attempted = False
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -377,22 +414,41 @@ class AdbClient:
                         except AdbError:
                             res = {"status": "error"}
                         if res.get("status") == "auth_required":
+                            locked = self.is_screen_locked()
+                            lockscreen = locked or is_lockscreen_auth_reason(res.get("reason"))
+                            if lockscreen and unlock_pin_file is not None and not unlock_attempted:
+                                # One in-flight unlock attempt: the installer prompt stays on screen
+                                # while the keyguard is dismissed, then polling resumes.
+                                unlock_attempted = True
+                                self.unlock_device(unlock_pin_file)
+                                continue
                             proc.kill()
                             try:
                                 proc.communicate(timeout=2.0)
                             except subprocess.SubprocessError:
                                 pass
-                            raise AdbError(
-                                "ERR_INSTALL_REQUIRES_AUTH",
-                                f"Installation confirmation requires manual authentication ({res.get('reason')})",
-                                {
-                                    "blocking_activity": res.get("activity"),
-                                    "reason": res.get("reason"),
-                                    "device_sdk": dev_sdk,
-                                    "install_timeout": install_timeout,
-                                    "auto_confirmed_steps": tapped_steps,
-                                },
-                            )
+                            details: dict[str, Any] = {
+                                "blocking_activity": res.get("activity"),
+                                "reason": res.get("reason"),
+                                "device_sdk": dev_sdk,
+                                "install_timeout": install_timeout,
+                                "auto_confirmed_steps": tapped_steps,
+                                "screen_locked": locked,
+                            }
+                            if lockscreen:
+                                details["lockscreen_detected"] = True
+                                details["hint"] = _LOCKSCREEN_UNLOCK_HINT
+                                message = (
+                                    f"Device screen is locked; installation confirmation requires "
+                                    f"manual authentication ({res.get('reason')}). Unlock the device or "
+                                    "retry with --unlock-pin-file <path>."
+                                )
+                            else:
+                                message = (
+                                    f"Installation confirmation requires manual authentication "
+                                    f"({res.get('reason')})"
+                                )
+                            raise AdbError("ERR_INSTALL_REQUIRES_AUTH", message, details)
                         if res.get("status") == "tapped":
                             tapped_steps.append(
                                 {
@@ -443,6 +499,7 @@ class AdbClient:
         reinstall_on_conflict: bool = False,
         auto_confirm: bool = True,
         install_timeout: float = 35.0,
+        unlock_pin_file: str | Path | None = None,
     ) -> dict[str, Any]:
         dev_sdk = self.sdk_int()
         use_bypass = (
@@ -475,6 +532,9 @@ class AdbClient:
             args.append(str(apk_path))
             return args
 
+        unlock_res: dict[str, Any] | None = None
+        if unlock_pin_file is not None:
+            unlock_res = self.unlock_device(unlock_pin_file)
         all_steps: list[dict[str, Any]] = []
         reinstalled_after_conflict = False
         try:
@@ -484,6 +544,7 @@ class AdbClient:
                 use_bypass=use_bypass,
                 install_timeout=install_timeout,
                 auto_confirm=auto_confirm,
+                unlock_pin_file=unlock_pin_file,
             )
             all_steps.extend(steps)
             combined = f"{out}\n{err}".strip()
@@ -496,6 +557,7 @@ class AdbClient:
                     use_bypass=True,
                     install_timeout=install_timeout,
                     auto_confirm=auto_confirm,
+                    unlock_pin_file=unlock_pin_file,
                 )
                 all_steps.extend(steps)
                 combined = f"{out}\n{err}".strip()
@@ -517,6 +579,7 @@ class AdbClient:
                         use_bypass=use_bypass,
                         install_timeout=install_timeout,
                         auto_confirm=auto_confirm,
+                        unlock_pin_file=unlock_pin_file,
                     )
                     all_steps.extend(steps)
                     combined = f"{out}\n{err}".strip()
@@ -535,7 +598,7 @@ class AdbClient:
                         "install_timeout": install_timeout,
                     },
                 )
-            return {
+            out: dict[str, Any] = {
                 "installed": True,
                 "device_sdk": dev_sdk,
                 "bypass_low_target_sdk": use_bypass,
@@ -546,6 +609,9 @@ class AdbClient:
                 "install_timeout": install_timeout,
                 "adb_output": combined,
             }
+            if unlock_res is not None:
+                out["unlock"] = unlock_res
+            return out
         finally:
             if temp_apk is not None:
                 temp_apk.unlink(missing_ok=True)
@@ -613,7 +679,18 @@ class AdbClient:
     def is_screen_locked(self) -> bool:
         try:
             proc = self.shell(
-                "dumpsys window policy | grep -E 'showing=|isStatusBarKeyguard=|mDreamingLockscreen='",
+                "dumpsys window policy | grep -E 'showing=|KeyguardShowing=|isStatusBarKeyguard=|mDreamingLockscreen='",
+                timeout=5.0,
+            )
+        except Exception:
+            return False
+        if proc.returncode == 0 and any(marker in proc.stdout.lower() for marker in _KEYGUARD_LOCKED_MARKERS):
+            return True
+        # OEM builds (MIUI/HyperOS, ColorOS) often hide the keyguard state from `window policy`
+        # and only expose it in the full `dumpsys window` dump.
+        try:
+            proc = self.shell(
+                "dumpsys window | grep -iE 'KeyguardShowing|StatusBarKeyguard|ShowingLockscreen|ShowingKeyguard|DreamingLockscreen'",
                 timeout=5.0,
             )
         except Exception:
@@ -621,10 +698,61 @@ class AdbClient:
         if proc.returncode != 0:
             return False
         lowered = proc.stdout.lower()
-        return any(
-            marker in lowered
-            for marker in ("showing=true", "isstatusbarkeyguard=true", "mdreaminglockscreen=true")
-        )
+        return any(marker in lowered for marker in _KEYGUARD_LOCKED_MARKERS[1:])
+
+    def unlock_device(self, pin_file: str | Path) -> dict[str, Any]:
+        """Dismiss a secure keyguard with a PIN read from ``pin_file`` (or stdin when ``-``).
+
+        The PIN is fed to ``adb shell sh`` over stdin, so it never appears in process argv,
+        ``AdbError`` messages, logs, or the returned dict.
+        """
+        if str(pin_file) == "-":
+            raw = sys.stdin.read()
+        else:
+            raw = Path(pin_file).expanduser().read_text(encoding="utf-8")
+        secret = raw.rstrip("\r\n")
+        if not secret:
+            raise ValueError("PIN file is empty")
+        if any(ch in secret for ch in ("\n", "\r", "\x00")):
+            raise ValueError("PIN must be a single line without control characters")
+
+        self.ensure_screen_awake()
+        if not self.is_screen_locked():
+            return {"attempted": False, "unlocked": True, "already_unlocked": True, "still_locked": False}
+
+        width, height = _DEFAULT_SCREEN_SIZE
+        try:
+            size_proc = self.run(["shell", "wm", "size"], timeout=5.0)
+            size_out = size_proc.stdout or ""
+            m = re.search(r"Override size:\s*(\d+)x(\d+)", size_out) or re.search(
+                r"Physical size:\s*(\d+)x(\d+)", size_out
+            )
+            if m:
+                width, height = int(m.group(1)), int(m.group(2))
+        except AdbError:
+            pass
+        # Swipe up from the bottom edge to reveal the PIN keypad.
+        self.swipe(width // 2, int(height * 0.80), width // 2, int(height * 0.25), 300)
+        time.sleep(0.4)
+
+        encoded = secret.replace(" ", "%s")
+        try:
+            subprocess.run(
+                [self.adb, "-s", self.serial, "shell", "sh"],
+                input=f"input text {shlex.quote(encoded)}\ninput keyevent KEYCODE_ENTER\n",
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except subprocess.TimeoutExpired:
+            raise AdbError("ERR_ADB_TIMEOUT", "ADB unlock input command timed out") from None
+
+        locked = self.is_screen_locked()
+        deadline = time.monotonic() + 2.4
+        while locked and time.monotonic() < deadline:
+            time.sleep(0.3)
+            locked = self.is_screen_locked()
+        return {"attempted": True, "unlocked": not locked, "still_locked": locked}
 
     def ensure_screen_awake(self) -> dict[str, bool]:
         """Wake the display and dismiss non-secure keyguards (never bypasses PIN/password)."""

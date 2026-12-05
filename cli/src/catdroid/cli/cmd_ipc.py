@@ -486,10 +486,13 @@ def provider_delete(
 @provider_app.command("call")
 def provider_call(
     ctx: typer.Context,
-    uri: str = typer.Argument(..., help="Content URI (authority) to call"),
+    uri: str | None = typer.Argument(None, help="Content URI (authority) to call"),
     method: str = typer.Option(..., "--method", "-m", help="Provider-defined method name"),
     arg: str | None = typer.Option(None, "--arg", help="String argument"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Typed Bundle extra key=value (repeatable)"),
+    uri_opt: str | None = typer.Option(
+        None, "--uri", help="Content URI (alternative to the positional URI argument)"
+    ),
     uri_extra: bool | None = typer.Option(
         None,
         "--uri-extra/--no-uri-extra",
@@ -505,7 +508,14 @@ def provider_call(
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
-    """Invoke ContentProvider.call() with a typed extras Bundle."""
+    """Invoke ContentProvider.call() with a typed extras Bundle.
+
+    Examples:
+      catdroid provider call content://com.android.settings/settings -m GET_config
+      catdroid provider call --uri content://com.android.settings/settings -m GET_config
+      catdroid provider call content://com.x.docs/document/42 -m android:renameDocument -e _display_name=new.txt
+      catdroid provider call --uri content://com.x.docs -m custom --arg hello --uri-extra
+    """
     import catdroid.cli.main as _main
 
     opts = _main._ctx_opts(
@@ -522,11 +532,16 @@ def provider_call(
     )
 
     def _run() -> dict[str, Any]:
+        if uri and uri_opt and uri != uri_opt:
+            raise ValueError("Pass either positional URI or --uri, not both")
+        effective_uri = uri or uri_opt
+        if not effective_uri:
+            raise ValueError("Missing ContentProvider URI: pass a positional URI or --uri <content://...>")
         extra_kwargs: dict[str, Any] = {}
         if uri_extra is not None:
             extra_kwargs["uri_extra"] = uri_extra
         return _main._session_from(opts).provider_call(
-            uri,
+            effective_uri,
             method,
             arg=arg,
             extras=parse_extras(extra),

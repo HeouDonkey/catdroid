@@ -8,6 +8,7 @@ Shared option aliases and error handling live in ``_common``; this module re-exp
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -44,9 +45,11 @@ from catdroid.cli.cmd_demo import demo_app
 from catdroid.cli.cmd_m3 import binder_app, dex_app, socket_app
 from catdroid.cli.cmd_perm import perm_app, ui_app
 from catdroid.cli.cmd_recon import register_recon_commands, spike_app, vis_app
+from catdroid.protocol import format_tool_error
 from catdroid.sdk import CatDroidSession
 from catdroid.spawn import (
     ManifestSpec,
+    derive_package_for_alias,
     parse_custom_permission_spec,
     parse_intent_filter_spec,
     parse_meta_data_spec,
@@ -128,14 +131,30 @@ def main_callback(
 @app.command()
 def doctor(
     ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial", help="Filter device probe to a single ADB serial"),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
+    all_devices: bool = typer.Option(False, "--all", help="Probe all connected devices, ignoring CATDROID_SERIAL"),
 ) -> None:
     """Check host SDK toolchain, bundled agent DEX, and connected devices."""
-    opts = _ctx_opts(ctx, json_out=json_out)
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out)
+    explicit_serial = opts["serial"]
+    if all_devices and explicit_serial:
+        err_payload = format_tool_error(ValueError("Cannot combine --all with -s/--serial"))
+        if opts["json"]:
+            _emit_json(err_payload)
+        else:
+            err_console.print(f"[red]{err_payload['error']['code']}[/red]: {err_payload['error']['message']}")
+        raise typer.Exit(code=1)
+
     tc = inspect_toolchain()
     dex_size = len(load_agent_dex())
+    list_kwargs: dict[str, Any] = {}
+    if explicit_serial:
+        list_kwargs["serial"] = explicit_serial
+    elif all_devices:
+        list_kwargs["all_devices"] = True
     try:
-        devs = [d.to_dict() for d in list_devices(tc.adb)] if tc.adb else []
+        devs = [d.to_dict() for d in list_devices(tc.adb, **list_kwargs)] if tc.adb else []
     except AdbError as exc:
         devs = [{"error": exc.to_dict()}]
 
@@ -178,16 +197,35 @@ def devices(
     serial: str | None = typer.Option(None, "-s", "--serial", help="Filter output to a single ADB device serial"),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
     users: bool = typer.Option(False, "--users", help="Also list Android users / work profiles per device"),
+    all_devices: bool = typer.Option(False, "--all", help="Probe all connected devices, ignoring CATDROID_SERIAL"),
 ) -> None:
     """List online Android devices and installed CatDroid probe instances."""
     opts = _ctx_opts(ctx, json_out=json_out)
-    target_serial = serial if serial is not None else (ctx.obj or {}).get("serial")
+    explicit_serial = serial if serial is not None else (ctx.obj or {}).get("serial")
 
     def _run() -> dict[str, Any]:
-        devs = [d.to_dict() for d in list_devices(include_users=users)]
+        if all_devices and explicit_serial:
+            raise ValueError("Cannot combine --all with -s/--serial")
+        env_serial = (os.environ.get("CATDROID_SERIAL") or "").strip() or None
+        target_serial = explicit_serial if explicit_serial else (None if all_devices else env_serial)
+        list_kwargs: dict[str, Any] = {"include_users": users}
+        if all_devices:
+            list_kwargs["all_devices"] = True
+        if target_serial:
+            list_kwargs["serial"] = target_serial
+        devs = [d.to_dict() for d in list_devices(**list_kwargs)]
         if target_serial:
             devs = [d for d in devs if d.get("serial") == target_serial]
-        return {"ok": True, "outcome": "allowed", "count": len(devs), "data": {"devices": devs}}
+        return {
+            "ok": True,
+            "outcome": "allowed",
+            "count": len(devs),
+            "data": {
+                "devices": devs,
+                "serial_filter": target_serial,
+                "scope": "single" if target_serial else "all",
+            },
+        }
 
     _run_with_errors(_run, as_json=opts["json"], title="Connected Devices")
 
@@ -196,8 +234,15 @@ def devices(
 def spawn(
     ctx: typer.Context,
     serial: str | None = typer.Option(None, "-s", "--serial"),
-    alias: str = typer.Option("default", "-a", "--alias", help="Persona alias for multi-probe coexistence"),
-    pkg: str = typer.Option("dev.catdroid.agent", "--pkg", help="Custom Android package name"),
+    alias: str = typer.Option(
+        "default",
+        "-a",
+        "--alias",
+        help="Persona alias for multi-probe coexistence; derives the package name dev.catdroid.agent.<alias> unless --pkg is given",
+    ),
+    pkg: str | None = typer.Option(
+        None, "--pkg", help="Custom Android package name (default: dev.catdroid.agent.<alias>, derived from --alias)"
+    ),
     min_sdk: int = typer.Option(29, "--min-sdk"),
     target_sdk: int = typer.Option(35, "--target-sdk"),
     version_code: int = typer.Option(1, "--version-code"),
@@ -235,17 +280,23 @@ def spawn(
         "--install-timeout",
         help="Seconds to wait for adb install (auto-confirm handles safe installer prompts automatically)",
     ),
+    unlock_pin_file: str | None = typer.Option(
+        None,
+        "--unlock-pin-file",
+        help="Read the lockscreen PIN from this file ('-' = stdin) to unlock the device before install (never logged)",
+    ),
     bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
     user: int | None = typer.Option(None, "--user", help="Android user id (e.g. work profile) to install into"),
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Synthesize a custom-manifest CatDroid probe APK in pure Python, sign v2, install, and verify ping."""
     opts = _ctx_opts(ctx, serial=serial, json_out=json_out, user=user)
+    resolved_pkg = pkg if pkg else derive_package_for_alias(alias)
 
     def _run() -> dict[str, Any]:
         resolved_perms = resolve_permissions(perm, perm_preset)
         spec = ManifestSpec(
-            package_name=pkg,
+            package_name=resolved_pkg,
             version_code=version_code,
             version_name=version_name,
             min_sdk=min_sdk,
@@ -274,18 +325,20 @@ def spawn(
         if opts.get("user") is not None:
             session_kwargs["user_id"] = opts["user"]
         session = CatDroidSession(**session_kwargs)
-        return session.spawn(
-            spec,
-            alias=alias,
-            fresh_key=fresh_key,
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant,
-            auto_confirm=auto_confirm,
-            reinstall_on_conflict=reinstall_on_conflict,
-            install_timeout=install_timeout,
-        )
+        spawn_kwargs: dict[str, Any] = {
+            "alias": alias,
+            "fresh_key": fresh_key,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant,
+            "auto_confirm": auto_confirm,
+            "reinstall_on_conflict": reinstall_on_conflict,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            spawn_kwargs["unlock_pin_file"] = unlock_pin_file
+        return session.spawn(spec, **spawn_kwargs)
 
-    _run_with_errors(_run, as_json=opts["json"], title=f"Spawned {pkg} (alias={alias})")
+    _run_with_errors(_run, as_json=opts["json"], title=f"Spawned {resolved_pkg} (alias={alias})")
 
 
 @app.command("install")
@@ -298,6 +351,11 @@ def install_apk_cmd(
     reinstall_on_conflict: bool = typer.Option(False, "--reinstall-on-conflict/--no-reinstall-on-conflict", help="Uninstall conflicting existing package and retry"),
     bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
     install_timeout: float = typer.Option(35.0, "--install-timeout", help="Seconds to wait for adb install"),
+    unlock_pin_file: str | None = typer.Option(
+        None,
+        "--unlock-pin-file",
+        help="Read the lockscreen PIN from this file ('-' = stdin) to unlock the device before install (never logged)",
+    ),
     serial: SerialOpt = None,
     timeout: TimeoutOpt = None,
     user: UserOpt = None,
@@ -311,15 +369,17 @@ def install_apk_cmd(
         if opts.get("user") is not None:
             session_kwargs["user_id"] = opts["user"]
         session = CatDroidSession(**session_kwargs)
-        return session.install_apk(
-            apk_path,
-            package_name=opts["pkg"],
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant,
-            reinstall_on_conflict=reinstall_on_conflict,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
-        )
+        install_kwargs: dict[str, Any] = {
+            "package_name": opts["pkg"],
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant,
+            "reinstall_on_conflict": reinstall_on_conflict,
+            "auto_confirm": auto_confirm,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            install_kwargs["unlock_pin_file"] = unlock_pin_file
+        return session.install_apk(apk_path, **install_kwargs)
 
     _run_with_errors(_run, as_json=opts["json"], title=f"Installed {apk_path.name}")
 

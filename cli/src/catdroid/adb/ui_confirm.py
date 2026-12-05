@@ -47,6 +47,23 @@ _AUTH_KEYWORDS = (
     "enter password",
     "enter pin",
     "unlock",
+    "解锁",
+    "屏幕已锁定",
+)
+
+# Phrases that identify an auth prompt as the secure lockscreen (PIN/password/pattern) rather
+# than an account/identity check inside the installer.
+_LOCKSCREEN_PHRASES = (
+    "解锁",
+    "锁屏",
+    "数字密码",
+    "指纹解锁",
+    "图案",
+    "unlock",
+    "lockscreen",
+    "keyguard",
+    "enter pin",
+    "passcode",
 )
 
 _NEGATIVE_KEYWORDS = (
@@ -238,6 +255,14 @@ def detect_auth_blocker(xml_text: str) -> str | None:
                 elif kw in low:
                     return f"Authentication keyword detected ({lbl!r})"
     return None
+
+
+def is_lockscreen_auth_reason(reason: str | None) -> bool:
+    """True when an auth-blocker ``reason`` describes the secure lockscreen (PIN/pattern/password)."""
+    if not reason:
+        return False
+    low = reason.lower()
+    return any(phrase in low for phrase in _LOCKSCREEN_PHRASES)
 
 
 def _build_match(

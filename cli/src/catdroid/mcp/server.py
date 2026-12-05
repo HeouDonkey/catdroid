@@ -60,6 +60,7 @@ from catdroid.protocol import format_tool_error, parse_parcel_arg
 from catdroid.sdk import CatDroidSession
 from catdroid.spawn import (
     ManifestSpec,
+    derive_package_for_alias,
     parse_custom_permission_spec,
     parse_intent_filter_spec,
     parse_meta_data_spec,
@@ -91,6 +92,7 @@ __all__ = [
     "catdroid_sink_bait",
     "catdroid_socket",
     "catdroid_spawn",
+    "derive_package_for_alias",
     "format_tool_error",
     "inspect_toolchain",
     "list_devices",

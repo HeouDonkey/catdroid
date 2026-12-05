@@ -24,21 +24,24 @@ class _LifecycleMixin:
         auto_confirm: bool = True,
         reinstall_on_conflict: bool = True,
         install_timeout: float = 35.0,
+        unlock_pin_file: str | Path | None = None,
     ) -> dict[str, Any]:
         import catdroid.sdk.session as _session_mod
 
         t0 = time.monotonic()
         apk_bytes, meta = _session_mod.build_probe_apk(spec, fresh_key=fresh_key)
-        install_res = self.adb.install_apk(
-            apk_bytes,
-            package_name=spec.package_name,
-            target_sdk=spec.target_sdk,
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant_permissions,
-            reinstall_on_conflict=reinstall_on_conflict,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
-        )
+        install_kwargs: dict[str, Any] = {
+            "package_name": spec.package_name,
+            "target_sdk": spec.target_sdk,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant_permissions,
+            "reinstall_on_conflict": reinstall_on_conflict,
+            "auto_confirm": auto_confirm,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            install_kwargs["unlock_pin_file"] = unlock_pin_file
+        install_res = self.adb.install_apk(apk_bytes, **install_kwargs)
         # Clear any stale forward before updating state and verifying wakeup
         self.adb.remove_forward_for_socket(f"catdroid_{spec.package_name}")
         rec = _session_mod.state.record_spawn(self.serial, alias, meta, user_id=getattr(self, "user_id", None))
@@ -84,20 +87,23 @@ class _LifecycleMixin:
         reinstall_on_conflict: bool = False,
         auto_confirm: bool = True,
         install_timeout: float = 35.0,
+        unlock_pin_file: str | Path | None = None,
     ) -> dict[str, Any]:
         """Install an arbitrary local APK file onto the device with optional UI auto-confirmation."""
         t0 = time.monotonic()
         resolved_path = Path(apk_path).expanduser()
-        install_res = self.adb.install_apk(
-            resolved_path,
-            package_name=package_name,
-            target_sdk=target_sdk,
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant_permissions,
-            reinstall_on_conflict=reinstall_on_conflict,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
-        )
+        install_kwargs: dict[str, Any] = {
+            "package_name": package_name,
+            "target_sdk": target_sdk,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant_permissions,
+            "reinstall_on_conflict": reinstall_on_conflict,
+            "auto_confirm": auto_confirm,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            install_kwargs["unlock_pin_file"] = unlock_pin_file
+        install_res = self.adb.install_apk(resolved_path, **install_kwargs)
         return {
             "ok": True,
             "outcome": "allowed",

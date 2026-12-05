@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 from pydantic import BaseModel, Field, field_validator
@@ -15,6 +16,35 @@ LAUNCH_MODE_CODES: dict[str, int] = {
     "singleTask": 2,
     "singleInstance": 3,
 }
+# Java reserved words (plus contextual keywords) that are illegal as a package segment.
+_JAVA_KEYWORDS: frozenset[str] = frozenset(
+    """
+    abstract assert boolean break byte case catch char class const continue default do double
+    else enum extends final finally float for goto if implements import instanceof int interface
+    long native new package private protected public return short static strictfp super switch
+    synchronized this throw throws transient try void volatile while var record sealed permits
+    yield true false null
+    """.split()
+)
+
+
+def derive_package_for_alias(alias: str | None, *, base: str = "dev.catdroid.agent") -> str:
+    """Derive a Java-legal probe package name from ``alias``: ``<base>.<sanitized alias>``.
+
+    The ``default`` alias (or none) keeps ``base`` itself. Non-``[a-z0-9_]`` runs collapse to
+    ``_``; segments that would start with a digit or collide with a Java keyword are prefixed
+    with ``p_``, and over-long segments are truncated with a stable 8-hex-hash suffix.
+    """
+    if not alias or alias.strip().lower() == "default":
+        return base
+    seg = re.sub(r"[^a-z0-9_]+", "_", alias.strip().lower()).strip("_")
+    if not seg:
+        seg = f"p_{hashlib.sha256(alias.encode('utf-8')).hexdigest()[:8]}"
+    if not seg[0].isalpha() or seg in _JAVA_KEYWORDS:
+        seg = f"p_{seg}"
+    if len(seg) > 48:
+        seg = f"{seg[:39]}_{hashlib.sha256(alias.encode('utf-8')).hexdigest()[:8]}"
+    return f"{base}.{seg}"
 
 
 class DataSpec(BaseModel):

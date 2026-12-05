@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
@@ -15,20 +16,39 @@ from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
     name="catdroid_devices",
     description=(
         "List online Android devices with model/Android/SDK details and installed CatDroid "
-        "probe instances. include_doctor=true also returns the host toolchain (adb, javac, d8, "
-        "android.jar) and bundled agent DEX status."
+        "probe instances. Device scoping: the explicit serial wins; otherwise the device chosen "
+        "by CATDROID_SERIAL is probed (every device when that variable is unset); pass "
+        "all_devices=true to probe every connected device while ignoring CATDROID_SERIAL. "
+        "Non-target devices are never probed. include_doctor=true also returns the host "
+        "toolchain (adb, javac, d8, android.jar) and bundled agent DEX status."
     ),
 )
 @_guard
-def catdroid_devices(include_doctor: bool = False) -> dict[str, Any]:
+def catdroid_devices(
+    include_doctor: bool = False, serial: str | None = None, all_devices: bool = False
+) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
-    devices = [record.to_dict() for record in _srv_mod.list_devices()]
+    if all_devices and serial:
+        raise ValueError("Cannot combine all_devices=True with serial")
+    env_serial = (os.environ.get("CATDROID_SERIAL") or "").strip() or None
+    effective_serial = serial if serial else (None if all_devices else env_serial)
+    if serial is None and not all_devices:
+        # Zero-argument call keeps legacy monkeypatched stubs working; the real list_devices()
+        # still honors CATDROID_SERIAL on its own.
+        records = _srv_mod.list_devices()
+    else:
+        records = _srv_mod.list_devices(serial=serial, all_devices=all_devices)
+    if effective_serial:
+        records = [record for record in records if getattr(record, "serial", None) == effective_serial]
+    devices = [record.to_dict() for record in records]
     payload: dict[str, Any] = {
         "ok": True,
         "outcome": "allowed",
         "count": len(devices),
         "devices": devices,
+        "serial_filter": effective_serial,
+        "scope": "single" if effective_serial else "all",
     }
     if include_doctor:
         toolchain = _srv_mod.inspect_toolchain()
@@ -54,7 +74,11 @@ def catdroid_devices(include_doctor: bool = False) -> dict[str, Any]:
         "action='install_apk' installs an existing local APK file at apk_path. action='despawn' "
         "uninstalls the probe and cleans up forwards/local state. action='ui_confirm' auto-taps "
         "visible install/permission dialogs on the device. action='ui_dump'|'ui_tap'|'ui_wait'|"
-        "'ui_swipe'|'ui_key'|'ui_text' inspect or drive arbitrary on-screen UI (pickers, SAF dialogs)."
+        "'ui_swipe'|'ui_key'|'ui_text' inspect or drive arbitrary on-screen UI (pickers, SAF dialogs). "
+        "For action='spawn' the probe package defaults to dev.catdroid.agent.<alias> (derived from "
+        "alias; the 'default' alias keeps dev.catdroid.agent) unless pkg is given. "
+        "unlock_pin_file (a file path, or '-' for stdin) unlocks a PIN-locked screen before "
+        "spawn/install_apk; the PIN is never logged."
     ),
 )
 @_guard
@@ -62,7 +86,8 @@ def catdroid_spawn(
     action: str = "spawn",
     serial: str | None = None,
     alias: str = "default",
-    pkg: str = _DEFAULT_PKG,
+    pkg: str | None = None,
+    unlock_pin_file: str | None = None,
     target_sdk: int = 35,
     min_sdk: int = 29,
     permissions: list[str] | None = None,
@@ -118,9 +143,10 @@ def catdroid_spawn(
 
     op = (action or "").strip().lower()
     if op == "spawn":
+        resolved_pkg = pkg if pkg else _srv_mod.derive_package_for_alias(alias)
         resolved_perms = _srv_mod.resolve_permissions(permissions, perm_presets)
         spec = _srv_mod.ManifestSpec(
-            package_name=pkg,
+            package_name=resolved_pkg,
             min_sdk=min_sdk,
             target_sdk=target_sdk,
             debuggable=debuggable,
@@ -146,31 +172,35 @@ def catdroid_spawn(
             sink_write_permission=sink_write_permission,
         )
         session = _srv_mod.CatDroidSession(serial=serial, pkg=spec.package_name)
-        return session.spawn(
-            spec,
-            alias=alias,
-            fresh_key=fresh_key,
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant_permissions,
-            auto_confirm=auto_confirm,
-            reinstall_on_conflict=True if reinstall_on_conflict is None else reinstall_on_conflict,
-            install_timeout=install_timeout,
-        )
+        spawn_kwargs: dict[str, Any] = {
+            "alias": alias,
+            "fresh_key": fresh_key,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant_permissions,
+            "auto_confirm": auto_confirm,
+            "reinstall_on_conflict": True if reinstall_on_conflict is None else reinstall_on_conflict,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            spawn_kwargs["unlock_pin_file"] = unlock_pin_file
+        return session.spawn(spec, **spawn_kwargs)
 
     if op == "install_apk":
         if not apk_path:
             raise ValueError("apk_path is required when action='install_apk'")
         explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
         session = _srv_mod.CatDroidSession(serial=serial)
-        return session.install_apk(
-            apk_path,
-            package_name=explicit_pkg,
-            bypass_low_target_sdk=bypass_low_target_sdk,
-            grant_permissions=grant_permissions,
-            reinstall_on_conflict=bool(reinstall_on_conflict) if reinstall_on_conflict is not None else False,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
-        )
+        install_kwargs: dict[str, Any] = {
+            "package_name": explicit_pkg,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant_permissions,
+            "reinstall_on_conflict": bool(reinstall_on_conflict) if reinstall_on_conflict is not None else False,
+            "auto_confirm": auto_confirm,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            install_kwargs["unlock_pin_file"] = unlock_pin_file
+        return session.install_apk(apk_path, **install_kwargs)
 
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.

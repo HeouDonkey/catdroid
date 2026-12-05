@@ -273,6 +273,8 @@ class _PermMixin:
         morphed = False
         added_to_manifest: list[str] = []
         spawn_install: dict[str, Any] | None = None
+        before_declared: set[str] = set()
+        morph_spec: ManifestSpec | None = None
 
         if not self.adb.is_package_installed(self.pkg):
             if not auto_morph:
@@ -292,11 +294,13 @@ class _PermMixin:
                 install_timeout=install_timeout,
             )
             morphed = True
+            morph_spec = spec
             added_to_manifest = list(target_perms)
             spawn_install = spawn_res.get("install")
             live = self._read_live_perm_state()
         else:
             live = self._read_live_perm_state()
+            before_declared = set(live["declared"])
             declared_set = set(live["declared"])
             missing_in_manifest = [p for p in target_perms if p not in declared_set]
             if missing_in_manifest:
@@ -317,6 +321,7 @@ class _PermMixin:
                     install_timeout=install_timeout,
                 )
                 morphed = True
+                morph_spec = spec
                 added_to_manifest = missing_in_manifest
                 spawn_install = spawn_res.get("install")
                 live = self._read_live_perm_state()
@@ -327,6 +332,14 @@ class _PermMixin:
             auto_confirm=auto_confirm,
         )
         final_live = self._read_live_perm_state()
+        expected_declared = (
+            before_declared | set(morph_spec.permissions)
+            if (morphed and morph_spec is not None)
+            else before_declared
+        )
+        # Android may synthesize extra requested permissions at install time (e.g. targets below
+        # API 30 implicitly gain ACCESS_LOCAL_NETWORK); surface them instead of hiding the drift.
+        auto_added_permissions = [p for p in final_live["declared"] if p not in expected_declared]
         return {
             "ok": True,
             "outcome": "allowed" if not actions["failed"] else "denied",
@@ -340,6 +353,7 @@ class _PermMixin:
                 "target_permissions": target_perms,
                 "morphed": morphed,
                 "added_to_manifest": added_to_manifest,
+                "auto_added_permissions": auto_added_permissions,
                 "actions": actions,
                 **({"install": spawn_install} if spawn_install is not None else {}),
                 "declared": final_live["declared"],
@@ -519,6 +533,7 @@ class _PermMixin:
 
         morphed = False
         spawn_install: dict[str, Any] | None = None
+        before_declared: set[str] = set()
         revoke_actions: dict[str, Any] = {
             "revoked": [],
             "appops_denied": [],
@@ -552,6 +567,7 @@ class _PermMixin:
             live = self._read_live_perm_state()
         else:
             live = self._read_live_perm_state()
+            before_declared = set(live["declared"])
             declared_set = set(live["declared"])
             need_morph = any(p not in declared_set for p in desired)
 
@@ -609,6 +625,10 @@ class _PermMixin:
             )
             live = self._read_live_perm_state()
 
+        # Android may synthesize extra requested permissions at install time (e.g. targets below
+        # API 30 implicitly gain ACCESS_LOCAL_NETWORK); surface them instead of hiding the drift.
+        expected_declared = set(desired) if morphed else before_declared
+        auto_added_permissions = [p for p in live["declared"] if p not in expected_declared]
         return {
             "ok": True,
             "outcome": "allowed" if not (revoke_actions["failed"] or grant_actions["failed"]) else "denied",
@@ -621,6 +641,7 @@ class _PermMixin:
             "data": {
                 "desired": desired,
                 "morphed": morphed,
+                "auto_added_permissions": auto_added_permissions,
                 "revoke_actions": revoke_actions,
                 "grant_actions": grant_actions,
                 **({"install": spawn_install} if spawn_install is not None else {}),

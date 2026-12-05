@@ -24,8 +24,8 @@ def _emit_result(result: dict[str, Any], *, json_out: bool, success: bool) -> No
         status = data.get("status", "passed")
         steps = data.get("steps_planned", len(data.get("steps") or []))
         console.print(f"[green]{status}[/green]  steps={steps}")
-        if result.get("video"):
-            console.print_json(data=result["video"])
+        if data.get("video"):
+            console.print_json(data=data["video"])
     else:
         err = result.get("error") or {}
         console.print(
@@ -43,10 +43,12 @@ def demo_validate(
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
 ) -> None:
     """Validate a demo scenario offline (no device access)."""
+    from catdroid.cli.main import _ctx_opts
     from catdroid.demo.runner import validate_demo_scenario
 
+    opts = _ctx_opts(ctx, json_out=json_out)
     result = validate_demo_scenario(scenario, var_overrides=list(var))
-    _emit_result(result, json_out=json_out, success=bool(result["ok"]))
+    _emit_result(result, json_out=opts["json"], success=bool(result["ok"]))
 
 
 @demo_app.command("run")
@@ -60,11 +62,16 @@ def demo_run(
     dry_run: bool = typer.Option(False, "--dry-run", help="Resolve and plan the scenario without touching a device"),
     no_record: bool = typer.Option(False, "--no-record", help="Skip screen recording (still run steps + evidence)"),
     max_size_mb: int = typer.Option(18, "--max-size-mb", help="Maximum acceptable recorded MP4 size in MiB"),
-    unlock_pin_file: Path | None = typer.Option(None, "--unlock-pin-file", help="Optional PIN file for unlocking a secure lockscreen"),
+    unlock_pin_file: str | None = typer.Option(
+        None,
+        "--unlock-pin-file",
+        help="Optional PIN file ('-' = stdin) for unlocking a secure lockscreen",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
 ) -> None:
     """Execute a demo scenario on a device and record screen video + evidence."""
     from catdroid.adb import AdbClient, AdbError
+    from catdroid.cli.main import _ctx_opts
     from catdroid.demo.runner import (
         _resolve_and_validate,
         _resolve_output_dir,
@@ -72,12 +79,16 @@ def demo_run(
     )
     from catdroid.protocol import format_tool_error
 
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out)
+    target_serial = opts["serial"]
+    as_json = bool(opts["json"])
+
     try:
         resolved, variables, unresolved, errors = _resolve_and_validate(scenario, list(var))
     except ValueError as exc:
         _emit_result(
             {"ok": False, "outcome": "denied", "data": {"status": "invalid_scenario", "errors": [str(exc)]}, "error": {"code": "ERR_INVALID_SCENARIO", "message": str(exc)}},
-            json_out=json_out,
+            json_out=as_json,
             success=False,
         )
         return
@@ -103,7 +114,7 @@ def demo_run(
                     ),
                 },
             },
-            json_out=json_out,
+            json_out=as_json,
             success=False,
         )
         return
@@ -119,12 +130,12 @@ def demo_run(
             {
                 "ok": True,
                 "outcome": "allowed",
-                "serial": serial,
+                "serial": target_serial,
                 "duration_ms": 0,
                 "data": {
                     "passed": True,
                     "status": "dry_run",
-                    "serial": serial,
+                    "serial": target_serial,
                     "output_dir": str(out_dir),
                     "steps_planned": len(plan),
                     "plan": plan,
@@ -132,25 +143,26 @@ def demo_run(
                 },
                 "error": None,
             },
-            json_out=json_out,
+            json_out=as_json,
             success=True,
         )
         return
 
     try:
-        adb = AdbClient(serial=serial)
+        adb = AdbClient(serial=target_serial)
     except AdbError as exc:
-        _emit_result(format_tool_error(exc), json_out=json_out, success=False)
+        _emit_result(format_tool_error(exc), json_out=as_json, success=False)
         return
 
     result = run_demo_scenario(
         adb,
-        resolved,
+        scenario,
         output_dir=out_dir,
         video_path=str(video) if video else None,
+        var_overrides=list(var),
         no_record=no_record,
         max_size_mb=max_size_mb,
-        unlock_pin_file=str(unlock_pin_file) if unlock_pin_file else None,
+        unlock_pin_file=unlock_pin_file,
     )
     success = bool((result.get("data") or {}).get("passed"))
-    _emit_result(result, json_out=json_out, success=success)
+    _emit_result(result, json_out=as_json, success=success)

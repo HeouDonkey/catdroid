@@ -764,3 +764,100 @@ def test_mcp_campaign_demo_requires_scenario(monkeypatch: pytest.MonkeyPatch) ->
     res2 = tc.catdroid_campaign(action="demo_run")
     assert res2["ok"] is False
     assert "requires scenario" in res2["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Cross-stream unlock integration & global CLI flag inheritance
+# ---------------------------------------------------------------------------
+
+
+def test_demo_runner_unlocks_lockscreen_with_pin_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+    monkeypatch.setattr("catdroid.demo.recorder.subprocess.run", _make_fake_run({"png_bytes": PNG_SIG + b"\x00" * 32}))
+    pin_file = tmp_path / "pin.txt"
+    pin_file.write_text("4321\n", encoding="utf-8")
+
+    adb = FakeAdb()
+    unlock_calls: list[Any] = []
+    locked = {"val": True}
+    adb.is_screen_locked = lambda: locked["val"]  # type: ignore[method-assign]
+
+    def fake_unlock(path: Any) -> dict[str, Any]:
+        unlock_calls.append(Path(path))
+        locked["val"] = False
+        return {"attempted": True, "unlocked": True, "still_locked": False}
+
+    adb.unlock_device = fake_unlock  # type: ignore[attr-defined]
+    out_dir = tmp_path / "demo-out"
+    result = run_demo_scenario(
+        adb,
+        ACCEPTANCE_SCENARIO,
+        output_dir=out_dir,
+        no_record=True,
+        unlock_pin_file=pin_file,
+    )
+    assert result["ok"] is True
+    assert result["data"]["passed"] is True
+    assert unlock_calls == [pin_file]
+
+
+def test_cli_demo_run_global_flags_and_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from catdroid.cli.main import app as cli_app
+
+    path = _write_scenario(tmp_path, ACCEPTANCE_SCENARIO)
+    r_dry = _cli().invoke(
+        cli_app,
+        [
+            "--json",
+            "-s",
+            "GLOB_SER",
+            "demo",
+            "run",
+            "--scenario",
+            str(path),
+            "--var",
+            "download_id=999",
+            "--dry-run",
+        ],
+    )
+    assert r_dry.exit_code == 0, r_dry.output
+    dry_data = json.loads(r_dry.output)
+    assert dry_data["serial"] == "GLOB_SER"
+    assert dry_data["data"]["variables"]["download_id"] == "999"
+
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+    monkeypatch.setattr("catdroid.demo.recorder.subprocess.run", _make_fake_run({"png_bytes": PNG_SIG + b"\x00" * 32}))
+
+    class _FakeCliAdb(FakeAdb):
+        def __init__(self, serial: str | None = None, **kw: Any) -> None:
+            super().__init__()
+            self.serial = serial or "DEFAULT"
+
+    monkeypatch.setattr("catdroid.adb.AdbClient", _FakeCliAdb)
+    out_dir = tmp_path / "cli-out"
+    r_run = _cli().invoke(
+        cli_app,
+        [
+            "--json",
+            "-s",
+            "GLOB_SER",
+            "demo",
+            "run",
+            "--scenario",
+            str(path),
+            "--output-dir",
+            str(out_dir),
+            "--var",
+            "download_id=777",
+            "--no-record",
+        ],
+    )
+    assert r_run.exit_code == 0, r_run.output
+    run_data = json.loads(r_run.output)
+    assert run_data["serial"] == "GLOB_SER"
+    assert run_data["data"]["variables"]["download_id"] == "777"
+

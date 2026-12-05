@@ -418,6 +418,49 @@ def _meta_data(elem: ParsedElement) -> dict[str, Any]:
     return out
 
 
+_PATH_PERMISSION_MATCH_ATTRS: tuple[tuple[str, str], ...] = (
+    ("path", "path"),
+    ("pathPrefix", "path_prefix"),
+    ("pathPattern", "path_pattern"),
+    ("pathSuffix", "path_suffix"),
+    ("pathAdvancedPattern", "path_advanced_pattern"),
+)
+_GRANT_URI_PATTERN_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("path", ""),
+    ("pathPrefix", "prefix:"),
+    ("pathPattern", "pattern:"),
+    ("pathSuffix", "suffix:"),
+    ("pathAdvancedPattern", "advanced:"),
+)
+
+
+def _parse_path_permission(pp: ParsedElement) -> dict[str, Any]:
+    """Decode one ``<path-permission>`` into snake_case keys with ``match_type``/``pattern``."""
+    out: dict[str, Any] = {key: None for _, key in _PATH_PERMISSION_MATCH_ATTRS}
+    match_type: str | None = None
+    pattern: str | None = None
+    for attr, key in _PATH_PERMISSION_MATCH_ATTRS:
+        val = pp.get(attr)
+        if val is not None:
+            out[key] = str(val)
+            if match_type is None:
+                match_type = key
+                pattern = str(val)
+    permission = pp.get("permission")
+    read_permission = pp.get("readPermission") or permission
+    write_permission = pp.get("writePermission") or permission
+    out.update(
+        {
+            "match_type": match_type,
+            "pattern": pattern,
+            "permission": None if permission is None else str(permission),
+            "read_permission": None if read_permission is None else str(read_permission),
+            "write_permission": None if write_permission is None else str(write_permission),
+        }
+    )
+    return out
+
+
 def _component(elem: ParsedElement, kind: str) -> dict[str, Any]:
     filters = _intent_filters(elem)
     explicit = elem.get("exported")
@@ -456,16 +499,14 @@ def _component(elem: ParsedElement, kind: str) -> dict[str, Any]:
         comp["read_permission"] = elem.get("readPermission")
         comp["write_permission"] = elem.get("writePermission")
         comp["grant_uri_permissions"] = _to_bool(elem.get("grantUriPermissions"), False)
-        patterns = elem.find_all("grant-uri-permission")
-        comp["grant_uri_permission_patterns"] = [str(p.get("path")) for p in patterns if p.get("path")]
-        comp["path_permissions"] = [
-            {
-                "path": pp.get("path"),
-                "read_permission": pp.get("readPermission"),
-                "write_permission": pp.get("writePermission"),
-            }
-            for pp in elem.find_all("path-permission")
-        ]
+        grant_patterns: list[str] = []
+        for gu in elem.find_all("grant-uri-permission"):
+            for attr, prefix in _GRANT_URI_PATTERN_PREFIXES:
+                val = gu.get(attr)
+                if val is not None:
+                    grant_patterns.append(f"{prefix}{val}")
+        comp["grant_uri_permission_patterns"] = grant_patterns
+        comp["path_permissions"] = [_parse_path_permission(pp) for pp in elem.find_all("path-permission")]
         comp["init_order"] = _to_int(elem.get("initOrder"))
         comp["syncable"] = _to_bool(elem.get("syncable"), False)
     return comp
