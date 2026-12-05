@@ -13,6 +13,8 @@ from catdroid.demo.scenario import (
     ALLOWED_OPS,
     SELECTOR_KEYS,
     apply_scenario_variables,
+    default_demo_template,
+    get_demo_schema,
     load_scenario_file,
     validate_scenario,
 )
@@ -26,7 +28,9 @@ __all__ = [
     "apply_scenario_variables",
     "capture_screenshot",
     "compute_video_size",
+    "default_demo_template",
     "ffprobe_video",
+    "get_demo_schema",
     "load_scenario_file",
     "png_mostly_black",
     "run_demo_scenario",

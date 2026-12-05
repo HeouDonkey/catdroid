@@ -8,7 +8,10 @@ from typing import Any
 import typer
 
 demo_app = typer.Typer(
-    help="ADB screen recording and declarative JSON UI demo automation."
+    help=(
+        "ADB screen recording and declarative JSON UI demo automation. "
+        "See `catdroid demo schema`, `catdroid demo init`, and examples/demo_scenario.json."
+    )
 )
 
 
@@ -23,7 +26,13 @@ def _emit_result(result: dict[str, Any], *, json_out: bool, success: bool) -> No
     if success:
         status = data.get("status", "passed")
         steps = data.get("steps_planned", len(data.get("steps") or []))
-        console.print(f"[green]{status}[/green]  steps={steps}")
+        warnings = data.get("warnings") or []
+        if status == "passed_with_warnings" or warnings:
+            console.print(f"[yellow]{status}[/yellow]  steps={steps}  warnings={len(warnings)}")
+            for warn in warnings:
+                console.print(f"  [yellow]![/yellow] {warn}")
+        else:
+            console.print(f"[green]{status}[/green]  steps={steps}")
         if data.get("video"):
             console.print_json(data=data["video"])
     else:
@@ -33,6 +42,97 @@ def _emit_result(result: dict[str, Any], *, json_out: bool, success: bool) -> No
             f"{err.get('message', result)}"
         )
     raise typer.Exit(code=0 if success else 1)
+
+
+@demo_app.command("schema")
+def demo_schema(
+    ctx: typer.Context,
+    json_out: bool = typer.Option(False, "--json", help="Emit full machine-readable JSON schema"),
+) -> None:
+    """Print supported demo scenario ops, selectors, and top-level options (offline)."""
+    from catdroid.cli.main import _ctx_opts, _emit_json, console
+    from catdroid.demo.scenario import get_demo_schema
+
+    opts = _ctx_opts(ctx, json_out=json_out)
+    schema = get_demo_schema()
+    if opts["json"]:
+        _emit_json({"ok": True, "outcome": "allowed", "data": schema, "error": None})
+        return
+
+    console.print("[bold]Top-level options:[/bold]")
+    for key, spec in schema["top_level"].items():
+        if spec.get("required"):
+            req = "required"
+        elif "default" in spec:
+            req = f"default={spec.get('default')!r}"
+        else:
+            req = "optional"
+        console.print(f"  {key} ({req}): {spec.get('description', '')}")
+    console.print("\n[bold]Selector fields:[/bold] " + ", ".join(schema["selectors"]["keys"]))
+    console.print("\n[bold]Step ops:[/bold]")
+    for op_name, spec in schema["ops"].items():
+        req_str = ", ".join(spec.get("required") or []) or "-"
+        opt_str = ", ".join((spec.get("optional") or {}).keys()) or "-"
+        console.print(f"  {op_name}: {spec.get('description', '')}")
+        console.print(f"    required: {req_str}")
+        console.print(f"    optional: {opt_str}")
+    console.print("\nTip: pass [cyan]--json[/cyan] for the full schema with defaults and examples.")
+
+
+@demo_app.command("init")
+def demo_init(
+    ctx: typer.Context,
+    out: Path | None = typer.Option(
+        None, "-o", "--out", help="Write starter scenario JSON to this file (default: stdout)"
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite --out if it already exists"),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON envelope"),
+) -> None:
+    """Emit a starter demo scenario JSON skeleton (to stdout or --out)."""
+    import json
+
+    from catdroid.cli.main import _ctx_opts, _emit_json, console
+    from catdroid.demo.scenario import default_demo_template
+
+    opts = _ctx_opts(ctx, json_out=json_out)
+    as_json = bool(opts["json"])
+    template = default_demo_template()
+
+    if out is not None:
+        if out.exists() and not force:
+            payload = {
+                "ok": False,
+                "outcome": "denied",
+                "data": {"path": str(out)},
+                "error": {
+                    "code": "ERR_FILE_EXISTS",
+                    "message": f"File already exists: {out} (pass --force to overwrite)",
+                },
+            }
+            if as_json:
+                _emit_json(payload)
+            else:
+                console.print(f"[red]Error[/red] (ERR_FILE_EXISTS): {payload['error']['message']}")
+            raise typer.Exit(code=1)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if as_json:
+            _emit_json(
+                {
+                    "ok": True,
+                    "outcome": "allowed",
+                    "data": {"path": str(out), "steps": len(template["steps"]), "scenario": template},
+                    "error": None,
+                }
+            )
+        else:
+            console.print(f"Wrote starter demo scenario to {out} ({len(template['steps'])} steps)")
+        return
+
+    if as_json:
+        _emit_json({"ok": True, "outcome": "allowed", "data": {"scenario": template}, "error": None})
+    else:
+        typer.echo(json.dumps(template, indent=2, ensure_ascii=False))
 
 
 @demo_app.command("validate")
@@ -67,9 +167,17 @@ def demo_run(
         "--unlock-pin-file",
         help="Optional PIN file ('-' = stdin) for unlocking a secure lockscreen",
     ),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Fail on launcher fallbacks, missing permission entries, black screens, or other step warnings",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output"),
 ) -> None:
-    """Execute a demo scenario on a device and record screen video + evidence."""
+    """Execute a demo scenario on a device and record screen video + evidence.
+
+    Run `catdroid demo schema` or `catdroid demo init` (or see examples/demo_scenario.json) for scenario syntax.
+    """
     from catdroid.adb import AdbClient, AdbError
     from catdroid.cli.main import _ctx_opts
     from catdroid.demo.runner import (
@@ -135,6 +243,7 @@ def demo_run(
                 "data": {
                     "passed": True,
                     "status": "dry_run",
+                    "strict": bool(strict or resolved.get("strict", False)),
                     "serial": target_serial,
                     "output_dir": str(out_dir),
                     "steps_planned": len(plan),
@@ -163,6 +272,7 @@ def demo_run(
         no_record=no_record,
         max_size_mb=max_size_mb,
         unlock_pin_file=unlock_pin_file,
+        strict=strict,
     )
     success = bool((result.get("data") or {}).get("passed"))
     _emit_result(result, json_out=as_json, success=success)

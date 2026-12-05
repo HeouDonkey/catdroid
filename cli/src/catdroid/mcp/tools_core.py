@@ -71,7 +71,8 @@ def catdroid_devices(
         "APK Signature v2), installs it (with optional UI auto-confirm and runtime grants), and "
         "verifies wakeup ping. queries_packages/queries_actions/queries_authorities only expand "
         "Android 11+ <queries> package visibility and NEVER grant access permissions. "
-        "action='install_apk' installs an existing local APK file at apk_path. action='despawn' "
+        "action='install_apk' installs an existing local APK file at apk_path. action='uninstall_apk' "
+        "uninstalls an arbitrary package specified by pkg. action='despawn' "
         "uninstalls the probe and cleans up forwards/local state. action='ui_confirm' auto-taps "
         "visible install/permission dialogs on the device. action='ui_dump'|'ui_tap'|'ui_wait'|"
         "'ui_swipe'|'ui_key'|'ui_text' inspect or drive arbitrary on-screen UI (pickers, SAF dialogs). "
@@ -202,6 +203,13 @@ def catdroid_spawn(
             install_kwargs["unlock_pin_file"] = unlock_pin_file
         return session.install_apk(apk_path, **install_kwargs)
 
+    if op == "uninstall_apk":
+        target_pkg = (pkg or "").strip()
+        if not target_pkg:
+            raise ValueError("pkg is required when action='uninstall_apk'")
+        session = _srv_mod.CatDroidSession(serial=serial)
+        return session.uninstall_apk(target_pkg)
+
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.
         explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
@@ -272,7 +280,7 @@ def catdroid_spawn(
         return session.ui_text(text)
 
     raise ValueError(
-        "catdroid_spawn action must be 'spawn', 'install_apk', 'despawn', "
+        "catdroid_spawn action must be 'spawn', 'install_apk', 'uninstall_apk', 'despawn', "
         "'ui_confirm', 'ui_dump', 'ui_tap', 'ui_wait', 'ui_swipe', 'ui_key', or 'ui_text'"
     )
 

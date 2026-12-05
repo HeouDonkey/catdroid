@@ -73,6 +73,8 @@ Optional shell completion: `catdroid --install-completion`.
 
 ## Quick start
 
+> In an installed environment use `catdroid ...`; in a repo dev checkout run `uv run --project cli catdroid ...` (or `cd cli && uv run catdroid ...`).
+
 ```bash
 export CATDROID_SERIAL=<serial>        # scopes devices/doctor & commands before probing any other device
 
@@ -81,12 +83,15 @@ catdroid doctor --json                 # adb/javac/d8/android.jar/agent DEX (res
 catdroid spawn --alias hunt1 --json    # derives dev.catdroid.agent.hunt1, signs v2, installs, pings
 catdroid spawn --alias hunt2 --perm-preset network,contacts --grant --json  # add --unlock-pin-file <path|-> if locked
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
+catdroid uninstall com.example.poc --json # symmetric standalone package uninstall (also --user <id>)
 catdroid ui confirm --kind auto --json # hands-free confirm for install/perm popups
 catdroid ui dump --clickable-only --json # inspect foreground UI hierarchy (pickers/SAF)
 catdroid ui tap --text Allow --wait 5 --json # selector-based tap (also swipe/key/text)
 catdroid ui screenshot screen.png --json # capture PNG screenshot via ADB screencap
+catdroid demo schema --json            # inspect all declarative demo ops, selectors, and defaults (offline)
+catdroid demo init --out demo.json --json # generate a starter demo scenario template
 catdroid demo validate --scenario demo.json --json # offline declarative scenario check
-catdroid demo run --scenario demo.json --output-dir ./demo-out --json # ADB MP4 recording + UI automation
+catdroid demo run --scenario demo.json --output-dir ./demo-out --strict --json # ADB MP4 + UI automation (--strict fails on fallbacks/warnings)
 catdroid perm presets --json           # list 15 built-in composable presets + AppOps
 catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --alias hunt1 --json # also reports OS auto_added_permissions
 catdroid perm request READ_CONTACTS --alias hunt1 --json
@@ -194,12 +199,12 @@ catdroid mcp     # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Tools: `catdroid_devices` (honors `CATDROID_SERIAL`, optional `serial` / `all_devices`), `catdroid_spawn` (`spawn` / `install_apk` / `despawn` / `ui_confirm` / UI actions, plus `unlock_pin_file`),
+Tools: `catdroid_devices` (honors `CATDROID_SERIAL`, optional `serial` / `all_devices`), `catdroid_spawn` (`spawn` / `install_apk` / `uninstall_apk` / `despawn` / `ui_confirm` / UI actions, plus `unlock_pin_file`),
 `catdroid_perm` (`presets` / `status` / `grant` / `revoke` / `set` / `request`),
 `catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
 `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
 `catdroid_dex_run`, and `catdroid_campaign` (`sweep` / `diff` / `deeplinks` /
-`provider_audit` / `batch` / `report` / `demo_validate` / `demo_run`). `batch` runs 1–25 ops sequentially over the
+`provider_audit` / `batch` / `report` / `demo_schema` / `demo_validate` / `demo_run`). `batch` runs 1–25 ops sequentially over the
 keep-alive connection with optional `stop_on_error`. Three read-only resources are also
 exposed for cheap orientation: `catdroid://devices`, `catdroid://presets`, and
 `catdroid://probes`. Errors come back as JSON (`ok: false`), never as protocol failures;
@@ -232,7 +237,7 @@ primitives plus `parcelable:clip_data`, `parcelable:pending_intent`, and `parcel
 - [`docs/SPEC.md`](docs/SPEC.md) — architecture, security model, protocol, roadmap.
 - [`skills/catdroid/SKILL.md`](skills/catdroid/SKILL.md) — agent hunting playbook: loop, outcome
   semantics, typed Parcel shorthand, DEX templates.
-- [`examples/`](examples) — DEX snippets and SDK quickstart.
+- [`examples/`](examples) — DEX snippets, SDK quickstart, and declarative [`demo_scenario.json`](examples/demo_scenario.json).
 - [`SECURITY.md`](SECURITY.md) — authorized testing scope, reproducible agent DEX verification, and vulnerability disclosure.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, invariants, and PR checklist.
 - [`CHANGELOG.md`](CHANGELOG.md) — release history.

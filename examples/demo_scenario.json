@@ -1,0 +1,61 @@
+{
+  "name": "Example CatDroid ADB Demo Scenario",
+  "defaults": {
+    "poc_package": "com.example.poc",
+    "input_value": "demo-payload",
+    "expected_text": "Success"
+  },
+  "show_touches": true,
+  "strict": false,
+  "steps": [
+    {
+      "op": "show_app_permissions",
+      "package": "{{poc_package}}",
+      "allowed_permissions": [
+        "android.permission.INTERNET"
+      ],
+      "allow_os_auto_added": true,
+      "capture": "01_permissions",
+      "info_dwell_s": 0.8,
+      "perm_dwell_s": 1.2
+    },
+    {
+      "op": "launch_from_app_info",
+      "package": "{{poc_package}}",
+      "back_from_permissions": true,
+      "dwell_s": 0.8
+    },
+    {
+      "op": "input",
+      "selector": {
+        "desc": "target_input"
+      },
+      "text": "{{input_value}}",
+      "clear": true,
+      "hide_keyboard": true,
+      "dwell_s": 0.3
+    },
+    {
+      "op": "tap",
+      "desc": "trigger_button",
+      "wait_timeout_s": 5.0,
+      "dwell_s": 0.5
+    },
+    {
+      "op": "wait_text",
+      "text_contains": "{{expected_text}}",
+      "timeout_s": 8.0,
+      "dwell_s": 0.8
+    },
+    {
+      "op": "swipe",
+      "direction": "up",
+      "distance_ratio": 0.4,
+      "dwell_s": 0.5
+    },
+    {
+      "op": "capture_evidence",
+      "name": "02_impact"
+    }
+  ]
+}

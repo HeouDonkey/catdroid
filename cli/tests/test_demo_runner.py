@@ -14,17 +14,23 @@ import pytest
 from typer.testing import CliRunner
 
 from catdroid.demo import (
+    ALLOWED_OPS,
     ScreenRecorder,
     ShowTouchesScope,
     apply_scenario_variables,
     compute_video_size,
+    default_demo_template,
     ffprobe_video,
+    get_demo_schema,
     load_scenario_file,
     png_mostly_black,
     run_demo_scenario,
+    validate_demo_scenario,
     validate_scenario,
 )
 from catdroid.demo.runner import DemoRunner
+from catdroid.spawn import ManifestSpec
+from catdroid.spawn.axml import compile_manifest
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -860,4 +866,374 @@ def test_cli_demo_run_global_flags_and_variables(
     run_data = json.loads(r_run.output)
     assert run_data["serial"] == "GLOB_SER"
     assert run_data["data"]["variables"]["download_id"] == "777"
+
+
+# ---------------------------------------------------------------------------
+# 9. Round-2 polish: F7, B7, F9, D3
+# ---------------------------------------------------------------------------
+
+
+def _setup_fake_recording(monkeypatch: pytest.MonkeyPatch, state: dict[str, Any]) -> None:
+    monkeypatch.setattr("catdroid.demo.recorder.subprocess.run", _make_fake_run(state))
+
+    def fake_popen(cmd: Any, **kw: Any) -> _StubProc:
+        proc = _StubProc()
+        proc.poll = lambda: None  # type: ignore[attr-defined]
+        proc.stdout = _FakeStdout("77\n")  # type: ignore[attr-defined]
+        return proc
+
+    monkeypatch.setattr("catdroid.demo.recorder.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "catdroid.demo.recorder.select.select",
+        lambda r, w, x, timeout=None: (list(r), [], []),
+    )
+    monkeypatch.setattr("catdroid.demo.recorder.shutil.which", lambda name: None)
+    monkeypatch.setattr("catdroid.demo.recorder.time.sleep", lambda *a, **k: None)
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+
+
+def test_f7_show_app_permissions_distinguishes_manifest_vs_os_auto_added(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "catdroid.demo.recorder.subprocess.run",
+        _make_fake_run({"png_bytes": _make_png(4, 4, (240, 240, 240))}),
+    )
+
+    class _ManifestAdb(FakeAdb):
+        def __init__(self, axml_bytes: bytes | None) -> None:
+            super().__init__()
+            self._axml_bytes = axml_bytes
+
+        def pull_package_manifest_axml(self, pkg: str) -> bytes:
+            if self._axml_bytes is None:
+                raise RuntimeError("no apk")
+            return self._axml_bytes
+
+    only_internet_axml = compile_manifest(
+        ManifestSpec(
+            package_name="com.aerondight.headerattack",
+            permissions=["android.permission.INTERNET"],
+        )
+    )
+    with_contacts_axml = compile_manifest(
+        ManifestSpec(
+            package_name="com.aerondight.headerattack",
+            permissions=["android.permission.INTERNET", "android.permission.READ_CONTACTS"],
+        )
+    )
+
+    # 1. OS auto-added permission rejected when allow_os_auto_added=False (default)
+    strict_step = {
+        "steps": [
+            {
+                "op": "show_app_permissions",
+                "package": "com.aerondight.headerattack",
+                "allowed_permissions": ["android.permission.INTERNET"],
+                "info_dwell_s": 0.0,
+                "perm_dwell_s": 0.0,
+                "check_black_screen": False,
+            }
+        ]
+    }
+    res_fail = run_demo_scenario(
+        _ManifestAdb(only_internet_axml),
+        strict_step,
+        output_dir=tmp_path / "out1",
+        no_record=True,
+    )
+    assert res_fail["outcome"] == "denied"
+    det_fail = res_fail["data"]["steps"][0]["details"]
+    assert det_fail["manifest_permissions"] == ["android.permission.INTERNET"]
+    assert det_fail["os_auto_added_permissions"] == ["android.permission.ACCESS_LOCAL_NETWORK"]
+    assert det_fail["unexpected_manifest_permissions"] == []
+    assert det_fail["unexpected_os_auto_added_permissions"] == ["android.permission.ACCESS_LOCAL_NETWORK"]
+    assert "allow_os_auto_added" in det_fail["reason"]
+
+    # 2. allow_os_auto_added=True exempts ACCESS_LOCAL_NETWORK when APK manifest lacks it
+    exempt_step = {
+        "steps": [
+            {
+                "op": "show_app_permissions",
+                "package": "com.aerondight.headerattack",
+                "allowed_permissions": ["android.permission.INTERNET"],
+                "allow_os_auto_added": True,
+                "info_dwell_s": 0.0,
+                "perm_dwell_s": 0.0,
+                "check_black_screen": False,
+            }
+        ]
+    }
+    res_pass = run_demo_scenario(
+        _ManifestAdb(only_internet_axml),
+        exempt_step,
+        output_dir=tmp_path / "out2",
+        no_record=True,
+    )
+    assert res_pass["ok"] is True
+    assert res_pass["data"]["passed"] is True
+    assert res_pass["data"]["status"] == "passed"
+    det_pass = res_pass["data"]["steps"][0]["details"]
+    assert det_pass["exempted_os_auto_added_permissions"] == ["android.permission.ACCESS_LOCAL_NETWORK"]
+    assert "allow_os_auto_added" in det_pass["note"]
+
+    # 3. Extra manifest-declared permission STILL fails even with allow_os_auto_added=True
+    res_manifest_fail = run_demo_scenario(
+        _ManifestAdb(with_contacts_axml),
+        exempt_step,
+        output_dir=tmp_path / "out3",
+        no_record=True,
+    )
+    assert res_manifest_fail["outcome"] == "denied"
+    det_mfail = res_manifest_fail["data"]["steps"][0]["details"]
+    assert det_mfail["unexpected_manifest_permissions"] == ["android.permission.READ_CONTACTS"]
+
+    # 4. Fail-closed when APK manifest cannot be pulled
+    res_unavail = run_demo_scenario(
+        _ManifestAdb(None),
+        exempt_step,
+        output_dir=tmp_path / "out4",
+        no_record=True,
+    )
+    assert res_unavail["outcome"] == "denied"
+    assert "APK manifest unavailable" in res_unavail["data"]["steps"][0]["details"]["reason"]
+
+    # 5. Scenario validation rejects non-bool allow_os_auto_added / strict
+    errs = validate_scenario(
+        {
+            "strict": "yes",
+            "steps": [
+                {
+                    "op": "show_app_permissions",
+                    "package": "com.example.poc",
+                    "allow_os_auto_added": "yes",
+                }
+            ],
+        }
+    )
+    assert any("strict must be a boolean" in e for e in errs)
+    assert any("allow_os_auto_added must be a boolean" in e for e in errs)
+
+
+def test_b7_warnings_passed_with_warnings_and_strict_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("catdroid.demo.runner.time.sleep", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "catdroid.demo.recorder.subprocess.run",
+        _make_fake_run({"png_bytes": _make_png(8, 8, (0, 0, 0))}),
+    )
+
+    xml_without_open_or_home = """<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy>
+  <node text="权限" class="android.widget.TextView" package="com.android.settings" bounds="[10,10][200,100]" clickable="true" />
+</hierarchy>"""
+
+    class _FallbackAdb(FakeAdb):
+        def dump_ui_hierarchy(self) -> str:
+            return xml_without_open_or_home
+
+    adb = _FallbackAdb()
+    app_info_scenario = {
+        "steps": [
+            {
+                "op": "launch_from_app_info",
+                "package": "com.aerondight.headerattack",
+                "back_from_permissions": False,
+                "dwell_s": 0.0,
+            }
+        ]
+    }
+    res_warn = run_demo_scenario(adb, app_info_scenario, output_dir=tmp_path / "w1", no_record=True)
+    assert res_warn["ok"] is True
+    assert res_warn["outcome"] == "allowed"
+    assert res_warn["data"]["passed"] is True
+    assert res_warn["data"]["status"] == "passed_with_warnings"
+    assert any("launcher_fallback" in w for w in res_warn["data"]["warnings"])
+
+    res_strict = run_demo_scenario(
+        adb,
+        app_info_scenario,
+        output_dir=tmp_path / "w2",
+        no_record=True,
+        strict=True,
+    )
+    assert res_strict["outcome"] == "denied"
+    assert res_strict["data"]["passed"] is False
+    assert res_strict["data"]["status"] == "failed"
+    assert "strict" in res_strict["data"]["errors"][0]
+
+    home_scenario = {
+        "strict": True,
+        "steps": [
+            {
+                "op": "launch_from_home",
+                "package": "com.aerondight.headerattack",
+                "app_label": "HeaderAttack",
+                "max_pages": 0,
+                "dwell_s": 0.0,
+            }
+        ],
+    }
+    res_home_strict = run_demo_scenario(adb, home_scenario, output_dir=tmp_path / "w3", no_record=True)
+    assert res_home_strict["outcome"] == "denied"
+    assert "strict" in res_home_strict["data"]["errors"][0]
+
+    # Black screen on show_app_permissions warns by default and fails in strict mode
+    perm_scenario = {
+        "steps": [
+            {
+                "op": "show_app_permissions",
+                "package": "com.aerondight.headerattack",
+                "info_dwell_s": 0.0,
+                "perm_dwell_s": 0.0,
+                "check_black_screen": True,
+                "capture": "01_black",
+            }
+        ]
+    }
+    res_black_warn = run_demo_scenario(adb, perm_scenario, output_dir=tmp_path / "w4", no_record=True)
+    assert res_black_warn["data"]["status"] == "passed_with_warnings"
+    assert any("FLAG_SECURE" in w for w in res_black_warn["data"]["warnings"])
+
+    res_black_strict = run_demo_scenario(
+        adb, perm_scenario, output_dir=tmp_path / "w5", no_record=True, strict=True
+    )
+    assert res_black_strict["data"]["status"] == "failed"
+    assert "strict" in res_black_strict["data"]["errors"][0]
+
+
+def test_b7_cli_and_mcp_forward_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from catdroid.cli.main import app as cli_app
+    from catdroid.mcp import tools_campaign as tc
+
+    path = _write_scenario(tmp_path, ACCEPTANCE_SCENARIO)
+    r_dry = _cli().invoke(
+        cli_app,
+        ["demo", "run", "--scenario", str(path), "--dry-run", "--strict", "--json"],
+    )
+    assert r_dry.exit_code == 0, r_dry.output
+    assert json.loads(r_dry.output)["data"]["strict"] is True
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeSess:
+        def demo_run(self, scenario: Any, **kw: Any) -> dict[str, Any]:
+            calls.append(kw)
+            return {"ok": True, "outcome": "allowed", "data": {"passed": True, "status": "passed"}}
+
+    monkeypatch.setattr("catdroid.mcp.server._session", lambda *a, **k: _FakeSess())
+    res = tc.catdroid_campaign(action="demo_run", scenario=str(path), strict=True)
+    assert res["ok"] is True
+    assert calls[0]["strict"] is True
+
+
+def test_f9_relative_paths_in_demo_trace_and_cwd_independent_black_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state: dict[str, Any] = {
+        "cmds": [],
+        "rm_cmds": [],
+        "show_touches_puts": [],
+        "orig_show_touches": "0",
+        "png_bytes": _make_png(8, 8, (0, 0, 0)),
+        "video_bytes": b"fake-mp4-content" * 100,
+    }
+    _setup_fake_recording(monkeypatch, state)
+
+    other_cwd = tmp_path / "unrelated_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    scenario = {
+        "steps": [
+            {
+                "op": "show_app_permissions",
+                "package": "com.aerondight.headerattack",
+                "info_dwell_s": 0.0,
+                "perm_dwell_s": 0.0,
+                "check_black_screen": True,
+                "capture": "01_perms",
+            },
+            {"op": "capture_evidence", "name": "02_impact"},
+        ]
+    }
+    out_dir = tmp_path / "demo-out"
+    result = run_demo_scenario(FakeAdb(), scenario, output_dir=out_dir)
+    assert result["ok"] is True
+    trace = json.loads((out_dir / "demo-trace.json").read_text(encoding="utf-8"))
+
+    # Paths inside output_dir are relative POSIX strings
+    cap0 = trace["steps"][0]["capture"]
+    assert cap0 == {"png": "01_perms.png", "xml": "01_perms.xml"}
+    assert trace["steps"][1]["details"] == {"png": "02_impact.png", "xml": "02_impact.xml"}
+    assert not trace["video"]["path"].startswith("/")
+    assert (out_dir / trace["video"]["path"]).is_file()
+
+    # Black check still succeeded even though CWD != output_dir and captured['png'] is relative
+    assert trace["steps"][0]["details"]["black_screen"] is True
+    assert trace["status"] == "passed_with_warnings"
+
+    # Explicit video_path outside output_dir retains its external path
+    outside_video = tmp_path / "external_videos" / "clip.mp4"
+    result_ext = run_demo_scenario(
+        FakeAdb(),
+        {"steps": [{"op": "capture_evidence", "name": "01_shot"}]},
+        output_dir=tmp_path / "demo-out-2",
+        video_path=outside_video,
+    )
+    assert result_ext["data"]["video"]["path"] == str(outside_video.resolve())
+
+
+def test_d3_schema_init_examples_and_mcp_demo_schema(tmp_path: Path) -> None:
+    from catdroid.cli.main import app as cli_app
+    from catdroid.mcp import tools_campaign as tc
+    from catdroid.mcp.server import mcp_server
+
+    schema = get_demo_schema()
+    assert set(schema["ops"].keys()) == set(ALLOWED_OPS)
+    assert validate_demo_scenario(default_demo_template())["ok"] is True
+
+    example_path = Path(__file__).resolve().parents[2] / "examples" / "demo_scenario.json"
+    assert example_path.is_file()
+    assert validate_demo_scenario(example_path)["ok"] is True
+
+    # CLI demo schema (JSON + human)
+    r_json = _cli().invoke(cli_app, ["demo", "schema", "--json"])
+    assert r_json.exit_code == 0, r_json.output
+    payload = json.loads(r_json.output)
+    assert payload["ok"] is True
+    assert set(payload["data"]["ops"].keys()) == set(ALLOWED_OPS)
+
+    r_text = _cli().invoke(cli_app, ["demo", "schema"])
+    assert r_text.exit_code == 0, r_text.output
+    assert "show_app_permissions" in r_text.output
+    assert "allow_os_auto_added" in r_text.output
+
+    # CLI demo init (stdout + --out + refusal without --force + --force overwrite)
+    r_init_stdout = _cli().invoke(cli_app, ["demo", "init"])
+    assert r_init_stdout.exit_code == 0, r_init_stdout.output
+    parsed_stdout = json.loads(r_init_stdout.output)
+    assert validate_demo_scenario(parsed_stdout)["ok"] is True
+
+    out_file = tmp_path / "starter.json"
+    r_init_out = _cli().invoke(cli_app, ["demo", "init", "--out", str(out_file), "--json"])
+    assert r_init_out.exit_code == 0, r_init_out.output
+    assert out_file.is_file()
+    assert validate_demo_scenario(out_file)["ok"] is True
+
+    r_exists = _cli().invoke(cli_app, ["demo", "init", "--out", str(out_file), "--json"])
+    assert r_exists.exit_code == 1
+    assert json.loads(r_exists.output)["error"]["code"] == "ERR_FILE_EXISTS"
+
+    r_force = _cli().invoke(cli_app, ["demo", "init", "--out", str(out_file), "--force", "--json"])
+    assert r_force.exit_code == 0
+
+    # MCP action="demo_schema" & invariant 13 tools
+    mcp_res = tc.catdroid_campaign(action="demo_schema")
+    assert mcp_res["ok"] is True
+    assert set(mcp_res["data"]["ops"].keys()) == set(ALLOWED_OPS)
+    tools = asyncio.run(mcp_server.list_tools())
+    assert len(tools) == 13
 

@@ -75,6 +75,38 @@ def _resolve_output_dir(value: str | Path | None) -> Path:
     return Path(value).resolve() if value else (Path.cwd() / "catdroid-demo-out").resolve()
 
 
+def _artifact_path(path: Path, output_dir: Path) -> str:
+    """Return a POSIX path relative to ``output_dir`` when inside it, else the string path."""
+    try:
+        return path.resolve().relative_to(output_dir.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _inspect_manifest_permissions(adb: Any, pkg: str) -> list[str] | None:
+    """Pull and parse an installed APK's binary AndroidManifest.xml permissions (fail-closed)."""
+    pull_fn = getattr(adb, "pull_package_manifest_axml", None)
+    if not callable(pull_fn):
+        return None
+    try:
+        axml = pull_fn(pkg)
+        if not isinstance(axml, (bytes, bytearray)) or not axml:
+            return None
+        from catdroid.spawn import parse_manifest_axml
+
+        parsed = parse_manifest_axml(bytes(axml))
+        raw_perms = parsed.get("uses_permissions") or []
+        return list(
+            dict.fromkeys(
+                str(p)
+                for p in raw_perms
+                if p and not str(p).endswith(".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+            )
+        )
+    except Exception:
+        return None
+
+
 def _resolve_and_validate(
     scenario_or_path: Any,
     var_overrides: list[str] | None,
@@ -152,6 +184,7 @@ def run_demo_scenario(
     no_record: bool = False,
     max_size_mb: int = 18,
     unlock_pin_file: str | Path | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Resolve/validate a scenario, then run it on ``adb`` (or return a plan for ``dry_run``)."""
     t0 = time.monotonic()
@@ -204,6 +237,7 @@ def run_demo_scenario(
 
     out_dir = _resolve_output_dir(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    effective_strict = bool(strict or resolved.get("strict", False))
 
     if dry_run:
         plan = [
@@ -214,6 +248,7 @@ def run_demo_scenario(
             {
                 "passed": True,
                 "status": "dry_run",
+                "strict": effective_strict,
                 "serial": serial,
                 "output_dir": str(out_dir),
                 "steps_planned": len(plan),
@@ -237,6 +272,7 @@ def run_demo_scenario(
         max_size_mb=max_size_mb,
         variables=variables,
         unlock_pin_file=unlock_pin_file,
+        strict=effective_strict,
     )
     trace = runner.run()
     return _envelope(trace, serial=serial, t0=t0)
@@ -256,6 +292,7 @@ class DemoRunner:
         max_size_mb: int = 18,
         variables: dict[str, str] | None = None,
         unlock_pin_file: str | Path | None = None,
+        strict: bool = False,
     ) -> None:
         self.adb = adb
         self.scenario = scenario
@@ -265,6 +302,7 @@ class DemoRunner:
         self.max_size_mb = max_size_mb
         self.variables = dict(variables or {})
         self.unlock_pin_file = unlock_pin_file
+        self.strict = bool(strict or scenario.get("strict", False))
         self.screen_w = 1080
         self.screen_h = 2400
         self.t0 = time.monotonic()
@@ -338,11 +376,18 @@ class DemoRunner:
         except Exception:
             xml_text = ""
         xml_path.write_text(xml_text or "", encoding="utf-8")
-        return {"png": str(png_path), "xml": str(xml_path)}
+        return {
+            "png": _artifact_path(png_path, self.output_dir),
+            "xml": _artifact_path(xml_path, self.output_dir),
+        }
 
     def _permissions_black(self, png_path: str | Path | None = None) -> bool | None:
-        if png_path is not None and Path(png_path).is_file():
-            return png_mostly_black(Path(png_path))
+        if png_path is not None:
+            resolved_png = Path(png_path)
+            if not resolved_png.is_absolute():
+                resolved_png = self.output_dir / resolved_png
+            if resolved_png.is_file():
+                return png_mostly_black(resolved_png)
         fd, tmp = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         path = Path(tmp)
@@ -488,31 +533,85 @@ class DemoRunner:
         details: dict[str, Any] = {"package": pkg}
 
         if "allowed_permissions" in step:
-            meta = self.package_metadata.get(pkg) or {}
+            meta = self.package_metadata.get(pkg)
+            if meta is None or not isinstance(meta, dict):
+                meta = {}
+                self.package_metadata[pkg] = meta
             requested = meta.get("requested_permissions") or []
             if not requested:
                 try:
                     raw = self.adb.dumpsys_package(pkg)
                     from catdroid.adb import parse_dumpsys_package
 
-                    meta = parse_dumpsys_package(raw, pkg)
-                    self.package_metadata[pkg] = meta
+                    parsed_meta = parse_dumpsys_package(raw, pkg)
+                    meta.update(parsed_meta)
                     requested = meta.get("requested_permissions") or []
                 except Exception:
                     requested = []
+            if "manifest_permissions" in meta:
+                manifest_perms: list[str] | None = meta["manifest_permissions"]
+            else:
+                manifest_perms = _inspect_manifest_permissions(self.adb, pkg)
+                if manifest_perms is not None:
+                    meta["manifest_permissions"] = manifest_perms
+
             filtered_requested = [
                 p for p in requested if not p.endswith(".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
             ]
             allowed = {str(p) for p in step["allowed_permissions"]}
-            unexpected = sorted(set(filtered_requested) - allowed)
+            allow_os_auto_added = bool(step.get("allow_os_auto_added", False))
+            os_auto_added = (
+                sorted(set(filtered_requested) - set(manifest_perms))
+                if manifest_perms is not None
+                else []
+            )
+            if manifest_perms is not None:
+                meta["os_auto_added_permissions"] = os_auto_added
             details["requested_permissions"] = filtered_requested
             details["allowed_permissions"] = sorted(allowed)
-            if unexpected:
-                return "failed", {
-                    **details,
-                    "unexpected_permissions": unexpected,
-                    "reason": f"package declares permissions beyond allowed_permissions: {', '.join(unexpected)}",
-                }
+            details["manifest_permissions"] = manifest_perms
+            details["os_auto_added_permissions"] = os_auto_added
+
+            if manifest_perms is not None:
+                unexpected_manifest = sorted(set(manifest_perms) - allowed)
+                unexpected_os_auto_added = sorted(set(os_auto_added) - allowed)
+                if allow_os_auto_added:
+                    unexpected = unexpected_manifest
+                    if unexpected_os_auto_added:
+                        details["exempted_os_auto_added_permissions"] = unexpected_os_auto_added
+                        details["note"] = (
+                            "OS auto-added permission(s) not declared in APK manifest "
+                            f"(allowed via allow_os_auto_added): {', '.join(unexpected_os_auto_added)}"
+                        )
+                else:
+                    unexpected = sorted(set(unexpected_manifest) | set(unexpected_os_auto_added))
+                if unexpected:
+                    if not unexpected_manifest and unexpected_os_auto_added:
+                        reason = (
+                            "OS auto-added permission(s) beyond allowed_permissions "
+                            f"(not in APK manifest): {', '.join(unexpected_os_auto_added)} "
+                            "(add to allowed_permissions or set allow_os_auto_added: true)"
+                        )
+                    else:
+                        reason = f"package declares permissions beyond allowed_permissions: {', '.join(unexpected)}"
+                    return "failed", {
+                        **details,
+                        "unexpected_permissions": unexpected,
+                        "unexpected_manifest_permissions": unexpected_manifest,
+                        "unexpected_os_auto_added_permissions": unexpected_os_auto_added,
+                        "reason": reason,
+                    }
+            else:
+                unexpected = sorted(set(filtered_requested) - allowed)
+                if unexpected:
+                    reason = f"package declares permissions beyond allowed_permissions: {', '.join(unexpected)}"
+                    if allow_os_auto_added:
+                        reason += " (APK manifest unavailable; could not verify OS auto-added permissions)"
+                    return "failed", {
+                        **details,
+                        "unexpected_permissions": unexpected,
+                        "reason": reason,
+                    }
 
         self._shell(
             f"am start -W --activity-clear-task -a android.settings.APPLICATION_DETAILS_SETTINGS "
@@ -524,8 +623,14 @@ class DemoRunner:
         tapped = self._tap_first_of(selectors, scroll=True, max_scrolls=3, wait_timeout_s=8.0)
         details["permission_entry_tapped"] = tapped is not None
         if tapped is None:
-            if not allow_missing:
-                return "failed", {**details, "reason": "permission entry selector not found"}
+            if self.strict or not allow_missing:
+                reason = (
+                    "permission entry selector not found (strict mode)"
+                    if (self.strict and allow_missing)
+                    else "permission entry selector not found"
+                )
+                return "failed", {**details, "reason": reason}
+            details["warning"] = "Permission entry selector not found (continued via allow_missing_permissions_entry)."
         else:
             details["permission_entry"] = {
                 "selector": tapped["selector"],
@@ -543,14 +648,22 @@ class DemoRunner:
                 black = self._permissions_black()
             details["black_screen"] = black
             if black:
-                details["warning"] = "Permissions screen appears black (possible FLAG_SECURE)."
+                black_warning = "Permissions screen appears black (possible FLAG_SECURE)."
+                details["warning"] = (
+                    f"{details['warning']} {black_warning}" if details.get("warning") else black_warning
+                )
+                if self.strict:
+                    return "failed", {
+                        **details,
+                        "reason": "permissions screen appears black (possible FLAG_SECURE) and strict mode is enabled",
+                    }
         return "passed", details
 
     def _op_launch_from_app_info(self, step: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         pkg = step["package"]
         back_from_perm = bool(step.get("back_from_permissions", True))
         open_selectors = step.get("open_selectors") or DEFAULT_OPEN_SELECTORS
-        fallback = bool(step.get("fallback_launcher", True))
+        fallback = False if self.strict else bool(step.get("fallback_launcher", True))
         force_stop = bool(step.get("force_stop_first", True))
         dwell = float(step.get("dwell_s", 0.8))
         details: dict[str, Any] = {"package": pkg}
@@ -575,9 +688,15 @@ class DemoRunner:
             self._shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1", timeout=20.0)
             launched = True
             details["launch_method"] = "launcher_fallback"
+            details["warning"] = "Open button not found on App Info; fell back to launcher_fallback (monkey)."
 
         if not launched:
-            return "failed", {**details, "reason": "open button not found on App Info and fallback disabled"}
+            reason = (
+                "open button not found on App Info (launcher fallback disabled by strict mode)"
+                if self.strict
+                else "open button not found on App Info and fallback disabled"
+            )
+            return "failed", {**details, "reason": reason}
         details["foreground"] = self._wait_for_package_foreground(pkg, timeout=6.0)
         if not details["foreground"]:
             return "failed", {**details, "reason": f"package {pkg} did not reach foreground"}
@@ -591,7 +710,7 @@ class DemoRunner:
         pkg = step["package"]
         force_stop = bool(step.get("force_stop_first", True))
         max_pages = int(step.get("max_pages", 6))
-        fallback = bool(step.get("fallback_launcher", True))
+        fallback = False if self.strict else bool(step.get("fallback_launcher", True))
         dwell = float(step.get("dwell_s", 0.8))
         details: dict[str, Any] = {"package": pkg, "app_label": labels}
         label_selectors = self._label_selectors(labels)
@@ -628,8 +747,14 @@ class DemoRunner:
                 self._shell(f"monkey -p {shlex.quote(pkg)} -c android.intent.category.LAUNCHER 1", timeout=20.0)
                 launched = True
                 details["launch_method"] = "launcher_fallback"
+                details["warning"] = "App icon not found on Home launcher; fell back to launcher_fallback (monkey)."
         if not launched:
-            return "failed", {**details, "reason": "app icon not found and fallback disabled"}
+            reason = (
+                "app icon not found (launcher fallback disabled by strict mode)"
+                if self.strict
+                else "app icon not found and fallback disabled"
+            )
+            return "failed", {**details, "reason": reason}
         details["foreground"] = self._wait_for_package_foreground(pkg, timeout=8.0)
         if not details["foreground"]:
             return "failed", {**details, "reason": f"package {pkg} did not reach foreground"}
@@ -855,9 +980,20 @@ class DemoRunner:
         for pkg in pkgs:
             try:
                 raw = self.adb.dumpsys_package(pkg)
-                result[pkg] = parse_dumpsys_package(raw, pkg)
+                meta = parse_dumpsys_package(raw, pkg)
             except Exception as exc:
                 result[pkg] = {"error": f"{type(exc).__name__}: {exc}"}
+                continue
+            manifest_perms = _inspect_manifest_permissions(self.adb, pkg)
+            if manifest_perms is not None:
+                meta["manifest_permissions"] = manifest_perms
+                filtered_req = [
+                    p
+                    for p in (meta.get("requested_permissions") or [])
+                    if not p.endswith(".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+                ]
+                meta["os_auto_added_permissions"] = sorted(set(filtered_req) - set(manifest_perms))
+            result[pkg] = meta
         return result
 
     def _query_screen_size(self) -> tuple[int, int]:
@@ -915,6 +1051,10 @@ class DemoRunner:
                     max_size_mb=self.max_size_mb,
                     write_sha256_in=self.output_dir / "video-sha256.txt",
                 )
+                if isinstance(result.get("video"), dict) and result["video"].get("path"):
+                    result["video"]["path"] = _artifact_path(
+                        Path(result["video"]["path"]), self.output_dir
+                    )
             except Exception as exc:
                 result["video"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if not result["video"].get("ok"):
@@ -949,10 +1089,12 @@ class DemoRunner:
         result: dict[str, Any] = {
             "passed": False,
             "status": "failed",
+            "strict": self.strict,
             "serial": getattr(self.adb, "serial", None),
             "output_dir": str(self.output_dir),
             "video": None,
             "steps": [],
+            "warnings": [],
             "errors": [],
             "variables": self.variables,
         }
@@ -1014,6 +1156,15 @@ class DemoRunner:
             for index, step in enumerate(self.scenario.get("steps", [])):
                 step_result = self._run_step(index, step)
                 result["steps"].append(step_result)
+                step_details = step_result.get("details")
+                if isinstance(step_details, dict) and step_details.get("warning"):
+                    result["warnings"].append(
+                        f"step {index} ({step.get('op')}): {step_details['warning']}"
+                    )
+                if step_result.get("capture_error"):
+                    result["warnings"].append(
+                        f"step {index} ({step.get('op')}): capture_error: {step_result['capture_error']}"
+                    )
                 if step_result["status"] in ("failed", "error"):
                     result["passed"] = False
                     result["status"] = "failed"
@@ -1026,7 +1177,7 @@ class DemoRunner:
                     return result
 
             result["passed"] = True
-            result["status"] = "passed"
+            result["status"] = "passed_with_warnings" if result["warnings"] else "passed"
             return result
         finally:
             self._cleanup(result)

@@ -113,6 +113,23 @@ class _LifecycleMixin:
             "install": install_res,
         }
 
+    def uninstall_apk(self, pkg: str) -> dict[str, Any]:
+        """Uninstall an arbitrary package from the device."""
+        target_pkg = (pkg or "").strip()
+        if not target_pkg:
+            raise ValueError("package name is required for uninstall")
+        t0 = time.monotonic()
+        uninstall_res = self.adb.uninstall(target_pkg)
+        uninstalled = bool(uninstall_res.get("uninstalled"))
+        return {
+            "ok": True,
+            "outcome": "allowed" if uninstalled else "not_found",
+            "serial": self.serial,
+            "package_name": target_pkg,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "uninstall": uninstall_res,
+        }
+
     def despawn(self, *, alias: str | None = None, pkg: str | None = None) -> dict[str, Any]:
         import catdroid.sdk.session as _session_mod
 

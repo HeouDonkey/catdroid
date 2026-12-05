@@ -384,6 +384,28 @@ def install_apk_cmd(
     _run_with_errors(_run, as_json=opts["json"], title=f"Installed {apk_path.name}")
 
 
+@app.command("uninstall")
+def uninstall_apk_cmd(
+    ctx: typer.Context,
+    pkg: str = typer.Argument(..., help="Package name to uninstall from the device"),
+    serial: SerialOpt = None,
+    timeout: TimeoutOpt = None,
+    user: UserOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Uninstall an arbitrary package from the device."""
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out, timeout=timeout, user=user)
+
+    def _run() -> dict[str, Any]:
+        session_kwargs: dict[str, Any] = {"serial": opts["serial"], "timeout_s": opts["timeout"]}
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
+        return session.uninstall_apk(pkg)
+
+    _run_with_errors(_run, as_json=opts["json"], title=f"Uninstall {pkg}")
+
+
 @app.command()
 def despawn(
     ctx: typer.Context,

@@ -760,3 +760,81 @@ def test_d2_provider_call_supports_positional_and_uri_flag_and_help(
     assert "--uri" in help_text
     assert "Examples:" in help_text
     assert "catdroid provider call --uri" in help_text
+
+
+# ---------------------------------------------------------------------------
+# F8: Symmetric standalone package uninstall (SDK + CLI + MCP)
+# ---------------------------------------------------------------------------
+
+
+def test_f8_uninstall_sdk_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeUninstallAdb:
+        def __init__(self, result: dict[str, Any]) -> None:
+            self.calls: list[str] = []
+            self._result = result
+
+        def uninstall(self, pkg: str) -> dict[str, Any]:
+            self.calls.append(pkg)
+            return dict(self._result)
+
+    sess = CatDroidSession.__new__(CatDroidSession)
+    sess.serial = "SER"
+    sess.adb = _FakeUninstallAdb({"package_name": "com.example.poc", "uninstalled": True, "adb_output": "Success"})  # type: ignore[assignment]
+    res_ok = sess.uninstall_apk("com.example.poc")
+    assert res_ok["ok"] is True
+    assert res_ok["outcome"] == "allowed"
+    assert res_ok["package_name"] == "com.example.poc"
+    assert res_ok["uninstall"]["uninstalled"] is True
+
+    sess.adb = _FakeUninstallAdb(
+        {"package_name": "com.example.missing", "uninstalled": False, "adb_output": "Failure [DELETE_FAILED_INTERNAL_ERROR]"}
+    )  # type: ignore[assignment]
+    res_missing = sess.uninstall_apk("com.example.missing")
+    assert res_missing["ok"] is True
+    assert res_missing["outcome"] == "not_found"
+    assert res_missing["uninstall"]["uninstalled"] is False
+
+    with pytest.raises(ValueError, match="package name is required"):
+        sess.uninstall_apk("   ")
+
+    # CLI catdroid uninstall
+    cli_calls: list[dict[str, Any]] = []
+
+    class _FakeCliSess:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+        def uninstall_apk(self, pkg: str) -> dict[str, Any]:
+            cli_calls.append({"pkg": pkg, **self.kw})
+            return {"ok": True, "outcome": "allowed", "package_name": pkg, "uninstall": {"uninstalled": True}}
+
+    monkeypatch.setattr("catdroid.cli.main.CatDroidSession", _FakeCliSess)
+    r_cli = _cli().invoke(
+        cli_main.app,
+        ["uninstall", "com.example.poc", "-s", "SER", "--user", "10", "--json"],
+    )
+    assert r_cli.exit_code == 0, r_cli.output
+    assert json.loads(r_cli.stdout)["outcome"] == "allowed"
+    assert cli_calls == [{"pkg": "com.example.poc", "serial": "SER", "timeout_s": 10.0, "user_id": 10}]
+
+    # MCP catdroid_spawn(action="uninstall_apk")
+    mcp_calls: list[dict[str, Any]] = []
+
+    class _FakeMcpSess:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+
+        def uninstall_apk(self, pkg: str) -> dict[str, Any]:
+            mcp_calls.append({"pkg": pkg, **self.kw})
+            return {"ok": True, "outcome": "allowed", "package_name": pkg}
+
+    monkeypatch.setattr(mcp_server_module, "CatDroidSession", _FakeMcpSess)
+    from catdroid.mcp import tools_core
+
+    res_mcp = tools_core.catdroid_spawn(action="uninstall_apk", pkg="com.example.poc", serial="SER")
+    assert res_mcp["ok"] is True
+    assert mcp_calls == [{"pkg": "com.example.poc", "serial": "SER"}]
+
+    res_mcp_err = tools_core.catdroid_spawn(action="uninstall_apk", serial="SER")
+    assert res_mcp_err["ok"] is False
+    assert "pkg is required" in res_mcp_err["error"]["message"]

@@ -171,7 +171,7 @@ def _validate_step(step: Any, index: int) -> list[str]:
             ap = step.get("allowed_permissions")
             if not isinstance(ap, list) or not all(isinstance(x, str) and x for x in ap):
                 errs.append(f"{tag}: allowed_permissions must be an array of non-empty strings")
-        for key in ("check_black_screen", "allow_missing_permissions_entry"):
+        for key in ("check_black_screen", "allow_missing_permissions_entry", "allow_os_auto_added"):
             if key in step and not isinstance(step.get(key), bool):
                 errs.append(f"{tag}: {key} must be a boolean")
 
@@ -247,6 +247,8 @@ def validate_scenario(scenario: Any) -> list[str]:
         errs.append("defaults must be an object")
     if "show_touches" in scenario and not isinstance(scenario.get("show_touches"), bool):
         errs.append("show_touches must be a boolean")
+    if "strict" in scenario and not isinstance(scenario.get("strict"), bool):
+        errs.append("strict must be a boolean")
     vs = scenario.get("video_size")
     if vs is not None:
         if (
@@ -262,6 +264,276 @@ def validate_scenario(scenario: Any) -> list[str]:
     for i, step in enumerate(steps):
         errs.extend(_validate_step(step, i))
     return errs
+
+
+def get_demo_schema() -> dict[str, Any]:
+    """Return a machine-readable schema and examples for declarative demo scenarios."""
+    wait_spec = {
+        "description": "Wait for a UI node selector and/or foreground activity substring to become visible.",
+        "required": ["at least one selector field OR activity (non-empty string)"],
+        "optional": {
+            "text": {"type": "string", "description": "Exact node text"},
+            "text_contains": {"type": "string", "description": "Case-sensitive substring match on node text"},
+            "desc": {"type": "string", "description": "Exact content-desc match"},
+            "desc_contains": {"type": "string", "description": "Substring match on content-desc"},
+            "resource_id": {"type": "string", "description": "Exact resource-id or ':id/<suffix>' suffix"},
+            "class_name": {"type": "string", "description": "Node class name"},
+            "package": {"type": "string", "description": "Node package name"},
+            "index": {"type": "integer", "default": 0, "description": "Zero-based match index"},
+            "activity": {"type": "string", "description": "Case-insensitive substring expected in top_activity()"},
+            "timeout_s": {"type": "number", "default": 8.0, "description": "Maximum wait duration in seconds"},
+            "dwell_s": {"type": "number", "default": 1.0, "description": "Post-step dwell in seconds"},
+            "capture": {"type": "boolean | string", "description": "Capture PNG + XML after step"},
+        },
+        "example": {"op": "wait_text", "text_contains": "{{expected_text}}", "timeout_s": 8.0, "dwell_s": 0.8},
+    }
+    return {
+        "schema_version": 1,
+        "template_syntax": {
+            "placeholder": "{{variable_name}}",
+            "resolution_order": ["scenario.defaults", "--var KEY=VALUE / variables overrides"],
+            "offline_validation": "Unresolved {{...}} tokens fail validate_demo_scenario and run_demo_scenario.",
+        },
+        "top_level": {
+            "name": {"type": "string", "required": False, "description": "Human-readable scenario label"},
+            "defaults": {
+                "type": "object",
+                "required": False,
+                "description": "Default {{var}} values merged with --var overrides",
+            },
+            "show_touches": {
+                "type": "boolean",
+                "required": False,
+                "default": True,
+                "description": "Enable Android pointer/touch indicator during recording and restore afterward",
+            },
+            "strict": {
+                "type": "boolean",
+                "required": False,
+                "default": False,
+                "description": "Disallow launcher fallback, missing permission entries, and black screenshots",
+            },
+            "video_size": {
+                "type": "object",
+                "required": False,
+                "description": "Optional screenrecord dimensions {\"width\": int, \"height\": int}",
+            },
+            "bit_rate": {"type": "integer", "required": False, "default": 4000000, "description": "Video bit rate"},
+            "time_limit_s": {
+                "type": "integer",
+                "required": False,
+                "default": 120,
+                "description": "Maximum screenrecord duration in seconds",
+            },
+            "steps": {"type": "array", "required": True, "description": "Non-empty ordered list of step objects"},
+        },
+        "selectors": {
+            "shorthand": "A string selector such as 'Open' expands to {'text': 'Open'}.",
+            "keys": list(SELECTOR_KEYS),
+            "fields": {
+                "text": "Exact node text",
+                "text_contains": "Substring match on node text",
+                "desc": "Exact content-desc match",
+                "desc_contains": "Substring match on content-desc",
+                "resource_id": "Exact resource-id or ':id/<suffix>' suffix",
+                "class_name": "Exact UI widget class name",
+                "package": "Exact node package name",
+                "index": "Zero-based integer index among matches (default 0)",
+            },
+        },
+        "ops": {
+            "show_app_info": {
+                "description": "Open Android App Info settings for a package.",
+                "required": ["package"],
+                "optional": {
+                    "dwell_s": {"type": "number", "default": 1.2},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "show_app_info", "package": "{{poc_package}}", "dwell_s": 1.2},
+            },
+            "show_app_permissions": {
+                "description": "Open App Info, navigate to Permissions, optionally gate allowed_permissions and black screen.",
+                "required": ["package"],
+                "optional": {
+                    "selectors": {"type": "array<string | selector>", "description": "Custom permission-entry selectors"},
+                    "allowed_permissions": {
+                        "type": "array<string>",
+                        "description": "Verify requested permissions stay within this allowlist",
+                    },
+                    "allow_os_auto_added": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Exempt permissions synthesized by the OS (present in dumpsys package but absent from APK "
+                            "AndroidManifest.xml) when comparing against allowed_permissions"
+                        ),
+                    },
+                    "check_black_screen": {"type": "boolean", "default": True},
+                    "allow_missing_permissions_entry": {"type": "boolean", "default": False},
+                    "info_dwell_s": {"type": "number", "default": 0.8},
+                    "perm_dwell_s": {"type": "number", "default": 1.5},
+                    "dwell_s": {"type": "number"},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {
+                    "op": "show_app_permissions",
+                    "package": "{{poc_package}}",
+                    "allowed_permissions": ["android.permission.INTERNET"],
+                    "allow_os_auto_added": True,
+                    "capture": "01_permissions",
+                },
+            },
+            "launch_from_app_info": {
+                "description": "Tap the Open button in App Info (with optional monkey launcher fallback unless strict).",
+                "required": ["package"],
+                "optional": {
+                    "back_from_permissions": {"type": "boolean", "default": True},
+                    "open_selectors": {"type": "array<string | selector>"},
+                    "fallback_launcher": {"type": "boolean", "default": True},
+                    "force_stop_first": {"type": "boolean", "default": True},
+                    "dwell_s": {"type": "number", "default": 0.8},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "launch_from_app_info", "package": "{{poc_package}}", "back_from_permissions": True},
+            },
+            "launch_from_home": {
+                "description": "Swipe home launcher pages to tap an app icon (with optional launcher fallback unless strict).",
+                "required": ["package", "app_label"],
+                "optional": {
+                    "force_stop_first": {"type": "boolean", "default": True},
+                    "max_pages": {"type": "integer", "default": 6},
+                    "fallback_launcher": {"type": "boolean", "default": True},
+                    "dwell_s": {"type": "number", "default": 0.8},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "launch_from_home", "package": "{{poc_package}}", "app_label": "Target"},
+            },
+            "launch_activity": {
+                "description": "Launch a component, action, or default launcher activity via am start / monkey.",
+                "required": ["package"],
+                "optional": {
+                    "activity": {"type": "string", "description": "Component or activity class name"},
+                    "action": {"type": "string", "description": "Intent action string"},
+                    "data_uri": {"type": "string", "description": "Intent data URI (-d)"},
+                    "extras": {"type": "object", "description": "String extras map (--es)"},
+                    "force_stop_first": {"type": "boolean", "default": False},
+                    "dwell_s": {"type": "number", "default": 0.8},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "launch_activity", "package": "{{poc_package}}", "activity": ".MainActivity"},
+            },
+            "tap": {
+                "description": "Find a UI node matching inline selector fields and tap its center.",
+                "required": ["at least one selector field (text, text_contains, desc, desc_contains, resource_id, class_name, package)"],
+                "optional": {
+                    "index": {"type": "integer", "default": 0},
+                    "wait_timeout_s": {"type": "number", "default": 6.0},
+                    "scroll": {"type": "boolean", "default": False},
+                    "max_scrolls": {"type": "integer", "default": 3},
+                    "optional": {"type": "boolean", "default": False},
+                    "dwell_s": {"type": "number", "default": 0.4},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "tap", "desc": "run_button", "wait_timeout_s": 5.0},
+            },
+            "input": {
+                "description": "Optionally focus an input selector, clear existing text, type text, and hide keyboard.",
+                "required": ["text"],
+                "optional": {
+                    "selector": {"type": "string | selector object"},
+                    "clear": {"type": "boolean", "default": True},
+                    "hide_keyboard": {"type": "boolean", "default": True},
+                    "dwell_s": {"type": "number", "default": 0.3},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "input", "selector": {"desc": "target_input"}, "text": "123", "clear": True},
+            },
+            "wait_text": wait_spec,
+            "assert_visible": {
+                **wait_spec,
+                "description": "Assert that a UI node selector and/or foreground activity substring becomes visible before timeout.",
+                "example": {"op": "assert_visible", "text_contains": "{{expected_text}}", "timeout_s": 5.0},
+            },
+            "swipe": {
+                "description": "Perform one or more directional screen swipes.",
+                "required": ["direction (up | down | left | right)"],
+                "optional": {
+                    "distance_ratio": {"type": "number", "default": 0.5},
+                    "duration_ms": {"type": "integer", "default": 350},
+                    "repeat": {"type": "integer", "default": 1},
+                    "dwell_s": {"type": "number", "default": 0.8},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "swipe", "direction": "up", "distance_ratio": 0.4},
+            },
+            "key": {
+                "description": "Send an Android keyevent by name or numeric code.",
+                "required": ["key (string | integer)"],
+                "optional": {
+                    "dwell_s": {"type": "number", "default": 0.5},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "key", "key": "KEYCODE_BACK"},
+            },
+            "sleep": {
+                "description": "Pause execution for a fixed number of seconds.",
+                "required": ["seconds"],
+                "optional": {
+                    "reason": {"type": "string"},
+                    "dwell_s": {"type": "number"},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "sleep", "seconds": 1.0, "reason": "wait for async UI render"},
+            },
+            "capture_evidence": {
+                "description": "Capture PNG screenshot and UIAutomator XML into output_dir under <name>.png / <name>.xml.",
+                "required": ["name"],
+                "optional": {
+                    "dwell_s": {"type": "number"},
+                    "capture": {"type": "boolean | string"},
+                },
+                "example": {"op": "capture_evidence", "name": "02_impact"},
+            },
+        },
+    }
+
+
+def default_demo_template() -> dict[str, Any]:
+    """Return a clean starter scenario skeleton ready for ``catdroid demo init``."""
+    return {
+        "name": "CatDroid PoC Demo",
+        "defaults": {
+            "poc_package": "com.example.poc",
+            "expected_text": "Success",
+        },
+        "show_touches": True,
+        "strict": False,
+        "steps": [
+            {
+                "op": "show_app_permissions",
+                "package": "{{poc_package}}",
+                "allowed_permissions": ["android.permission.INTERNET"],
+                "allow_os_auto_added": True,
+                "capture": "01_permissions",
+            },
+            {
+                "op": "launch_from_app_info",
+                "package": "{{poc_package}}",
+                "back_from_permissions": True,
+                "dwell_s": 0.8,
+            },
+            {
+                "op": "wait_text",
+                "text_contains": "{{expected_text}}",
+                "timeout_s": 8.0,
+                "dwell_s": 0.5,
+            },
+            {
+                "op": "capture_evidence",
+                "name": "02_impact",
+            },
+        ],
+    }
 
 
 def load_scenario_file(path: str | Path) -> dict[str, Any]:

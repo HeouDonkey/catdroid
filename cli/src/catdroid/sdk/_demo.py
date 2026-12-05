@@ -10,6 +10,13 @@ class _DemoMixin:
     """Run and validate declarative demo scenarios and capture on-device screenshots."""
 
     @staticmethod
+    def demo_schema() -> dict[str, Any]:
+        """Return machine-readable schema and examples for declarative demo scenarios (offline)."""
+        import catdroid.demo as _demo
+
+        return {"ok": True, "outcome": "allowed", "data": _demo.get_demo_schema(), "error": None}
+
+    @staticmethod
     def demo_validate(
         scenario: dict[str, Any] | str | Path,
         *,
@@ -31,6 +38,7 @@ class _DemoMixin:
         no_record: bool = False,
         max_size_mb: int = 18,
         unlock_pin_file: str | Path | None = None,
+        strict: bool = False,
     ) -> dict[str, Any]:
         """Run a demo scenario on this session's device and return the canonical result envelope."""
         import catdroid.demo as _demo
@@ -45,6 +53,7 @@ class _DemoMixin:
             no_record=no_record,
             max_size_mb=max_size_mb,
             unlock_pin_file=unlock_pin_file,
+            strict=strict,
         )
 
     def ui_screenshot(self, output_path: str | Path) -> dict[str, Any]:
