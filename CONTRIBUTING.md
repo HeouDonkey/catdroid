@@ -10,8 +10,8 @@ on-device tests).
 
 ```bash
 git clone https://github.com/HeouDonkey/catdroid.git
-cd catdroid
-cd cli && uv sync
+cd catdroid/cli
+uv sync
 uv run pytest -q
 ```
 
@@ -35,30 +35,26 @@ keep external dependencies at zero.
 
 ## Architecture & Invariants
 
-- **Modular Python host** (`cli/src/catdroid/`):
+CatDroid follows a strict one-way layered architecture (`core` → `adb` → `protocol`/`demo`/`campaign` → `sdk` → `cli`/`mcp`). See [`docs/EXTENDING.md`](docs/EXTENDING.md) for extension guides.
+
+- **Stdlib foundation (`catdroid/core/`)**: `errors.py`, canonical `envelope.py`, and generic `NamedRegistry` (`registry.py`).
+- **Single-purpose ADB services (`catdroid/adb/`)**: `transport`, `inventory`, `lockscreen`, `installer`, `ui_hierarchy` + `ui_driver` (`UiDriver`), `ui_confirm`, `observer`, `surface`, and slim `AdbClient` facade.
+- **Registry-driven Demo Ops (`catdroid/demo/ops/`)**: Extend declarative PoC steps via `DemoOp` + `@register_demo_op` without touching `runner.py` or `scenario.py`.
+- **Modular SDK, CLI & MCP**:
   - `sdk/_*.py`: focused mixins composed by `CatDroidSession`
-  - `cli/cmd_*.py`: Typer command groups
-  - `mcp/tools_*.py`: 13 MCP 2.0 tools + 3 resources; SDK/CLI symbols are resolved via facade
-    modules (`catdroid.mcp.server`, `catdroid.sdk.session`, `catdroid.cli.main`) so tests can
-    monkeypatch them reliably.
-  - `campaign/`: `sweeper.py`, `diff.py`, `report.py`
-  - `spawn/`: pure-Python AXML writer & reader plus APK Signature Scheme v2 signer
-- **MCP stdout rule**: Never print to `stdout` when importing `catdroid.mcp.server` or running
-  tools (stdio JSON-RPC owns `stdout`).
-- **One canonical envelope**: `ok` reports tool/protocol health; target behavior belongs in
-  `outcome` (`allowed`, `denied`, `target_exception`, `target_died`, `timeout`, `not_found`).
-- **Defensive scope**: Keep tooling strictly defensive/observational — no weaponized exploit
-  payloads or autonomous lock-screen bypasses.
+  - `cli/cmd_*.py`: split Typer command groups + top-level `catdroid unlock`
+  - `mcp/tools_*.py`: **16 orthogonal MCP 2.0 tools + 3 read-only resources**; SDK/CLI symbols are resolved via facade modules (`catdroid.mcp.server`, `catdroid.sdk.session`, `catdroid.cli.main`) so tests can monkeypatch them reliably.
+- **Universal compatibility principle**: Prefer universal observable Android framework states and standard keyevents/selectors rather than vendor- or ROM-specific code branches.
+- **MCP stdout rule**: Never print to `stdout` when importing `catdroid.mcp.server` or running tools (stdio JSON-RPC owns `stdout`).
+- **One canonical envelope**: `ok` reports tool/protocol health; target behavior belongs in `outcome` (`allowed`, `denied`, `target_exception`, `target_died`, `timeout`, `not_found`, `environment_blocked`).
+- **Defensive scope**: Keep tooling strictly defensive/observational — no weaponized exploit payloads or unauthorized access bypasses.
 
 ## High-Value Areas for Contributions
 
-1. **Device & OEM ROM Compatibility**: Button labels/layouts for `ui_confirm`
-   (`cli/src/catdroid/adb/ui_confirm.py`) or `HiddenApiBypass` edge cases on ColorOS, HyperOS,
-   OneUI, MagicOS, OriginOS, and MIUI.
-2. **AIDL / `ParcelCodec` coverage**: Safe typed encodings/decodings in
-   `agent/src/dev/catdroid/agent/binder/ParcelCodec.java` and `AidlInspector.java`.
-3. **Tests & Documentation**: Every change should add regression tests in `cli/tests/` and pass
-   `cd cli && uv run pytest -q`.
+1. **Universal Device & Android Version Compatibility**: Observable-state diagnostics or fixes for `ui_confirm`, `LockscreenController`, or `HiddenApiBypass` edge cases across stock and customized Android 10–17 builds (without vendor-specific branching).
+2. **Declarative Demo Ops (`catdroid/demo/ops/`)**: Useful `@register_demo_op` automation and evidence helpers.
+3. **AIDL / `ParcelCodec` coverage**: Safe typed encodings/decodings in `agent/src/dev/catdroid/agent/binder/ParcelCodec.java` and `AidlInspector.java`.
+4. **Tests & Documentation**: Every change should add regression tests in `cli/tests/` and pass `cd cli && uv run pytest -q`.
 
 ## Submitting a Pull Request
 

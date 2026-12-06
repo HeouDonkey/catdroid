@@ -1,178 +1,166 @@
-# CatDroid
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+  <img src="docs/assets/logo-light.svg" alt="CatDroid" width="460" />
+</picture>
+
+<p><strong>Test Android apps from a real zero-permission attacker's perspective — on any normal, non-rooted phone — via CLI, Python SDK, or AI Agents (MCP 2.0).</strong></p>
 
 [![CI](https://github.com/HeouDonkey/catdroid/actions/workflows/ci.yml/badge.svg)](https://github.com/HeouDonkey/catdroid/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](cli/pyproject.toml)
 [![Android 10-17](https://img.shields.io/badge/Android-10--17%20(API%2029--37)-3DDC84.svg)](docs/SPEC.md)
-[![MCP 2.0](https://img.shields.io/badge/MCP-2.0%20(16%20tools)-6f42c1.svg)](skills/catdroid/SKILL.md)
+[![MCP 2.0](https://img.shields.io/badge/MCP-2.0%20(16%20tools)-6f42c1.svg)](docs/MCP.md)
 
-**AI-agent-native, zero-permission dynamic security probe for non-rooted Android.**
+English · [简体中文](README.zh-CN.md) · [Quick Start](#5-minute-quick-start) · [CLI Cookbook](docs/QUICKSTART.md) · [MCP Guide](docs/MCP.md) · [Extending](docs/EXTENDING.md)
 
-CatDroid installs a throwaway third-party app (the *probe*) and runs every IPC, Binder,
-filesystem, ContentProvider, service, broadcast, socket, and in-memory DEX action **inside that
-real `untrusted_app` sandbox**. You see the enforcement a genuine attacker meets — not the
-inflated privileges of `adb shell` (`uid=2000`). A host-side ADB layer adds `dumpsys`
-observation, bounded logcat/AVC capture, and instant manifest morphing.
+</div>
 
-```bash
-catdroid spawn --alias hunt1 --json
-catdroid surface com.target.app --json
-catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --observe-delay-ms 300 --observe-filter MyTag --json
-catdroid dex run --file examples/dex_service_probe.java --class dev.catdroid.examples.ServiceProbe --json
-catdroid despawn --alias hunt1 --json
+---
+
+## Why CatDroid?
+
+When auditing Android apps on a real phone, common workflows get stuck between false positives and heavy setup:
+
+- **`adb shell` lies about real exploitability.** `am start` or `content query` runs as privileged shell (`uid=2000`), bypassing normal `untrusted_app` permissions and SELinux checks. Something that works over `adb shell` often fails completely for a real third-party app.
+- **Writing throwaway PoC APKs in Android Studio is slow.** Changing package visibility (`<queries>`), permissions, deep links, or component attributes usually means editing Gradle, rebuilding, signing, and reinstalling every time.
+- **Classic tools don't fit modern, non-rooted phones or AI agents.** Drozer struggles on Android 11–17 and misses modern package-visibility / BAL protections, while Frida requires root or APK repackaging.
+
+**CatDroid fixes this without root, Frida, or Gradle.** Pure Python synthesizes a tiny (`<= 200 KB` DEX) probe APK with zero permissions by default, signs it with APK Signature Scheme v2, installs it on a stock phone, and executes every IPC, Binder, ContentProvider, socket, and in-memory Java probe *inside that real `untrusted_app` sandbox* — paired with host-side ADB inspection, `logcat`/`avc` observation, and structured JSON envelopes designed for both humans and AI agents.
+
+### How CatDroid Compares
+
+| Capability | CatDroid | `adb shell` | Drozer | Frida |
+| --- | :---: | :---: | :---: | :---: |
+| Works on stock, non-rooted phones | Yes | Yes | Partial | Needs root / repackage |
+| Executes from a real `untrusted_app` sandbox | Yes | No (`uid=2000`) | Partial | Hooks target process |
+| Modern Android 10–17 (API 29–37) support | Yes | Yes | Legacy focus | Yes |
+| Instant manifest/permission morphing (no Gradle) | Yes (pure Python) | N/A | Static agent APK | N/A |
+| AI-Agent-native MCP 2.0 + automated PoC demo recording | Yes (16 tools) | Manual scripting | No | Manual scripting |
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    Caller["Human or AI Agent<br/>CLI · Python SDK · MCP 2.0"] -->|"Structured JSON / Commands"| Host["CatDroid Host Engine<br/>AXML Morph · ADB · Observe · Demo"]
+    Host -->|"USB / ADB (BootstrapProvider + UID-gated LocalServerSocket)"| Probe["Zero-Permission Probe APK<br/>Real untrusted_app Sandbox"]
+    Probe -->|"Activity · Broadcast · Provider · Service · Binder · DEX"| Target["Target App or System Service"]
+    Host -.->|"dumpsys · logcat · avc · screencap"| Target
 ```
 
-- **Android 10–17 (API 29–37)**, no root, no Frida, no Gradle.
-- **Zero permissions by default, composable on demand**: zero JNI in the agent; DEX ≤ 200 KB. Add permissions via `--perm` / `--perm-preset` / `--grant`, or toggle them dynamically with `catdroid perm`.
-- **Pure-Python `spawn` & automatic `install`**: binary AXML manifest + APK Signature Scheme v2, signed and installed in one call with multi-alias personas, guarded UI auto-confirmation (`--auto-confirm`), and conflict recovery (`--reinstall-on-conflict`).
-- **One JSON envelope everywhere**: `ok` (tool worked) is separate from `outcome`
-  (`allowed` / `denied` / `target_exception` / `target_died` / `timeout` / `not_found`).
-- **Pure-Python AXML reader**: parses manifest components, intent filters, permissions,
-  FileProvider paths, and component attributes on the host, so `catdroid surface` reports
-  manifest-enriched export details without apktool or Gradle.
-- **Deep-link and ContentProvider audits**: `catdroid vis deeplinks` resolves (and optionally
-  launches) exported deep links; `catdroid provider audit` maps a provider's read/write
-  boundary with safe, non-destructive probes.
-- **Campaigns and evidence**: `catdroid sweep` probes every exported component within a budget,
-  `catdroid diff` compares two personas/devices/users, and `catdroid report` exports
-  `evidence.json` + `report.md` for review.
-- **Multi-user aware**: `--user <id>` scopes ADB commands and probe state to work profiles;
-  `catdroid devices --users` lists Android users per device.
-- **MCP 2.0 server** (`catdroid mcp`) with sixteen orthogonal, token-budgeted tools plus three read-only
-  resources (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`).
-- **Keep-alive NDJSON transport**: a batch of probes reuses one agent TCP connection and a
-  cached `adb forward`, cutting per-call latency, and `catdroid_campaign(action="batch")`
-  exposes that path to agents.
+Because **every probe executes inside the installed probe app** while **`dumpsys` / `logcat` / UI observation stays on the ADB host**, CatDroid cleanly separates:
+- `ok` — whether CatDroid itself transported and ran the command without tooling failure, and
+- `outcome` — what Android actually enforced (`allowed`, `denied`, `target_exception`, `target_died`, `timeout`, or `not_found`), plus extracted `missing_permission` hints.
 
-## Requirements
+---
 
-- Linux/macOS host with `adb` (Android platform-tools 34+).
-- JDK 11+ (`javac`) and Android build-tools `d8` for `dex run`; an `android.jar` from
-  `$ANDROID_HOME/platforms/android-*/`.
-- Python 3.11+ and [uv](https://docs.astral.sh/uv/) (or plain `pip`).
-- A device you are authorised to test, with USB debugging enabled.
+## What You Can Do With CatDroid
 
-`catdroid doctor --json` reports exactly what is missing.
+### 1. Bug Bounty & Android SRC Auditing
+Map an app's attack surface from both ADB (`dumpsys` + pure-Python AXML parser) and the zero-permission sandbox (`surface`, `vis deeplinks`), probe exported components and raw Binder interfaces (`activity`, `broadcast`, `provider`, `service`, `binder`, `socket`), capture leaked `PendingIntent`s (`sink` / `bait`), and export bounded `sweep` / `diff` / `report` bundles (`evidence.json` + `report.md`).
 
-## Install
+### 2. Autonomous AI Security Auditing (MCP 2.0)
+Start `catdroid mcp` to expose **16 orthogonal, token-budgeted tools** and **3 read-only resources** (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`) to Claude Code, Cursor, Codex, or any MCP-compatible agent. An agent can spawn isolated probe personas (`--alias`), map attack surfaces, verify exploitability across permission presets or work profiles, and clean up automatically.
+
+### 3. In-Memory Java Probes (`dex run`)
+Write a plain Java class against `Context` or `ProbeContext`, compile on the host with `javac` + `d8` (SHA-256 cached), and run it directly in memory inside the probe's `InMemoryDexClassLoader` — no APK rebuild. Maintain stateful named sessions and clean up background threads on demand (`catdroid dex reset --session s1 --clear-state --interrupt-all --json`).
+
+### 4. Automated PoC Video & Evidence Recording (`catdroid demo`)
+Define declarative JSON UI steps (`show_app_permissions`, `launch_from_app_info`, `input`, `tap`, `wait_text`, `swipe`, `capture_evidence`) and run `catdroid demo run` to produce a reproducible MP4 screen recording with touch indicators, PNG screenshots, XML UI dumps, execution trace JSON, and SHA-256 checksums.
+
+---
+
+## 5-Minute Quick Start
+
+### Prerequisites
+
+- **Host OS**: Linux or macOS with Python **3.11+** and [uv](https://docs.astral.sh/uv/) (or `pip`)
+- **Device connection**: `adb` (Android platform-tools 34+) connected to an authorized, non-rooted Android **10–17** device with USB debugging enabled
+- **Optional (only for `dex run` / rebuilding the Java agent)**: JDK 11+ (`javac`) and Android SDK `build-tools` (`d8`, `aidl`) + `android.jar`
+
+### Install
 
 ```bash
-git clone https://github.com/HeouDonkey/catdroid.git catdroid && cd catdroid/cli
-uv sync                 # runtime + dev deps (mcp, typer, rich, pydantic, cryptography)
-uv run catdroid doctor  # toolchain + agent DEX + devices
+git clone https://github.com/HeouDonkey/catdroid.git
+cd catdroid/cli
+uv sync
 ```
 
-Plain pip (from a local checkout or directly from GitHub):
+Or install directly with `pip`:
 
 ```bash
-pip install ./cli        # exposes the `catdroid` entry point
+pip install ./cli
+# Or from GitHub:
 pip install "git+https://github.com/HeouDonkey/catdroid.git#subdirectory=cli"
 ```
 
-Optional shell completion: `catdroid --install-completion`.
-
-## Quick start
-
-> In an installed environment use `catdroid ...`; in a repo dev checkout run `uv run --project cli catdroid ...` (or `cd cli && uv run catdroid ...`).
+### First Run (6 Commands)
 
 ```bash
-export CATDROID_SERIAL=<serial>        # scopes devices/doctor & commands before probing any other device
+export CATDROID_SERIAL=<your-device-serial>   # optional if only one device is attached
 
-catdroid devices --users --json        # probes only CATDROID_SERIAL (use --all to probe every device)
-catdroid doctor --json                 # adb/javac/d8/android.jar/agent DEX (respects -s/CATDROID_SERIAL)
-catdroid spawn --alias hunt1 --json    # derives dev.catdroid.agent.hunt1, signs v2, installs, pings
-catdroid spawn --alias hunt2 --perm-preset network,contacts --grant --json  # add --unlock-pin-file <path|-> if locked
-catdroid install ./target.apk --grant --reinstall-on-conflict --json
-catdroid uninstall com.example.poc --json # symmetric standalone package uninstall (also --user <id>)
-catdroid unlock --state-only --json    # inspect wakefulness, keyguard, and TrustManager deviceLocked state
-catdroid unlock --unlock-pin-file ./pin.txt --json # wake screen and unlock PIN via stdin (never logged)
-catdroid ui confirm --kind auto --json # hands-free confirm for install/perm popups
-catdroid ui dump --clickable-only --json # inspect foreground UI hierarchy (pickers/SAF)
-catdroid ui tap --text Allow --wait 5 --json # selector-based tap (also swipe/key/text)
-catdroid ui screenshot screen.png --json # capture PNG screenshot via ADB screencap
-catdroid demo schema --json            # inspect all declarative demo ops, selectors, and defaults (offline)
-catdroid demo init --out demo.json --json # generate a starter demo scenario template
-catdroid demo validate --scenario demo.json --json # offline declarative scenario check
-catdroid demo run --scenario demo.json --output-dir ./demo-out --strict --json # ADB MP4 + UI automation (--strict fails on fallbacks/warnings)
-catdroid perm presets --json           # list 15 built-in composable presets + AppOps
-catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --alias hunt1 --json # also reports OS auto_added_permissions
-catdroid perm request READ_CONTACTS --alias hunt1 --json
-catdroid perm revoke --all --alias hunt1 --json
-catdroid perm set --preset zero --alias hunt1 --json
-catdroid env --json                    # uid/pid/SELinux/permissions/sandbox dirs
-catdroid vis packages --filter com.target --json
-catdroid surface com.target.app --json # dumpsys + manifest path-permissions + sandbox visibility diff
+# 1. Verify toolchain & connected device readiness
+uv run catdroid doctor --json
+
+# 2. Synthesize, sign, install, and ping a zero-permission probe persona
+uv run catdroid spawn --alias hunt1 --json
+
+# 3. Map target attack surface (dumpsys + parsed manifest + sandbox visibility diff)
+uv run catdroid surface com.target.app --json
+
+# 4. Test an exported ContentProvider as a real zero-permission app
+uv run catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --json
+
+# 5. Run a bounded attack-surface sweep or generate an evidence bundle
+uv run catdroid sweep com.target.app --limit 30 --json
+
+# 6. Always remove your throwaway probe when done
+uv run catdroid despawn --alias hunt1 --json
 ```
 
-Probe components directly:
+### What the Output Looks Like
 
-```bash
-catdroid activity start --component com.target/.SecretActivity --for-result --persist-grant --auto-read-uri --json
-catdroid broadcast send --action com.target.ACTION --extra "token=s:abc" --ordered --json
-catdroid broadcast listen --action com.target.ACTION --duration-ms 8000 --json
-catdroid provider call --uri content://com.target.provider/item/1 --method getSecret --json # positional URI or --uri; auto-injects extras["uri"]
-catdroid service bind --action com.target.ACTION --json
-catdroid service msg --handle-id sc_001 --what 1 --data cmd=s:dump --expect-reply --json
-catdroid binder list --json
-catdroid binder inspect --service activity --filter Monkey --json
-catdroid binder invoke --service activity --method isUserAMonkey --json
-catdroid binder transact --service activity --method isUserAMonkey --reply bool --json
-catdroid socket probe com.target.socket --namespace abstract --json
-catdroid bait provider --column _id --rows-json '[{"_id":"1"}]' --text bait --apply-updates --json
-catdroid sink events --limit 50 --json
-catdroid sink pending-intents --json
-catdroid sink fire-pi pi_001 --action com.target.ACTION --json
-catdroid vis deeplinks com.target.app --limit 25 --json
-catdroid provider audit content://com.target.provider --check-write --json
+Every command returns a consistent JSON envelope when `--json` is passed. When a probe succeeds in executing and hits a target permission boundary, `ok` stays `true` while `outcome` explains what Android did:
+
+```json
+// Vulnerable: zero-permission probe read rows from an exported provider
+{
+  "ok": true,
+  "outcome": "allowed",
+  "data": {
+    "row_count": 3,
+    "rows": [{"id": 1, "token": "eyJhbGci..."}]
+  },
+  "error": null
+}
 ```
 
-Campaigns scale the same primitives into bounded, reviewable runs:
-
-```bash
-catdroid sweep com.target.app --limit 30 --json
-catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode sweep --json
-catdroid diff com.target.app --left-user 0 --right-user 10 --json   # owner vs work profile
-catdroid report --target com.target.app --out catdroid-evidence --include-sweep --json
+```json
+// Properly protected: Android enforced the custom signature/runtime permission
+{
+  "ok": true,
+  "outcome": "denied",
+  "data": {
+    "missing_permission": "com.target.permission.READ_SECRETS"
+  },
+  "error": {
+    "code": "ERR_PROVIDER_PERMISSION",
+    "message": "SecurityException reading content://com.target.provider/secret"
+  }
+}
 ```
 
-Always finish with `catdroid despawn --alias hunt1 --json` and confirm:
+> Want every command and flag grouped by task? See the **[CLI Cookbook](docs/QUICKSTART.md)**.
 
-```bash
-adb shell pm list packages | grep catdroid   # expect nothing
-adb forward --list                            # expect empty
-```
+---
 
-## In-memory Java (`dex run`)
+## Python SDK & MCP 2.0
 
-Compile on the host (`aidl` + `javac --release 11` + `d8 --min-api 29`, SHA-256 cached) and
-execute from an `InMemoryDexClassLoader` inside the probe — no APK rebuild (`HiddenApiBypass` is
-enabled by default; pass `--no-exempt-hidden-api` to disable):
-
-```bash
-catdroid dex run --file examples/dex_standalone_env.java \
-  --class dev.catdroid.examples.StandaloneEnv --json
-
-catdroid dex run --file examples/dex_service_probe.java \
-  --class dev.catdroid.examples.ServiceProbe --arg service=activity --json
-
-catdroid dex run --file Probe.java --cp framework-stubs.jar --aidl ICustom.aidl --session s1 --json
-catdroid dex run --session s1 --class dev.catdroid.examples.Probe --method poll --json
-catdroid dex status --session s1 --stack --json
-catdroid dex reset --session s1 --clear-state --interrupt-all --json   # also stops s1's background threads
-```
-
-Supported entrypoints:
-
-```java
-public static JSONObject run(android.content.Context ctx, org.json.JSONObject args)
-public static JSONObject run(dev.catdroid.agent.api.ProbeContext ctx)
-```
-
-`ProbeContext` exposes `getService`, `getHandle`, `registerBinder`, `ensureHiddenApiExempt`,
-`state`/`getState`/`putState`/`removeState` (shared across calls in the same epoch),
-`log`, `epoch`, and the agent `Context`.
-
-## Python SDK
+### Python SDK
 
 ```python
 from catdroid import CatDroidSession, ManifestSpec
@@ -183,96 +171,49 @@ try:
     session.spawn(spec, alias="hunt1", install_timeout=60.0)
     print(session.env()["data"]["selinux_context"])
     print(session.surface("com.target.app")["data"]["resolver_components"])
-    dex = session.dex_run_java(code=open("Snippet.java").read(), class_name="demo.Snippet")
-    print(dex["data"]["value"], dex["compile"]["size_bytes"])
 finally:
     session.despawn(alias="hunt1", pkg="dev.catdroid.demo")
 ```
 
-Run the full example: `python examples/sdk_quickstart.py [serial] [target_package]`.
+Run the full walkthrough: `python examples/sdk_quickstart.py [serial] [target_package]`.
 
-## MCP server
+### MCP 2.0 Server
 
-```bash
-catdroid mcp     # stdio JSON-RPC; stdout is reserved for the protocol
-```
+Add CatDroid to your MCP client configuration (stdout is reserved strictly for JSON-RPC):
 
 ```json
-{"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
+{
+  "mcpServers": {
+    "catdroid": {
+      "command": "catdroid",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-Tools: `catdroid_devices` (honors `CATDROID_SERIAL`, optional `serial` / `all_devices`),
-`catdroid_device` (`install_apk` / `uninstall_apk` / `unlock` / `lock_state`),
-`catdroid_spawn` (`spawn` / `despawn`, plus `unlock_pin_file`),
-`catdroid_perm` (`presets` / `status` / `grant` / `revoke` / `set` / `request`),
-`catdroid_recon`,
-`catdroid_ui` (`confirm` / `dump` / `tap` / `wait` / `swipe` / `key` / `text` / `screenshot`),
-`catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
-`catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
-`catdroid_dex_run`,
-`catdroid_campaign` (`sweep` / `diff` / `deeplinks` / `provider_audit` / `batch` / `report`), and
-`catdroid_demo` (`schema` / `validate` / `run`). `batch` runs 1–25 ops sequentially over the
-keep-alive connection with optional `stop_on_error`. Three read-only resources are also
-exposed for cheap orientation: `catdroid://devices`, `catdroid://presets`, and
-`catdroid://probes`. Errors come back as JSON (`ok: false`), never as protocol failures;
-oversized results are trimmed with `"_truncated": true` to protect the model context.
+Read **[`docs/MCP.md`](docs/MCP.md)** for all **16 orthogonal tools** (`catdroid_devices`, `catdroid_device`, `catdroid_spawn`, `catdroid_perm`, `catdroid_recon`, `catdroid_ui`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`, `catdroid_campaign`, `catdroid_demo`) and the 3 read-only orientation resources.
 
-## Architecture
+---
 
-The host is a layered, plugin-extensible Python package:
+## Documentation Hub
 
-- `catdroid/core/` — stdlib-only foundation (`errors`, canonical `envelope`, and generic `NamedRegistry`).
-- `catdroid/adb/` — focused single-purpose host services: `transport` (`AdbTransport` & port-forward cache),
-  `inventory` (`DeviceInventory`), `lockscreen` (`LockscreenController` using universal observable-state
-  wake/unlock handling without ROM-specific branches), `installer` (`ApkInstaller`), unified
-  `ui_hierarchy` + `ui_driver` (`UiDriver`), `ui_confirm`, `observer`, `surface`, and composed `AdbClient`.
-- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_ui`, `_recon`, `_ipc`,
-  `_lowlevel`, `_perm`, `_campaign`, `_demo`) composed by `CatDroidSession`.
-- `catdroid/cli/cmd_*.py` — split Typer command groups (`recon`, `activity`, `broadcast`,
-  `provider`, `service`/`handle`, `sink`/`bait`, `m3`, `perm`, `ui`, `campaign`, `demo`) plus `unlock`.
-- `catdroid/mcp/tools_*.py` — 16 orthogonal MCP tools (`core`, `ui`, `ipc`, `lowlevel`, `campaign`, `demo`);
-  `catdroid/campaign/` — sweeper, diff engine, and report renderer.
-- `catdroid/demo/` — native ADB `screenrecord` (`recorder.py`), registry-driven `scenario.py`/`runner.py`,
-  and extensible `demo/ops/` (`DemoOp` subclasses decorated with `@register_demo_op` auto-wire schema,
-  validation, and execution with zero runner/scenario edits).
-- `catdroid/spawn/` — pure-Python AXML synthesis **and parsing** (components, intent filters,
-  permissions, FileProvider paths); `catdroid/protocol/` — NDJSON protocol and `ParcelCodec`.
+| Guide | What You Will Find |
+| --- | --- |
+| [**CLI Cookbook (`docs/QUICKSTART.md`)**](docs/QUICKSTART.md) | Organized command reference: device/unlock, permissions, surface recon, IPC, Binder, `dex run`, UI automation, demo recording, and campaigns |
+| [**MCP Server Guide (`docs/MCP.md`)**](docs/MCP.md) | Client setup, all 16 tools & 3 resources, `batch` mode, and token-budgeting semantics |
+| [**Extending CatDroid (`docs/EXTENDING.md`)**](docs/EXTENDING.md) | Layered architecture DAG, `@register_demo_op` plugins, adding ADB services / SDK mixins / CLI & MCP tools, rebuilding the Java agent |
+| [**Technical Spec (`docs/SPEC.md`)**](docs/SPEC.md) | Deep architecture: binary AXML synthesizer & parser, UID-gated NDJSON protocol, BAL trampoline, `HiddenApiBypass` fallback chain |
+| [**Agent Hunting Playbook (`skills/catdroid/SKILL.md`)**](skills/catdroid/SKILL.md) | Step-by-step autonomous security auditing workflow, typed Parcel shorthands, and DEX templates |
+| [**Examples (`examples/`)**](examples) | Java `dex run` snippets, `sdk_quickstart.py`, and declarative [`demo_scenario.json`](examples/demo_scenario.json) |
+| [**Contributing (`CONTRIBUTING.md`)**](CONTRIBUTING.md) | Dev setup, invariants, test execution, and PR checklist |
+| [**Security (`SECURITY.md`)**](SECURITY.md) | Authorized testing boundaries, reproducible DEX build verification, and disclosure policy |
+| [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) | Release history and recent enhancements |
 
-`AgentClient` keeps the NDJSON socket alive and reuses a cached `adb forward` per probe, so
-sweeps, diffs, and MCP `batch` runs avoid reconnect cost, while warming cold connections before
-non-idempotent ops and guarding against unsafe retries (`ERR_AMBIGUOUS_EXECUTION`,
-`CommandRouter` same-epoch request-ID deduplication). `ProviderHandler` distinguishes missing or
-invisible providers (`not_found`) from exported/permission denials (`denied`, `ERR_PROVIDER_PERMISSION`
-with `missing_permission`); `--queries-*` declares Android 11+ `<queries>` package visibility only
-and never grants access permissions. `SinkStore` atomically persists bait routes and captured sink
-events in app-private files across probe process restarts. `ParcelCodec` covers the usual
-primitives plus `parcelable:clip_data`, `parcelable:pending_intent`, and `parcelable:pfd`.
+---
 
-## Documentation
+## Safety & License
 
-- [`docs/SPEC.md`](docs/SPEC.md) — architecture, security model, protocol, roadmap.
-- [`skills/catdroid/SKILL.md`](skills/catdroid/SKILL.md) — agent hunting playbook: loop, outcome
-  semantics, typed Parcel shorthand, DEX templates.
-- [`examples/`](examples) — DEX snippets, SDK quickstart, and declarative [`demo_scenario.json`](examples/demo_scenario.json).
-- [`SECURITY.md`](SECURITY.md) — authorized testing scope, reproducible agent DEX verification, and vulnerability disclosure.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, invariants, and PR checklist.
-- [`CHANGELOG.md`](CHANGELOG.md) — release history.
-- Reproducible agent DEX: `python3 scripts/build_agent.py` rebuilds
-  `cli/src/catdroid/assets/agent-classes.dex` and `catdroid-api.jar` directly from `agent/src/`.
-
-## Safety and limitations
-
-CatDroid is for **authorised security testing only**. It installs a real app on the device;
-only use devices you own or have explicit permission to test. Prefer `targetSdk >= 30` on
-production devices, use one alias per investigation, and always despawn.
-
-No root, no hooking, no decompilation: results reflect the probe's real app sandbox
-(zero permissions by default, or the permission combination configured via `--perm` /
-`--perm-preset` / `catdroid perm`). Hidden-API access uses a pure-Java `HiddenApiBypass` fallback
-chain (`unsafe_dynamic` → `double_reflection` → `direct_reflection`, best-effort across ROMs). Guarded UI auto-confirmation (`--auto-confirm`) taps
-safe installer/permission confirmation buttons only and aborts immediately (`ERR_INSTALL_REQUIRES_AUTH`)
-if password/PIN/account verification appears.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+- **Authorized security testing only.** CatDroid installs a real probe APK on the target device; use only devices you own or have explicit permission to test, prefer `targetSdk >= 30`, isolate investigations with `--alias`, and always run `catdroid despawn` afterward.
+- Guarded UI confirmation (`catdroid ui confirm` / `--auto-confirm`) only taps safe installer/permission prompts and immediately aborts (`ERR_INSTALL_REQUIRES_AUTH`) if credential/account prompts appear.
+- Licensed under the [MIT License](LICENSE).

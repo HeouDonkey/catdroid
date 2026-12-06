@@ -2,6 +2,24 @@
 
 All notable changes to CatDroid are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Brand visual identity & bilingual documentation**:
+  - Vector app icon, dark/light wordmarks, and GitHub Social Preview assets under `docs/assets/`.
+  - User-oriented `README.md` (with comparison table, architecture diagram, concrete use cases, and JSON output examples) + Simplified Chinese `README.zh-CN.md`.
+  - Modular guides: `docs/QUICKSTART.md` (CLI Cookbook), `docs/MCP.md` (16-tool MCP reference), and `docs/EXTENDING.md` (architecture DAG & `@register_demo_op` plugin recipes).
+- **Host modularity & plugin architecture**:
+  - `catdroid.core` foundation (`errors`, `envelope`, generic `NamedRegistry`).
+  - Single-purpose `catdroid.adb` services (`transport`, `inventory`, `lockscreen`, `installer`, unified `ui_hierarchy` + `ui_driver` `UiDriver`) composed by `AdbClient` and exposed via `CatDroidSession` sub-handles.
+  - Extensible `catdroid.demo.ops` registry (`DemoOp` + `@register_demo_op`) auto-wiring `demo schema`, `demo validate`, and `demo run`.
+  - Top-level `catdroid unlock` CLI command (`--state-only`, `--unlock-pin-file`) and MCP `catdroid_device(action="unlock"|"lock_state")`.
+- **16 orthogonal MCP 2.0 tools**: split `catdroid_device`, `catdroid_ui`, and `catdroid_demo` cleanly out of `catdroid_spawn` and `catdroid_campaign`, plus 3 read-only resources (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`).
+
+### Changed
+- Universal observable-state wake and anti-mistouch dismissal in `LockscreenController` with structured `ERR_ENVIRONMENT_BLOCKED` / `ERR_UNLOCK_FAILED` fail-fast handling and zero ROM-specific code branches.
+- Split CLI command modules (`cmd_activity`, `cmd_broadcast`, `cmd_provider`, `cmd_service`, `cmd_sink_bait`, `cmd_ui`, `cmd_perm`) and SDK `_ui` mixin.
+
 ## [0.1.0] - 2026-12-03
 
 Initial open-source release of CatDroid — an AI-agent-native, zero-permission dynamic security

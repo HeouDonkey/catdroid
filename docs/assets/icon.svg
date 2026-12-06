@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="catdroid-icon-title">
+  <title id="catdroid-icon-title">CatDroid Icon</title>
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111C2D"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#3DDC84" stop-opacity="0.20"/>
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="emeraldGrad" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="32%" stop-color="#3DDC84"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="eyeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A7F3D0"/>
+      <stop offset="100%" stop-color="#3DDC84"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3DDC84" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#3DDC84" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rounded squircle container -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bgGrad)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ambientGlow)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none" stroke="url(#borderGrad)" stroke-width="3"/>
+
+  <!-- Subtle sandbox frame corners -->
+  <g stroke="#3DDC84" stroke-opacity="0.22" stroke-width="3" stroke-linecap="round" fill="none">
+    <path d="M 78 106 L 78 86 Q 78 78 86 78 L 106 78"/>
+    <path d="M 406 78 L 426 78 Q 434 78 434 86 L 434 106"/>
+    <path d="M 78 406 L 78 426 Q 78 434 86 434 L 106 434"/>
+    <path d="M 406 434 L 426 434 Q 434 434 434 426 L 434 406"/>
+  </g>
+
+  <!-- CatDroid fused Cyber-Cat x Android Probe emblem -->
+  <g id="emblem">
+    <!-- Main head silhouette (emerald dome + pointed ears + shield chin) -->
+    <path d="
+      M 186 176
+      C 166 142 150 118 138 102
+      C 131 93 118 98 117 110
+      C 113 154 102 204 102 254
+      C 102 338 168 398 256 406
+      C 344 398 410 338 410 254
+      C 410 204 399 154 395 110
+      C 394 98 381 93 374 102
+      C 362 118 346 142 326 176
+      Q 256 158 186 176
+      Z
+    " fill="url(#emeraldGrad)"/>
+
+    <!-- Inner ear dark notches -->
+    <path d="M 134 134 C 145 147 156 161 166 178 C 151 182 138 187 127 195 C 127 173 130 153 134 134 Z" fill="#0D1526"/>
+    <path d="M 378 134 C 367 147 356 161 346 178 C 361 182 374 187 385 195 C 385 173 382 153 378 134 Z" fill="#0D1526"/>
+
+    <!-- Inner dark probe visor -->
+    <path d="
+      M 148 214
+      Q 256 194 364 214
+      C 377 217 384 228 383 252
+      C 380 322 328 369 256 376
+      C 184 369 132 322 129 252
+      C 128 228 135 217 148 214
+      Z
+    " fill="#0B1220"/>
+
+    <!-- Symmetrical glowing cat eyes (angled sharp alert slits) -->
+    <path d="M 164 250 Q 204 242 232 272 Q 198 294 166 266 Q 160 258 164 250 Z" fill="url(#eyeGrad)"/>
+    <path d="M 348 250 Q 308 242 280 272 Q 314 294 346 266 Q 352 258 348 250 Z" fill="url(#eyeGrad)"/>
+
+    <!-- Crisp eye highlight pupils/reflections -->
+    <circle cx="195" cy="264" r="5" fill="#0B1220" opacity="0.65"/>
+    <circle cx="317" cy="264" r="5" fill="#0B1220" opacity="0.65"/>
+
+    <!-- Geometric nose / probe diamond -->
+    <path d="M 244 296 L 268 296 L 256 312 Z" fill="#3DDC84"/>
+
+    <!-- Minimal probe prompt chevron beneath nose -->
+    <path d="M 228 327 Q 242 339 256 325 Q 270 339 284 327" fill="none" stroke="#3DDC84" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9"/>
+
+    <!-- Symmetrical minimal signal whiskers -->
+    <g stroke="#3DDC84" stroke-width="5.5" stroke-linecap="round" stroke-opacity="0.72">
+      <line x1="110" y1="274" x2="150" y2="282"/>
+      <line x1="115" y1="298" x2="152" y2="298"/>
+      <line x1="402" y1="274" x2="362" y2="282"/>
+      <line x1="397" y1="298" x2="360" y2="298"/>
+    </g>
+  </g>
+</svg>

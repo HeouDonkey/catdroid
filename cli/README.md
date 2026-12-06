@@ -1,11 +1,8 @@
 # CatDroid
 
-**AI-agent-native, zero-permission dynamic security probe for non-rooted Android (API 29–37).**
+**Test Android apps from a real zero-permission attacker's perspective — on any normal, non-rooted phone — via CLI, Python SDK, or MCP 2.0.**
 
-CatDroid installs a morphed third-party probe APK synthesized in pure Python and executes every
-IPC, Binder, ContentProvider, service, broadcast, socket, and in-memory DEX probe from inside
-that real `untrusted_app` sandbox — paired with host-side `dumpsys`/AXML inspection and logcat/AVC
-observation.
+CatDroid synthesizes and signs a throwaway zero-permission probe APK in pure Python (no root, no Frida, no Gradle) and runs IPC, Binder, ContentProvider, socket, and in-memory Java DEX probes *inside that real `untrusted_app` sandbox* — paired with host-side `dumpsys`/AXML inspection, `logcat`/AVC observation, and automated MP4 PoC demo recording.
 
 ## Quick Start
 
@@ -25,15 +22,14 @@ catdroid despawn --alias hunt1 --json
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Exposes 13 token-budgeted tools (`catdroid_devices`, `catdroid_spawn`, `catdroid_perm`,
-`catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
-`catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
-`catdroid_dex_run`, `catdroid_campaign`) plus 3 read-only resources (`catdroid://devices`,
-`catdroid://presets`, `catdroid://probes`).
+Exposes **16 orthogonal, token-budgeted tools** (`catdroid_devices`, `catdroid_device`, `catdroid_spawn`, `catdroid_perm`, `catdroid_recon`, `catdroid_ui`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`, `catdroid_campaign`, `catdroid_demo`) plus **3 read-only resources** (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`).
 
 ## Links
 
-- Repository & full documentation: https://github.com/HeouDonkey/catdroid
-- Architecture & security model: https://github.com/HeouDonkey/catdroid/blob/main/docs/SPEC.md
-- Agent hunting playbook: https://github.com/HeouDonkey/catdroid/blob/main/skills/catdroid/SKILL.md
-- Security policy: https://github.com/HeouDonkey/catdroid/blob/main/SECURITY.md
+- Repository & overview: https://github.com/HeouDonkey/catdroid
+- CLI Cookbook: https://github.com/HeouDonkey/catdroid/blob/main/docs/QUICKSTART.md
+- MCP Server Guide: https://github.com/HeouDonkey/catdroid/blob/main/docs/MCP.md
+- Architecture & Extending: https://github.com/HeouDonkey/catdroid/blob/main/docs/EXTENDING.md
+- Technical Specification: https://github.com/HeouDonkey/catdroid/blob/main/docs/SPEC.md
+- Agent Hunting Playbook: https://github.com/HeouDonkey/catdroid/blob/main/skills/catdroid/SKILL.md
+- Security Policy: https://github.com/HeouDonkey/catdroid/blob/main/SECURITY.md

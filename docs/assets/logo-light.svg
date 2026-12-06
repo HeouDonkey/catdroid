@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 156" width="640" height="156" role="img" aria-labelledby="catdroid-logo-light-title">
+  <title id="catdroid-logo-light-title">CatDroid</title>
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111C2D"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#3DDC84" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="emeraldGrad" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="32%" stop-color="#3DDC84"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="eyeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A7F3D0"/>
+      <stop offset="100%" stop-color="#3DDC84"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#16A34A" stop-opacity="0.70"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.50"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Left icon badge scaled to 124x124 at (16, 16) -->
+  <g transform="translate(16, 16) scale(0.2421875)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bgGrad)"/>
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ambientGlow)"/>
+    <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="url(#borderGrad)" stroke-width="6"/>
+    <path d="
+      M 186 176
+      C 166 142 150 118 138 102
+      C 131 93 118 98 117 110
+      C 113 154 102 204 102 254
+      C 102 338 168 398 256 406
+      C 344 398 410 338 410 254
+      C 410 204 399 154 395 110
+      C 394 98 381 93 374 102
+      C 362 118 346 142 326 176
+      Q 256 158 186 176
+      Z
+    " fill="url(#emeraldGrad)"/>
+    <path d="M 134 134 C 145 147 156 161 166 178 C 151 182 138 187 127 195 C 127 173 130 153 134 134 Z" fill="#0D1526"/>
+    <path d="M 378 134 C 367 147 356 161 346 178 C 361 182 374 187 385 195 C 385 173 382 153 378 134 Z" fill="#0D1526"/>
+    <path d="
+      M 148 214
+      Q 256 194 364 214
+      C 377 217 384 228 383 252
+      C 380 322 328 369 256 376
+      C 184 369 132 322 129 252
+      C 128 228 135 217 148 214
+      Z
+    " fill="#0B1220"/>
+    <path d="M 164 250 Q 204 242 232 272 Q 198 294 166 266 Q 160 258 164 250 Z" fill="url(#eyeGrad)"/>
+    <path d="M 348 250 Q 308 242 280 272 Q 314 294 346 266 Q 352 258 348 250 Z" fill="url(#eyeGrad)"/>
+    <path d="M 244 296 L 268 296 L 256 312 Z" fill="#3DDC84"/>
+    <path d="M 228 327 Q 242 339 256 325 Q 270 339 284 327" fill="none" stroke="#3DDC84" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g stroke="#3DDC84" stroke-width="6.5" stroke-linecap="round" stroke-opacity="0.78">
+      <line x1="110" y1="274" x2="150" y2="282"/>
+      <line x1="115" y1="298" x2="152" y2="298"/>
+      <line x1="402" y1="274" x2="362" y2="282"/>
+      <line x1="397" y1="298" x2="360" y2="298"/>
+    </g>
+  </g>
+
+  <!-- Wordmark + Subtitle for Light Mode -->
+  <text x="164" y="84" font-family="'Adwaita Sans', 'DejaVu Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="72" font-weight="800" letter-spacing="-1.5">
+    <tspan fill="#0F172A">Cat</tspan><tspan fill="#16A34A">Droid</tspan>
+  </text>
+  <text x="167" y="118" font-family="'CaskaydiaMono Nerd Font', 'Adwaita Mono', 'DejaVu Sans Mono', monospace" font-size="16" font-weight="600" letter-spacing="2.4" fill="#475569">ZERO-PERM ANDROID SECURITY PROBE</text>
+</svg>
