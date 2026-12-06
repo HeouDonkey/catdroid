@@ -74,3 +74,25 @@ class _SessionBase:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
+
+    @property
+    def transport(self) -> Any:
+        return getattr(self.adb, "transport", self.adb)
+
+    @property
+    def inventory(self) -> Any:
+        return getattr(self.adb, "inventory", self.adb)
+
+    @property
+    def lockscreen(self) -> Any:
+        return getattr(self.adb, "lockscreen", self.adb)
+
+    @property
+    def installer(self) -> Any:
+        return getattr(self.adb, "installer", self.adb)
+
+    @property
+    def ui_driver(self) -> Any:
+        from catdroid.adb.ui_driver import UiDriver
+
+        return UiDriver(self.adb)

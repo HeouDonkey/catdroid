@@ -44,6 +44,7 @@ from catdroid.sdk._lifecycle import _LifecycleMixin
 from catdroid.sdk._lowlevel import _LowLevelMixin
 from catdroid.sdk._perm import _PermMixin
 from catdroid.sdk._recon import _ReconMixin
+from catdroid.sdk._ui import _UiMixin
 
 __all__ = [
     "AdbClient",
@@ -78,6 +79,7 @@ __all__ = [
 
 class CatDroidSession(
     _LifecycleMixin,
+    _UiMixin,
     _ReconMixin,
     _IpcMixin,
     _LowLevelMixin,

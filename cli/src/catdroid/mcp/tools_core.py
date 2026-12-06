@@ -1,4 +1,4 @@
-"""MCP tools: devices/doctor, spawn/install/despawn/ui_confirm, composable permissions, recon."""
+"""MCP tools: devices/doctor, device package/lock management, probe spawn/despawn, permissions, recon."""
 
 from __future__ import annotations
 
@@ -60,7 +60,83 @@ def catdroid_devices(
 
 
 # ---------------------------------------------------------------------------
-# 2. Spawn / install_apk / despawn / ui_confirm
+# 2. Device APK & lockscreen management
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool(
+    name="catdroid_device",
+    description=(
+        "Manage APKs and screen lock state on the target device. "
+        "action='install_apk' installs an existing local APK file at apk_path (with optional "
+        "unlock_pin_file and UI auto-confirmation); action='uninstall_apk' uninstalls pkg; "
+        "action='lock_state' reports wakefulness, keyguard, and TrustManager deviceLocked state; "
+        "action='unlock' wakes the screen and unlocks the keyguard using unlock_pin_file (file or '-' for stdin)."
+    ),
+)
+@_guard
+def catdroid_device(
+    action: str,
+    serial: str | None = None,
+    user_id: int | None = None,
+    apk_path: str | None = None,
+    pkg: str | None = None,
+    bypass_low_target_sdk: bool | None = None,
+    grant_permissions: bool = False,
+    reinstall_on_conflict: bool = False,
+    auto_confirm: bool = True,
+    install_timeout: float = 35.0,
+    unlock_pin_file: str | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    import catdroid.mcp.server as _srv_mod
+
+    op = (action or "").strip().lower()
+    session_kwargs: dict[str, Any] = {"serial": serial, "timeout_s": timeout_s}
+    if user_id is not None:
+        session_kwargs["user_id"] = user_id
+
+    if op == "install_apk":
+        if not apk_path:
+            raise ValueError("apk_path is required when action='install_apk'")
+        explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
+        session = _srv_mod.CatDroidSession(**session_kwargs)
+        install_kwargs: dict[str, Any] = {
+            "package_name": explicit_pkg,
+            "bypass_low_target_sdk": bypass_low_target_sdk,
+            "grant_permissions": grant_permissions,
+            "reinstall_on_conflict": reinstall_on_conflict,
+            "auto_confirm": auto_confirm,
+            "install_timeout": install_timeout,
+        }
+        if unlock_pin_file is not None:
+            install_kwargs["unlock_pin_file"] = unlock_pin_file
+        return session.install_apk(apk_path, **install_kwargs)
+
+    if op == "uninstall_apk":
+        target_pkg = (pkg or "").strip()
+        if not target_pkg:
+            raise ValueError("pkg is required when action='uninstall_apk'")
+        session = _srv_mod.CatDroidSession(**session_kwargs)
+        return session.uninstall_apk(target_pkg)
+
+    if op == "lock_state":
+        session = _srv_mod.CatDroidSession(**session_kwargs)
+        return session.lock_state()
+
+    if op == "unlock":
+        if not unlock_pin_file:
+            raise ValueError("unlock_pin_file is required when action='unlock'")
+        session = _srv_mod.CatDroidSession(**session_kwargs)
+        return session.unlock_device(pin_file=unlock_pin_file)
+
+    raise ValueError(
+        "catdroid_device action must be 'install_apk', 'uninstall_apk', 'unlock', or 'lock_state'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2b. Spawn / despawn morphed CatDroid probe APKs
 # ---------------------------------------------------------------------------
 
 
@@ -71,15 +147,11 @@ def catdroid_devices(
         "APK Signature v2), installs it (with optional UI auto-confirm and runtime grants), and "
         "verifies wakeup ping. queries_packages/queries_actions/queries_authorities only expand "
         "Android 11+ <queries> package visibility and NEVER grant access permissions. "
-        "action='install_apk' installs an existing local APK file at apk_path. action='uninstall_apk' "
-        "uninstalls an arbitrary package specified by pkg. action='despawn' "
-        "uninstalls the probe and cleans up forwards/local state. action='ui_confirm' auto-taps "
-        "visible install/permission dialogs on the device. action='ui_dump'|'ui_tap'|'ui_wait'|"
-        "'ui_swipe'|'ui_key'|'ui_text' inspect or drive arbitrary on-screen UI (pickers, SAF dialogs). "
+        "action='despawn' uninstalls the probe and cleans up forwards/local state. "
         "For action='spawn' the probe package defaults to dev.catdroid.agent.<alias> (derived from "
         "alias; the 'default' alias keeps dev.catdroid.agent) unless pkg is given. "
         "unlock_pin_file (a file path, or '-' for stdin) unlocks a PIN-locked screen before "
-        "spawn/install_apk; the PIN is never logged."
+        "spawn; the PIN is never logged."
     ),
 )
 @_guard
@@ -111,34 +183,8 @@ def catdroid_spawn(
     grant_permissions: bool = False,
     auto_confirm: bool = True,
     reinstall_on_conflict: bool | None = None,
-    apk_path: str | None = None,
     bypass_low_target_sdk: bool | None = None,
     install_timeout: float = 35.0,
-    kind: str = "auto",
-    timeout_s: float = 8.0,
-    max_taps: int = 10,
-    text: str | None = None,
-    text_contains: str | None = None,
-    desc: str | None = None,
-    resource_id: str | None = None,
-    class_name: str | None = None,
-    ui_package: str | None = None,
-    index: int = 0,
-    x: int | None = None,
-    y: int | None = None,
-    x2: int | None = None,
-    y2: int | None = None,
-    direction: str | None = None,
-    key: str | None = None,
-    duration_ms: int = 300,
-    wait_timeout_s: float = 0.0,
-    scroll_if_needed: bool = False,
-    max_scrolls: int = 3,
-    clickable_only: bool = False,
-    limit: int = 80,
-    include_xml: bool = False,
-    include_empty: bool = False,
-    activity_match: str | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -186,103 +232,13 @@ def catdroid_spawn(
             spawn_kwargs["unlock_pin_file"] = unlock_pin_file
         return session.spawn(spec, **spawn_kwargs)
 
-    if op == "install_apk":
-        if not apk_path:
-            raise ValueError("apk_path is required when action='install_apk'")
-        explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
-        session = _srv_mod.CatDroidSession(serial=serial)
-        install_kwargs: dict[str, Any] = {
-            "package_name": explicit_pkg,
-            "bypass_low_target_sdk": bypass_low_target_sdk,
-            "grant_permissions": grant_permissions,
-            "reinstall_on_conflict": bool(reinstall_on_conflict) if reinstall_on_conflict is not None else False,
-            "auto_confirm": auto_confirm,
-            "install_timeout": install_timeout,
-        }
-        if unlock_pin_file is not None:
-            install_kwargs["unlock_pin_file"] = unlock_pin_file
-        return session.install_apk(apk_path, **install_kwargs)
-
-    if op == "uninstall_apk":
-        target_pkg = (pkg or "").strip()
-        if not target_pkg:
-            raise ValueError("pkg is required when action='uninstall_apk'")
-        session = _srv_mod.CatDroidSession(serial=serial)
-        return session.uninstall_apk(target_pkg)
-
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.
         explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
         session = _srv_mod.CatDroidSession(serial=serial, pkg=explicit_pkg, alias=alias)
         return session.despawn(alias=alias, pkg=explicit_pkg)
 
-    if op == "ui_confirm":
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_confirm(kind=kind, timeout_s=timeout_s, max_taps=max_taps)
-    if op == "ui_dump":
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_dump(
-            clickable_only=clickable_only,
-            text_contains=text_contains,
-            resource_id=resource_id,
-            package=ui_package,
-            limit=limit,
-            include_xml=include_xml,
-            include_empty=include_empty,
-        )
-    if op == "ui_tap":
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_tap(
-            text=text,
-            text_contains=text_contains,
-            desc=desc,
-            resource_id=resource_id,
-            class_name=class_name,
-            package=ui_package,
-            index=index,
-            x=x,
-            y=y,
-            wait_timeout_s=wait_timeout_s,
-            scroll_if_needed=scroll_if_needed,
-            max_scrolls=max_scrolls,
-        )
-    if op == "ui_wait":
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_wait(
-            text=text,
-            text_contains=text_contains,
-            desc=desc,
-            resource_id=resource_id,
-            class_name=class_name,
-            package=ui_package,
-            activity=activity_match,
-            timeout_s=timeout_s,
-        )
-    if op == "ui_swipe":
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_swipe(
-            direction=direction,
-            x1=x,
-            y1=y,
-            x2=x2,
-            y2=y2,
-            duration_ms=duration_ms,
-        )
-    if op == "ui_key":
-        if not key:
-            raise ValueError("key is required when action='ui_key'")
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_key(key)
-    if op == "ui_text":
-        if text is None or text == "":
-            raise ValueError("text is required when action='ui_text'")
-        session = _srv_mod._session(serial, None, None, timeout_s=timeout_s)
-        return session.ui_text(text)
-
-    raise ValueError(
-        "catdroid_spawn action must be 'spawn', 'install_apk', 'uninstall_apk', 'despawn', "
-        "'ui_confirm', 'ui_dump', 'ui_tap', 'ui_wait', 'ui_swipe', 'ui_key', or 'ui_text'"
-    )
+    raise ValueError("catdroid_spawn action must be 'spawn' or 'despawn'")
 
 
 # ---------------------------------------------------------------------------

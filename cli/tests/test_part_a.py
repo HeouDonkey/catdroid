@@ -295,6 +295,7 @@ def test_modular_facades_and_mcp_ui_confirm(monkeypatch: pytest.MonkeyPatch) -> 
     assert hasattr(cli_main, "_session_from")
     assert hasattr(cli_main, "app")
     assert hasattr(mcp_server_module, "catdroid_spawn")
+    assert hasattr(mcp_server_module, "catdroid_ui")
 
     called: dict[str, Any] = {}
 
@@ -304,8 +305,8 @@ def test_modular_facades_and_mcp_ui_confirm(monkeypatch: pytest.MonkeyPatch) -> 
             return {"ok": True, "outcome": "allowed", "data": {"status": "confirmed"}}
 
     monkeypatch.setattr(mcp_server_module, "_session", lambda *a, **k: _FakeUiSession())
-    res = mcp_server_module.catdroid_spawn(
-        action="ui_confirm",
+    res = mcp_server_module.catdroid_ui(
+        action="confirm",
         serial="S1",
         kind="permission",
         timeout_s=6.5,

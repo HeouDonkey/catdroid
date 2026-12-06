@@ -841,7 +841,7 @@ def test_f8_uninstall_sdk_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     assert json.loads(r_cli.stdout)["outcome"] == "allowed"
     assert cli_calls == [{"pkg": "com.example.poc", "serial": "SER", "timeout_s": 10.0, "user_id": 10}]
 
-    # MCP catdroid_spawn(action="uninstall_apk")
+    # MCP catdroid_device(action="uninstall_apk")
     mcp_calls: list[dict[str, Any]] = []
 
     class _FakeMcpSess:
@@ -855,11 +855,11 @@ def test_f8_uninstall_sdk_cli_and_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mcp_server_module, "CatDroidSession", _FakeMcpSess)
     from catdroid.mcp import tools_core
 
-    res_mcp = tools_core.catdroid_spawn(action="uninstall_apk", pkg="com.example.poc", serial="SER")
+    res_mcp = tools_core.catdroid_device(action="uninstall_apk", pkg="com.example.poc", serial="SER")
     assert res_mcp["ok"] is True
-    assert mcp_calls == [{"pkg": "com.example.poc", "serial": "SER"}]
+    assert mcp_calls == [{"pkg": "com.example.poc", "serial": "SER", "timeout_s": 15.0}]
 
-    res_mcp_err = tools_core.catdroid_spawn(action="uninstall_apk", serial="SER")
+    res_mcp_err = tools_core.catdroid_device(action="uninstall_apk", serial="SER")
     assert res_mcp_err["ok"] is False
     assert "pkg is required" in res_mcp_err["error"]["message"]
 

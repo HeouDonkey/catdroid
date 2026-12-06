@@ -1,4 +1,4 @@
-"""Probe lifecycle: spawn/despawn/install plus host-side UI auto-confirmation."""
+"""Probe and APK lifecycle SDK mixin: spawn, install, uninstall, despawn, lock state, and unlock."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ if TYPE_CHECKING:  # pragma: no cover - import-time only for static type checker
 
 
 class _LifecycleMixin:
-    """Build, install, uninstall, and UI-confirm flows that mutate the probe on the device."""
+    """Build, install, uninstall, and device-unlock flows that prepare or clean the target device."""
 
     def spawn(
         self,
@@ -42,7 +42,6 @@ class _LifecycleMixin:
         if unlock_pin_file is not None:
             install_kwargs["unlock_pin_file"] = unlock_pin_file
         install_res = self.adb.install_apk(apk_bytes, **install_kwargs)
-        # Clear any stale forward before updating state and verifying wakeup
         self.adb.remove_forward_for_socket(f"catdroid_{spec.package_name}")
         rec = _session_mod.state.record_spawn(self.serial, alias, meta, user_id=getattr(self, "user_id", None))
 
@@ -153,206 +152,53 @@ class _LifecycleMixin:
             "removed_state": removed_state,
         }
 
-    def ui_confirm(
-        self,
-        *,
-        kind: str = "auto",
-        timeout_s: float = 8.0,
-        max_taps: int = 10,
-    ) -> dict[str, Any]:
-        """Auto-confirm visible install or permission dialogs safely via ADB UIAutomator."""
-        import catdroid.sdk.session as _session_mod
-
+    def lock_state(self) -> dict[str, Any]:
+        """Inspect device wakefulness, keyguard, and TrustManager ``deviceLocked`` state."""
         t0 = time.monotonic()
-        res = _session_mod.auto_confirm_ui(self.adb, kind=kind, timeout_s=timeout_s, max_taps=max_taps)
+        data = self.adb.get_lock_state()
         return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "not_found"),
+            "ok": True,
+            "outcome": "allowed",
             "serial": self.serial,
             "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": (
-                {
-                    "code": "ERR_INSTALL_REQUIRES_AUTH",
-                    "message": str(res.get("reason") or "Authentication required in UI dialog"),
-                }
-                if res.get("status") == "auth_required"
-                else None
-            ),
+            "data": data,
+            "error": None,
         }
 
-    def ui_dump(
-        self,
-        *,
-        clickable_only: bool = False,
-        text_contains: str | None = None,
-        resource_id: str | None = None,
-        package: str | None = None,
-        limit: int = 80,
-        include_xml: bool = False,
-        include_empty: bool = False,
-    ) -> dict[str, Any]:
-        """Dump and normalize the current foreground UI hierarchy via ADB UIAutomator."""
-        import catdroid.sdk.session as _session_mod
-
+    def unlock_device(self, *, pin_file: str | Path) -> dict[str, Any]:
+        """Attempt wake + unlock with a PIN read from ``pin_file`` (or ``-`` for stdin)."""
         t0 = time.monotonic()
-        res = _session_mod.ui_dump(
-            self.adb,
-            clickable_only=clickable_only,
-            text_contains=text_contains,
-            resource_id=resource_id,
-            package=package,
-            limit=limit,
-            include_xml=include_xml,
-            include_empty=include_empty,
+        res = self.adb.unlock_device(pin_file)
+        unlocked = bool(res.get("unlocked")) and not bool(res.get("still_locked", False))
+        if unlocked:
+            return {
+                "ok": True,
+                "outcome": "allowed",
+                "serial": self.serial,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "data": res,
+                "error": None,
+            }
+        blocker = res.get("blocker")
+        is_env_blocked = bool(res.get("environment_blocked")) or (
+            not res.get("attempted")
+            and blocker in ("aod_or_dozing", "screen_asleep", "anti_mistouch")
         )
+        code = "ERR_ENVIRONMENT_BLOCKED" if is_env_blocked else "ERR_UNLOCK_FAILED"
+        outcome = "environment_blocked" if is_env_blocked else "denied"
         return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "allowed"),
+            "ok": False,
+            "outcome": outcome,
             "serial": self.serial,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "data": res,
-            "error": None,
-        }
-
-    def ui_tap(
-        self,
-        *,
-        text: str | None = None,
-        text_contains: str | None = None,
-        desc: str | None = None,
-        resource_id: str | None = None,
-        class_name: str | None = None,
-        package: str | None = None,
-        index: int = 0,
-        x: int | None = None,
-        y: int | None = None,
-        wait_timeout_s: float = 0.0,
-        scroll_if_needed: bool = False,
-        max_scrolls: int = 3,
-    ) -> dict[str, Any]:
-        """Tap a UI element by selector or coordinates via ADB."""
-        import catdroid.sdk.session as _session_mod
-
-        t0 = time.monotonic()
-        res = _session_mod.ui_tap(
-            self.adb,
-            text=text,
-            text_contains=text_contains,
-            desc=desc,
-            resource_id=resource_id,
-            class_name=class_name,
-            package=package,
-            index=index,
-            x=x,
-            y=y,
-            wait_timeout_s=wait_timeout_s,
-            scroll_if_needed=scroll_if_needed,
-            max_scrolls=max_scrolls,
-        )
-        return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "not_found"),
-            "serial": self.serial,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": None,
-        }
-
-    def ui_wait(
-        self,
-        *,
-        text: str | None = None,
-        text_contains: str | None = None,
-        desc: str | None = None,
-        resource_id: str | None = None,
-        class_name: str | None = None,
-        package: str | None = None,
-        activity: str | None = None,
-        timeout_s: float = 8.0,
-    ) -> dict[str, Any]:
-        """Wait for a UI element or foreground Activity via ADB."""
-        import catdroid.sdk.session as _session_mod
-
-        t0 = time.monotonic()
-        res = _session_mod.ui_wait(
-            self.adb,
-            text=text,
-            text_contains=text_contains,
-            desc=desc,
-            resource_id=resource_id,
-            class_name=class_name,
-            package=package,
-            activity=activity,
-            timeout_s=timeout_s,
-        )
-        return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "timeout"),
-            "serial": self.serial,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": None,
-        }
-
-    def ui_swipe(
-        self,
-        *,
-        direction: str | None = None,
-        x1: int | None = None,
-        y1: int | None = None,
-        x2: int | None = None,
-        y2: int | None = None,
-        duration_ms: int = 300,
-    ) -> dict[str, Any]:
-        """Perform a swipe gesture by direction or coordinates via ADB."""
-        import catdroid.sdk.session as _session_mod
-
-        t0 = time.monotonic()
-        res = _session_mod.ui_swipe(
-            self.adb,
-            direction=direction,
-            x1=x1,
-            y1=y1,
-            x2=x2,
-            y2=y2,
-            duration_ms=duration_ms,
-        )
-        return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "allowed"),
-            "serial": self.serial,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": None,
-        }
-
-    def ui_key(self, key: str | int) -> dict[str, Any]:
-        """Send an Android keyevent via ADB."""
-        import catdroid.sdk.session as _session_mod
-
-        t0 = time.monotonic()
-        res = _session_mod.ui_key(self.adb, key)
-        return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "allowed"),
-            "serial": self.serial,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": None,
-        }
-
-    def ui_text(self, text: str) -> dict[str, Any]:
-        """Type text into the focused UI field via ADB."""
-        import catdroid.sdk.session as _session_mod
-
-        t0 = time.monotonic()
-        res = _session_mod.ui_text(self.adb, text)
-        return {
-            "ok": bool(res.get("ok", True)),
-            "outcome": res.get("outcome", "allowed"),
-            "serial": self.serial,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "data": res,
-            "error": None,
+            "error": {
+                "code": code,
+                "message": str(res.get("reason") or "Device unlock failed"),
+                "details": {
+                    k: v
+                    for k, v in res.items()
+                    if k in ("blocker", "wakefulness", "keyguard_showing", "device_locked", "next_steps")
+                },
+            },
         }

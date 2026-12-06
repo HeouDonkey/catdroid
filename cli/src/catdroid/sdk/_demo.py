@@ -7,7 +7,7 @@ from typing import Any
 
 
 class _DemoMixin:
-    """Run and validate declarative demo scenarios and capture on-device screenshots."""
+    """Validate and run declarative demo scenarios."""
 
     @staticmethod
     def demo_schema() -> dict[str, Any]:
@@ -55,22 +55,3 @@ class _DemoMixin:
             unlock_pin_file=unlock_pin_file,
             strict=strict,
         )
-
-    def ui_screenshot(self, output_path: str | Path) -> dict[str, Any]:
-        """Capture the current screen as a PNG and return a canonical result envelope."""
-        import catdroid.demo as _demo
-
-        path = Path(output_path)
-        ok = _demo.capture_screenshot(self.adb, path)
-        return {
-            "ok": ok,
-            "outcome": "allowed" if ok else "denied",
-            "serial": getattr(self, "serial", None),
-            "duration_ms": 0,
-            "data": {
-                "path": str(path),
-                "exists": path.is_file(),
-                "size_bytes": path.stat().st_size if path.is_file() else 0,
-            },
-            "error": None if ok else {"code": "ERR_SCREENSHOT_FAILED", "message": "screenshot capture failed"},
-        }

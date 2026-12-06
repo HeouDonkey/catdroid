@@ -8,15 +8,15 @@ Design rules:
 * **Never crash.** Every tool wraps the SDK call and converts exceptions into the canonical
   ``format_tool_error`` JSON payload (``ok: false``) instead of raising.
 * **Never flood context.** Every result passes through :func:`truncate_for_llm` first.
-* **Orthogonal tools.** Thirteen high-cohesion tools map 1:1 onto CatDroid modules, plus three
+* **Orthogonal tools.** Sixteen high-cohesion tools map 1:1 onto CatDroid subsystems, plus three
   read-only MCP resources for cheap state inspection.
 
-The tools live in ``tools_core`` (devices/spawn/perm/recon), ``tools_ipc`` (activity/broadcast/
-provider/service/sink_bait), ``tools_lowlevel`` (binder/socket/dex_run), and ``tools_campaign``
-(campaign/audit plus the ``catdroid://devices|presets|probes`` resources); shared plumbing
-lives in ``_core``. This module is the facade: importing it registers every tool, and it
-re-exports the SDK-facing names the tools resolve dynamically so monkeypatching
-``catdroid.mcp.server.<name>`` keeps working.
+The tools live in ``tools_core`` (devices/device/spawn/perm/recon), ``tools_ui`` (ui),
+``tools_ipc`` (activity/broadcast/provider/service/sink_bait), ``tools_lowlevel``
+(binder/socket/dex_run), ``tools_campaign`` (campaign + the ``catdroid://devices|presets|probes``
+resources), and ``tools_demo`` (demo); shared plumbing lives in ``_core``. This module is the
+facade: importing it registers every tool, and it re-exports the SDK-facing names the tools
+resolve dynamically so monkeypatching ``catdroid.mcp.server.<name>`` keeps working.
 """
 
 from __future__ import annotations
@@ -39,10 +39,14 @@ from catdroid.mcp.tools_campaign import (  # noqa: F401 - importing registers th
     resource_probes,
 )
 from catdroid.mcp.tools_core import (  # noqa: F401 - importing registers the tools
+    catdroid_device,
     catdroid_devices,
     catdroid_perm,
     catdroid_recon,
     catdroid_spawn,
+)
+from catdroid.mcp.tools_demo import (  # noqa: F401 - importing registers the tool
+    catdroid_demo,
 )
 from catdroid.mcp.tools_ipc import (  # noqa: F401 - importing registers the tools
     catdroid_activity,
@@ -55,6 +59,9 @@ from catdroid.mcp.tools_lowlevel import (  # noqa: F401 - importing registers th
     catdroid_binder,
     catdroid_dex_run,
     catdroid_socket,
+)
+from catdroid.mcp.tools_ui import (  # noqa: F401 - importing registers the tool
+    catdroid_ui,
 )
 from catdroid.protocol import format_tool_error, parse_parcel_arg
 from catdroid.sdk import CatDroidSession
@@ -83,6 +90,8 @@ __all__ = [
     "catdroid_binder",
     "catdroid_broadcast",
     "catdroid_campaign",
+    "catdroid_demo",
+    "catdroid_device",
     "catdroid_devices",
     "catdroid_dex_run",
     "catdroid_perm",
@@ -92,6 +101,7 @@ __all__ = [
     "catdroid_sink_bait",
     "catdroid_socket",
     "catdroid_spawn",
+    "catdroid_ui",
     "derive_package_for_alias",
     "format_tool_error",
     "inspect_toolchain",

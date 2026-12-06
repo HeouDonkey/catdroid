@@ -25,9 +25,11 @@ from catdroid.protocol.client import format_tool_error
 
 EXPECTED_TOOLS = {
     "catdroid_devices",
+    "catdroid_device",
     "catdroid_spawn",
     "catdroid_perm",
     "catdroid_recon",
+    "catdroid_ui",
     "catdroid_activity",
     "catdroid_broadcast",
     "catdroid_provider",
@@ -37,6 +39,7 @@ EXPECTED_TOOLS = {
     "catdroid_sink_bait",
     "catdroid_dex_run",
     "catdroid_campaign",
+    "catdroid_demo",
 }
 
 
@@ -127,9 +130,9 @@ def registered_tools() -> dict[str, Any]:
     return {tool.name: tool for tool in tools}
 
 
-def test_registers_exactly_thirteen_tools(registered_tools: dict[str, Any]) -> None:
+def test_registers_exactly_sixteen_tools(registered_tools: dict[str, Any]) -> None:
     assert set(registered_tools) == EXPECTED_TOOLS
-    assert len(registered_tools) == 13
+    assert len(registered_tools) == 16
 
 
 def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any]) -> None:
@@ -158,7 +161,9 @@ def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any
         return _schema(registered_tools[name])["properties"]
 
     assert "include_doctor" in props_of("catdroid_devices")
+    assert {"action", "apk_path", "pkg", "unlock_pin_file"} <= set(props_of("catdroid_device"))
     assert {"action", "alias", "target_sdk", "install_timeout"} <= set(props_of("catdroid_spawn"))
+    assert {"action", "text", "direction", "key", "output_path"} <= set(props_of("catdroid_ui"))
     assert {"mode", "target_pkg", "paths", "with_agent"} <= set(props_of("catdroid_recon"))
     assert {"operation", "uri", "values", "projection", "max_bytes"} <= set(
         props_of("catdroid_provider")
@@ -170,6 +175,7 @@ def test_tool_descriptions_and_schemas_are_clean(registered_tools: dict[str, Any
         props_of("catdroid_dex_run")
     )
     assert {"action", "target_pkg", "ops", "out_dir"} <= set(props_of("catdroid_campaign"))
+    assert {"action", "scenario", "strict", "unlock_pin_file"} <= set(props_of("catdroid_demo"))
     required = set(_schema(registered_tools["catdroid_recon"]).get("required", []))
     assert "mode" in required
 
@@ -356,7 +362,7 @@ def test_mcp_spawn_despawn(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recorded["spawn"]["grant_permissions"] is True
     assert recorded["spawn"]["install_timeout"] == 41.0
 
-    mcp_server_module.catdroid_spawn(
+    mcp_server_module.catdroid_device(
         "install_apk",
         apk_path="/tmp/app.apk",
         grant_permissions=True,

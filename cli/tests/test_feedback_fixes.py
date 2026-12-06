@@ -453,11 +453,11 @@ def test_ui_actions_parse_find_tap_scroll_wait_and_input(monkeypatch: pytest.Mon
     assert cmds[1] == ["shell", "input", "text", "'a%sb;rm'"]
 
 
-def test_cli_ui_and_mcp_13_tools_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_ui_and_mcp_16_tools_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     from catdroid.cli.main import app as cli_app
 
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 13
+    assert len(tools) == 16
 
     seen: list[tuple[str, dict[str, Any]]] = []
 
@@ -487,8 +487,8 @@ def test_cli_ui_and_mcp_13_tools_contract(monkeypatch: pytest.MonkeyPatch) -> No
     assert seen[2] == ("ui_key", {"key": "BACK"})
 
     monkeypatch.setattr(mcp_server_module, "_session", lambda *a, **k: _FakeSession())
-    m1 = mcp_server_module.catdroid_spawn(action="ui_tap", text="使用此文件夹", scroll_if_needed=True)
-    m2 = mcp_server_module.catdroid_spawn(action="ui_key", key="HOME")
+    m1 = mcp_server_module.catdroid_ui(action="tap", text="使用此文件夹", scroll_if_needed=True)
+    m2 = mcp_server_module.catdroid_ui(action="key", key="HOME")
     assert m1["ok"] is True and m2["ok"] is True
 
 

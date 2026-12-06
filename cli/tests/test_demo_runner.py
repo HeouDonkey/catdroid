@@ -702,20 +702,20 @@ def test_cli_ui_screenshot(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. MCP catdroid_campaign demo actions + 13-tool contract
+# 7. MCP catdroid_demo actions + 16-tool contract
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_still_13_tools() -> None:
+def test_mcp_sixteen_tools() -> None:
     from catdroid.mcp.server import mcp_server
 
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 13
+    assert len(tools) == 16
 
 
-def test_mcp_campaign_demo_validate_and_run(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mcp_demo_validate_and_run(monkeypatch: pytest.MonkeyPatch) -> None:
     from catdroid.mcp import server as srv
-    from catdroid.mcp import tools_campaign as tc
+    from catdroid.mcp import tools_demo as td
 
     validate_calls: list[tuple[Any, Any]] = []
 
@@ -725,8 +725,8 @@ def test_mcp_campaign_demo_validate_and_run(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(srv.CatDroidSession, "demo_validate", staticmethod(fake_validate))
 
-    res = tc.catdroid_campaign(
-        action="demo_validate",
+    res = td.catdroid_demo(
+        action="validate",
         scenario={"steps": [{"op": "sleep", "seconds": 0}]},
         variables=["x=1"],
     )
@@ -741,8 +741,8 @@ def test_mcp_campaign_demo_validate_and_run(monkeypatch: pytest.MonkeyPatch) -> 
             return {"ok": True, "outcome": "allowed", "data": {"passed": True}}
 
     monkeypatch.setattr("catdroid.mcp.server._session", lambda *a, **k: _FakeSession())
-    res2 = tc.catdroid_campaign(
-        action="demo_run",
+    res2 = td.catdroid_demo(
+        action="run",
         scenario="/tmp/x.json",
         out_dir="/tmp/out",
         dry_run=True,
@@ -761,13 +761,13 @@ def test_mcp_campaign_demo_validate_and_run(monkeypatch: pytest.MonkeyPatch) -> 
     assert run_calls[0][1]["unlock_pin_file"] == "/tmp/pin"
 
 
-def test_mcp_campaign_demo_requires_scenario(monkeypatch: pytest.MonkeyPatch) -> None:
-    from catdroid.mcp import tools_campaign as tc
+def test_mcp_demo_requires_scenario(monkeypatch: pytest.MonkeyPatch) -> None:
+    from catdroid.mcp import tools_demo as td
 
-    res = tc.catdroid_campaign(action="demo_validate")
+    res = td.catdroid_demo(action="validate")
     assert res["ok"] is False
     assert "requires scenario" in res["error"]["message"]
-    res2 = tc.catdroid_campaign(action="demo_run")
+    res2 = td.catdroid_demo(action="run")
     assert res2["ok"] is False
     assert "requires scenario" in res2["error"]["message"]
 
@@ -1106,7 +1106,7 @@ def test_b7_warnings_passed_with_warnings_and_strict_mode(
 
 def test_b7_cli_and_mcp_forward_strict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from catdroid.cli.main import app as cli_app
-    from catdroid.mcp import tools_campaign as tc
+    from catdroid.mcp import tools_demo as td
 
     path = _write_scenario(tmp_path, ACCEPTANCE_SCENARIO)
     r_dry = _cli().invoke(
@@ -1124,7 +1124,7 @@ def test_b7_cli_and_mcp_forward_strict(monkeypatch: pytest.MonkeyPatch, tmp_path
             return {"ok": True, "outcome": "allowed", "data": {"passed": True, "status": "passed"}}
 
     monkeypatch.setattr("catdroid.mcp.server._session", lambda *a, **k: _FakeSess())
-    res = tc.catdroid_campaign(action="demo_run", scenario=str(path), strict=True)
+    res = td.catdroid_demo(action="run", scenario=str(path), strict=True)
     assert res["ok"] is True
     assert calls[0]["strict"] is True
 
@@ -1188,7 +1188,7 @@ def test_f9_relative_paths_in_demo_trace_and_cwd_independent_black_check(
 
 def test_d3_schema_init_examples_and_mcp_demo_schema(tmp_path: Path) -> None:
     from catdroid.cli.main import app as cli_app
-    from catdroid.mcp import tools_campaign as tc
+    from catdroid.mcp import tools_demo as td
     from catdroid.mcp.server import mcp_server
 
     schema = get_demo_schema()
@@ -1230,12 +1230,12 @@ def test_d3_schema_init_examples_and_mcp_demo_schema(tmp_path: Path) -> None:
     r_force = _cli().invoke(cli_app, ["demo", "init", "--out", str(out_file), "--force", "--json"])
     assert r_force.exit_code == 0
 
-    # MCP action="demo_schema" & invariant 13 tools
-    mcp_res = tc.catdroid_campaign(action="demo_schema")
+    # MCP catdroid_demo(action="schema") & 16 orthogonal tools
+    mcp_res = td.catdroid_demo(action="schema")
     assert mcp_res["ok"] is True
     assert set(mcp_res["data"]["ops"].keys()) == set(ALLOWED_OPS)
     tools = asyncio.run(mcp_server.list_tools())
-    assert len(tools) == 13
+    assert len(tools) == 16
 
 
 def test_b8_demo_runner_reports_err_unlock_failed_with_diagnostics(

@@ -11,7 +11,7 @@ from rich.console import Console
 
 from catdroid.adb import AdbError
 from catdroid.dex import DexCompileError
-from catdroid.protocol import ProtocolError, format_tool_error
+from catdroid.protocol import ProtocolError, build_intent_spec, format_tool_error, parse_extras, parse_json_object
 
 SerialOpt = Annotated[str | None, typer.Option("-s", "--serial", help="ADB device serial")]
 PkgOpt = Annotated[str | None, typer.Option("-p", "--pkg", help="CatDroid probe package name")]
@@ -138,3 +138,37 @@ def _session_from(opts: dict[str, Any]) -> Any:
     if opts.get("observe_filter"):
         kwargs["observe_filters"] = list(opts["observe_filter"])
     return _main.CatDroidSession(**kwargs)
+
+
+def _intent_from(
+    *,
+    action: str,
+    data_uri: str,
+    mime_type: str,
+    category: list[str],
+    target_pkg: str,
+    component: str,
+    flag: list[str],
+    extra: list[str],
+    clip_uri: list[str],
+    selector_json: str,
+) -> dict[str, Any]:
+    return build_intent_spec(
+        action=action,
+        data_uri=data_uri,
+        mime_type=mime_type,
+        categories=list(category),
+        target_pkg=target_pkg,
+        component=component,
+        flags=list(flag),
+        extras=list(extra),
+        clip_uris=list(clip_uri),
+        selector=parse_json_object(selector_json, what="--selector-json"),
+    )
+
+
+def _values_from(values: list[str], values_json: str) -> dict[str, Any]:
+    if values_json:
+        parsed = parse_json_object(values_json, what="--values-json")
+        return dict(parsed or {})
+    return parse_extras(values)

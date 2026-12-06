@@ -1,8 +1,9 @@
 """CLI entrypoint for CatDroid (supports both human Rich output and AI-friendly --json).
 
-Command groups live in ``cmd_recon`` (vis/spike/env/fs/surface), ``cmd_ipc`` (activity, broadcast,
-provider, service, handle, sink, bait), ``cmd_m3`` (binder/socket/dex), and ``cmd_perm`` (perm/ui).
-Shared option aliases and error handling live in ``_common``; this module re-exports them so
+Command groups live in ``cmd_recon`` (vis/spike/env/fs/surface), ``cmd_activity``, ``cmd_broadcast``,
+``cmd_provider``, ``cmd_service`` (service/handle), ``cmd_sink_bait`` (sink/bait), ``cmd_m3``
+(binder/socket/dex), ``cmd_perm`` (perm), and ``cmd_ui`` (ui). Shared option aliases and error
+handling live in ``_common``; this module re-exports them so
 ``monkeypatch.setattr("catdroid.cli.main.<name>", ...)`` keeps working.
 """
 
@@ -31,20 +32,17 @@ from catdroid.cli._common import (
     console,
     err_console,
 )
-from catdroid.cli.cmd_ipc import (
-    activity_app,
-    bait_app,
-    broadcast_app,
-    handle_app,
-    provider_app,
-    service_app,
-    sink_app,
-)
+from catdroid.cli.cmd_activity import activity_app
+from catdroid.cli.cmd_broadcast import broadcast_app
 from catdroid.cli.cmd_campaign import register_campaign_commands
 from catdroid.cli.cmd_demo import demo_app
 from catdroid.cli.cmd_m3 import binder_app, dex_app, socket_app
-from catdroid.cli.cmd_perm import perm_app, ui_app
+from catdroid.cli.cmd_perm import perm_app
+from catdroid.cli.cmd_provider import provider_app
 from catdroid.cli.cmd_recon import register_recon_commands, spike_app, vis_app
+from catdroid.cli.cmd_service import handle_app, service_app
+from catdroid.cli.cmd_sink_bait import bait_app, sink_app
+from catdroid.cli.cmd_ui import ui_app
 from catdroid.protocol import format_tool_error
 from catdroid.sdk import CatDroidSession
 from catdroid.spawn import (
@@ -422,6 +420,41 @@ def despawn(
         return _session_from(opts).despawn(alias=opts["alias"], pkg=opts["pkg"])
 
     _run_with_errors(_run, as_json=opts["json"], title="Despawn")
+
+
+@app.command("unlock")
+def unlock_cmd(
+    ctx: typer.Context,
+    unlock_pin_file: str | None = typer.Option(
+        None,
+        "--unlock-pin-file",
+        help="Read the lockscreen PIN from this file ('-' = stdin) to unlock the screen (never logged)",
+    ),
+    state_only: bool = typer.Option(
+        False,
+        "--state-only",
+        help="Only inspect wakefulness, keyguard, and deviceLocked state without unlocking",
+    ),
+    serial: SerialOpt = None,
+    timeout: TimeoutOpt = None,
+    user: UserOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Inspect device lock state or wake & unlock the lockscreen using a PIN file/stdin."""
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out, timeout=timeout, user=user)
+
+    def _run() -> dict[str, Any]:
+        session_kwargs: dict[str, Any] = {"serial": opts["serial"], "timeout_s": opts["timeout"]}
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
+        if state_only:
+            return session.lock_state()
+        if not unlock_pin_file:
+            raise ValueError("Pass --unlock-pin-file <path> (or '-') or --state-only")
+        return session.unlock_device(pin_file=unlock_pin_file)
+
+    _run_with_errors(_run, as_json=opts["json"], title="Device Unlock")
 
 
 @app.command("mcp")
