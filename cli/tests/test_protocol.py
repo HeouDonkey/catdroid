@@ -161,9 +161,9 @@ def test_format_tool_error() -> None:
 
 def test_install_apk_detects_interactive_installer_ui(monkeypatch: pytest.MonkeyPatch) -> None:
     client = AdbClient(serial="FAKE123", adb_path="/usr/bin/adb")
-    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 37)
     monkeypatch.setattr(
-        client,
+        client.transport,
         "top_activity",
         lambda: "com.oplus.appdetail/.modelv2.parsing.PackageParsingV2Activity",
     )
@@ -171,7 +171,7 @@ def test_install_apk_detects_interactive_installer_ui(monkeypatch: pytest.Monkey
     def fake_run(args: list[str], *, timeout: float = 20.0) -> Any:
         raise AdbError("ERR_ADB_TIMEOUT", f"timed out: {args}")
 
-    monkeypatch.setattr(client, "run", fake_run)
+    monkeypatch.setattr(client.transport, "run", fake_run)
 
     with pytest.raises(AdbError) as exc_info:
         client.install_apk(b"fake-apk", target_sdk=35, auto_confirm=False)

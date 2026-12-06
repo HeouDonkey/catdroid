@@ -269,8 +269,8 @@ def test_adb_forward_cache_hit_and_eviction(monkeypatch: pytest.MonkeyPatch) -> 
         list_calls["n"] += 1
         return [("CACHE_DEV", "tcp:55123", "localabstract:catdroid_dev.catdroid.a")]
 
-    monkeypatch.setattr(client, "list_forwards", fake_list)
-    monkeypatch.setattr(client, "run", lambda *a, **k: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setattr(client.transport, "list_forwards", fake_list)
+    monkeypatch.setattr(client.transport, "run", lambda *a, **k: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})())
 
     assert client.ensure_forward("catdroid_dev.catdroid.a") == 55123
     assert client.ensure_forward("catdroid_dev.catdroid.a") == 55123

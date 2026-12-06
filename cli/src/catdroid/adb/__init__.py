@@ -1,8 +1,12 @@
-"""Host-side ADB transport, observation context, and attack-surface parser."""
+"""Host-side ADB transport, inventory, lockscreen, installer, observer, and attack-surface parser."""
 
 from catdroid.adb.client import AdbClient, AdbError, DeviceRecord, list_devices, parse_adb_devices_output
+from catdroid.adb.installer import ApkInstaller
+from catdroid.adb.inventory import DeviceInventory
+from catdroid.adb.lockscreen import LockscreenController
 from catdroid.adb.observer import ObservationSession
 from catdroid.adb.surface import merge_manifest_surface, merge_sandbox_visibility, parse_dumpsys_package
+from catdroid.adb.transport import AdbTransport
 from catdroid.adb.ui_actions import (
     find_ui_nodes,
     parse_ui_nodes,
@@ -27,8 +31,12 @@ from catdroid.adb.ui_confirm import (
 __all__ = [
     "AdbClient",
     "AdbError",
+    "AdbTransport",
+    "ApkInstaller",
+    "DeviceInventory",
     "DeviceRecord",
     "INSTALLER_ACTIVITY_MARKERS",
+    "LockscreenController",
     "ObservationSession",
     "PERMISSION_DIALOG_MARKERS",
     "auto_confirm_ui",

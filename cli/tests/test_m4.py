@@ -588,17 +588,17 @@ def test_stdio_server_round_trip() -> None:
 
 
 def test_install_apk_uses_install_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = object.__new__(AdbClient)
-    client.adb = "adb"
-    client.serial = "SERIAL"
+    from catdroid.adb import AdbTransport, DeviceInventory
+
+    client = AdbClient(serial="SERIAL", adb_path="adb")
     seen: list[float] = []
 
-    def _run(self: AdbClient, args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    def _run(self: AdbTransport, args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
         seen.append(timeout)
         return subprocess.CompletedProcess(args=args, returncode=0, stdout="Success\n", stderr="")
 
-    monkeypatch.setattr(AdbClient, "sdk_int", lambda self: 35)
-    monkeypatch.setattr(AdbClient, "run", _run)
+    monkeypatch.setattr(DeviceInventory, "sdk_int", lambda self: 35)
+    monkeypatch.setattr(AdbTransport, "run", _run)
     result = client.install_apk(b"apk-bytes", target_sdk=35, install_timeout=42.5, auto_confirm=False)
     assert seen == [42.5]
     assert result["install_timeout"] == 42.5

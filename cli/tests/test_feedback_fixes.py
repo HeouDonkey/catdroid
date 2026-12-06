@@ -446,7 +446,7 @@ def test_ui_actions_parse_find_tap_scroll_wait_and_input(monkeypatch: pytest.Mon
         stdout = ""
         stderr = ""
 
-    monkeypatch.setattr(real_adb, "run", lambda args, **kw: (cmds.append(args) or _Proc()))
+    monkeypatch.setattr(real_adb.transport, "run", lambda args, **kw: (cmds.append(args) or _Proc()))
     real_adb.keyevent("back")
     real_adb.input_text("a b;rm")
     assert cmds[0] == ["shell", "input", "keyevent", "KEYCODE_BACK"]
@@ -605,17 +605,17 @@ def test_top_activity_prefers_top_resumed_over_plain_resumed(monkeypatch: pytest
         "  ResumedActivity: ActivityRecord{abc u0 com.secondary/.OtherActivity t9}\n"
         "    topResumedActivity=ActivityRecord{def u0 com.google.android.apps.chrome/.Main t12}\n"
     )
-    monkeypatch.setattr(adb, "shell", lambda cmd, **kw: (seen.append(cmd) or _Proc(mixed)))
+    monkeypatch.setattr(adb.transport, "shell", lambda cmd, **kw: (seen.append(cmd) or _Proc(mixed)))
     assert adb.top_activity() == "com.google.android.apps.chrome/.Main"
     assert "topResumedActivity|ResumedActivity" in seen[0]
 
     # Fallback: no topResumedActivity= line -> use the first plain ResumedActivity line.
     only_plain = "  ResumedActivity: ActivityRecord{abc u0 com.only/.Plain t1}\n"
-    monkeypatch.setattr(adb, "shell", lambda cmd, **kw: _Proc(only_plain))
+    monkeypatch.setattr(adb.transport, "shell", lambda cmd, **kw: _Proc(only_plain))
     assert adb.top_activity() == "com.only/.Plain"
 
     # Nothing parsable -> None
-    monkeypatch.setattr(adb, "shell", lambda cmd, **kw: _Proc(""))
+    monkeypatch.setattr(adb.transport, "shell", lambda cmd, **kw: _Proc(""))
     assert adb.top_activity() is None
 
 
@@ -625,7 +625,7 @@ def test_top_activity_real_android17_dumpsys_shape() -> None:
         "    topResumedActivity=ActivityRecord{247016931 u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity t78}\n"
         "  ResumedActivity: ActivityRecord{247016931 u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity t78}\n"
     )
-    adb.shell = lambda cmd, **kw: _Proc(real)  # type: ignore[method-assign]
+    adb.transport.shell = lambda cmd, **kw: _Proc(real)  # type: ignore[method-assign]
     assert adb.top_activity() == "com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity"
 
 
@@ -1031,13 +1031,13 @@ def test_dump_ui_hierarchy_uses_semicolons_per_call_path_and_compressed_retry(mo
         _Proc("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\"><node index=\"0\" text=\"\" /></hierarchy>"),
     ]
     sleeps: list[float] = []
-    monkeypatch.setattr("catdroid.adb.client.time.sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr("catdroid.adb.transport.time.sleep", lambda s: sleeps.append(s))
 
     def fake_shell(cmd: str, **kw: Any) -> _Proc:
         cmds.append(cmd)
         return responses[len(cmds) - 1]
 
-    monkeypatch.setattr(adb, "shell", fake_shell)
+    monkeypatch.setattr(adb.transport, "shell", fake_shell)
     out = adb.dump_ui_hierarchy()
     assert out.startswith("<?xml")
     assert len(cmds) == 2
@@ -1063,7 +1063,7 @@ def test_dump_ui_hierarchy_succeeds_despite_uiautomator_sigkill(monkeypatch: pyt
     """Android 17: uiautomator writes the XML then is Killed; the XML must still be returned."""
     adb = AdbClient(serial="SER", adb_path="/usr/bin/adb")
     xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?><hierarchy rotation="0"><node text="ok" /></hierarchy>'
-    monkeypatch.setattr(adb, "shell", lambda cmd, **kw: _Proc(xml + "\nKilled\n", returncode=137))
+    monkeypatch.setattr(adb.transport, "shell", lambda cmd, **kw: _Proc(xml + "\nKilled\n", returncode=137))
     assert adb.dump_ui_hierarchy() == xml
 
 

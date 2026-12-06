@@ -9,22 +9,8 @@ import time
 import uuid
 from typing import Any
 
-from catdroid.adb.client import AdbClient, AdbError
-
-
-class ProtocolError(RuntimeError):
-    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.details = details or {}
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code,
-            "message": self.message,
-            **({"details": self.details} if self.details else {}),
-        }
+from catdroid.adb.client import AdbClient
+from catdroid.core.errors import AdbError, ProtocolError, format_tool_error
 
 
 class _Connection:
@@ -446,32 +432,3 @@ class AgentClient:
                 if echoed != events:
                     parsed["events"] = events
             return parsed
-
-
-def format_tool_error(err: AdbError | ProtocolError | Exception) -> dict[str, Any]:
-    if isinstance(err, (AdbError, ProtocolError)):
-        err_dict = err.to_dict()
-    else:
-        # Preserve structured details from errors that expose ``to_dict`` (e.g. dex compile)
-        to_dict = getattr(err, "to_dict", None)
-        if callable(to_dict):
-            err_dict = dict(to_dict())
-        else:
-            err_dict = {"code": "ERR_INTERNAL", "message": str(err)}
-        err_dict.setdefault("type", type(err).__name__)
-    outcome = (
-        "environment_blocked"
-        if err_dict.get("code") == "ERR_ENVIRONMENT_BLOCKED"
-        else "error"
-    )
-    return {
-        "id": None,
-        "type": "result",
-        "ok": False,
-        "outcome": outcome,
-        "epoch": None,
-        "pid": None,
-        "duration_ms": 0,
-        "data": None,
-        "error": err_dict,
-    }

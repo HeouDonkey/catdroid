@@ -90,7 +90,7 @@ def test_list_users_runs_pm_list_users(monkeypatch: pytest.MonkeyPatch) -> None:
         seen.append(args)
         return subprocess.CompletedProcess(args=args, returncode=0, stdout=PM_USERS, stderr="")
 
-    monkeypatch.setattr(client, "run", fake_run)
+    monkeypatch.setattr(client.transport, "run", fake_run)
     users = client.list_users()
     assert seen == [["shell", "pm", "list", "users"]]
     assert [u["id"] for u in users] == [0, 10, 11]
@@ -104,7 +104,7 @@ def test_list_users_runs_pm_list_users(monkeypatch: pytest.MonkeyPatch) -> None:
 def _recording_client(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **kwargs: Any
 ) -> tuple[AdbClient, list[list[str]]]:
-    monkeypatch.setattr("catdroid.adb.client.state.state_file_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr("catdroid.adb.inventory.state.state_file_path", lambda: tmp_path / "state.json")
     client = AdbClient(serial="S", adb_path="/usr/bin/adb", **kwargs)
     seen: list[list[str]] = []
 
@@ -113,8 +113,8 @@ def _recording_client(
         out = "package:/data/app/x/base.apk\n" if args[:3] == ["shell", "pm", "path"] else "Success\n"
         return subprocess.CompletedProcess(args=args, returncode=0, stdout=out, stderr="")
 
-    monkeypatch.setattr(client, "run", fake_run)
-    monkeypatch.setattr(client, "sdk_int", lambda: 35)
+    monkeypatch.setattr(client.transport, "run", fake_run)
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 35)
     return client, seen
 
 

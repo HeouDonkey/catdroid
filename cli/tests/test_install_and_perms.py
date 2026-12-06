@@ -208,7 +208,7 @@ def test_try_auto_confirm_once_respects_cooldown_and_auth() -> None:
 
 def test_install_apk_auto_confirm_and_auth_abort(monkeypatch: pytest.MonkeyPatch) -> None:
     client = AdbClient(serial="FAKE123", adb_path="/usr/bin/adb")
-    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 37)
 
     class _FakeClock:
         def __init__(self) -> None:
@@ -219,7 +219,7 @@ def test_install_apk_auto_confirm_and_auth_abort(monkeypatch: pytest.MonkeyPatch
             return self.t
 
     clock = _FakeClock()
-    monkeypatch.setattr("catdroid.adb.client.time.monotonic", clock.monotonic)
+    monkeypatch.setattr("catdroid.adb.installer.time.monotonic", clock.monotonic)
 
     class _FakePopen:
         calls = 0
@@ -241,7 +241,7 @@ def test_install_apk_auto_confirm_and_auth_abort(monkeypatch: pytest.MonkeyPatch
         def kill(self) -> None:
             self.killed = True
 
-    monkeypatch.setattr("catdroid.adb.client.subprocess.Popen", _FakePopen)
+    monkeypatch.setattr("catdroid.adb.installer.subprocess.Popen", _FakePopen)
     seen_last_taps: list[Any] = []
 
     def fake_confirm(adb: Any, *, kind: str, last_tap: Any = None) -> dict[str, Any]:
@@ -258,7 +258,7 @@ def test_install_apk_auto_confirm_and_auth_abort(monkeypatch: pytest.MonkeyPatch
             "timestamp": 1.0,
         }
 
-    monkeypatch.setattr("catdroid.adb.client.try_auto_confirm_once", fake_confirm)
+    monkeypatch.setattr("catdroid.adb.installer.try_auto_confirm_once", fake_confirm)
 
     res = client.install_apk(b"fake-apk", target_sdk=35, grant_permissions=True)
     assert res["installed"] is True
@@ -271,7 +271,7 @@ def test_install_apk_auto_confirm_and_auth_abort(monkeypatch: pytest.MonkeyPatch
     _FakePopen.calls = 0
     clock.t = 0.0
     monkeypatch.setattr(
-        "catdroid.adb.client.try_auto_confirm_once",
+        "catdroid.adb.installer.try_auto_confirm_once",
         lambda adb, *, kind, last_tap=None: {
             "status": "auth_required",
             "activity": "com.oplus.appdetail/.VerifyActivity",
@@ -287,7 +287,7 @@ def test_install_apk_reinstall_on_conflict_and_file_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     client = AdbClient(serial="FAKE123", adb_path="/usr/bin/adb")
-    monkeypatch.setattr(client, "sdk_int", lambda: 37)
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 37)
 
     with pytest.raises(AdbError) as missing_exc:
         client.install_apk(tmp_path / "missing.apk")
@@ -307,13 +307,13 @@ def test_install_apk_reinstall_on_conflict_and_file_path(
             )
         return subprocess.CompletedProcess(args, 0, "Success\n", "")
 
-    monkeypatch.setattr(client, "run", fake_run)
+    monkeypatch.setattr(client.transport, "run", fake_run)
     monkeypatch.setattr(
-        client,
+        client.installer,
         "uninstall",
         lambda pkg: uninstalled.append(pkg) or {"package_name": pkg, "uninstalled": True},
     )
-    monkeypatch.setattr(client, "_infer_apk_package_name", lambda p: "com.example.inferred")
+    monkeypatch.setattr(client.installer, "_infer_apk_package_name", lambda p: "com.example.inferred")
 
     res = client.install_apk(apk_file, reinstall_on_conflict=True, auto_confirm=False)
     assert res["installed"] is True
@@ -544,7 +544,7 @@ def test_cli_perm_presets_and_help() -> None:
 def test_pm_shell_denied_and_auto_confirm_ui(monkeypatch: pytest.MonkeyPatch) -> None:
     client = AdbClient(serial="FAKE_OEM", adb_path="/usr/bin/adb")
     monkeypatch.setattr(
-        client,
+        client.transport,
         "run",
         lambda args, timeout=20.0: subprocess.CompletedProcess(
             args,

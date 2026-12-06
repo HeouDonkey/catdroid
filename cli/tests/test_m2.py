@@ -341,7 +341,7 @@ def test_start_trampoline_command_shape(monkeypatch: pytest.MonkeyPatch) -> None
         seen.append(args)
         return Proc()
 
-    monkeypatch.setattr(client, "run", fake_run)
+    monkeypatch.setattr(client.transport, "run", fake_run)
     res = client.start_trampoline("dev.catdroid.agent", "deadbeef")
 
     assert seen[0][:6] == ["shell", "am", "start", "-W", "--activity-multiple-task", "-n"]
@@ -360,7 +360,7 @@ def test_start_trampoline_detects_permission_denial(monkeypatch: pytest.MonkeyPa
         stdout = "java.lang.SecurityException: Permission Denial: not exported"
         stderr = ""
 
-    monkeypatch.setattr(client, "run", lambda args, *, timeout=20.0: Proc())
+    monkeypatch.setattr(client.transport, "run", lambda args, *, timeout=20.0: Proc())
     res = client.start_trampoline("dev.catdroid.agent", "x")
     assert res["started"] is False
 
