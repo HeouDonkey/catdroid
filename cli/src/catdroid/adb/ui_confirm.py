@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import re
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
+
+from catdroid.adb.ui_hierarchy import _extract_xml, _parse_tree, _res_id_short, parse_bounds
 
 INSTALLER_ACTIVITY_MARKERS = (
     "PlayProtectDialogsActivity",
@@ -30,8 +31,6 @@ PERMISSION_DIALOG_MARKERS = (
     "com.lbe.security.miui",
     "com.coloros.securitypermission",
 )
-
-_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 _AUTH_KEYWORDS = (
     "输入密码",
@@ -143,49 +142,6 @@ _PERM_FALLBACK_LABELS = (
     "仅此一次",
     "only this time",
 )
-
-
-def parse_bounds(bounds: str) -> tuple[int, int, int, int] | None:
-    """Parse Android UIAutomator ``[x1,y1][x2,y2]`` bounds string."""
-    if not bounds:
-        return None
-    m = _BOUNDS_RE.search(bounds)
-    if not m:
-        return None
-    x1, y1, x2, y2 = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return (x1, y1, x2, y2)
-
-
-def _extract_xml(raw: str) -> str | None:
-    if not raw:
-        return None
-    idx = raw.find("<?xml")
-    if idx < 0:
-        idx = raw.find("<hierarchy")
-    if idx < 0:
-        return None
-    return raw[idx:].strip()
-
-
-def _parse_tree(xml_text: str) -> tuple[ET.Element, dict[ET.Element, ET.Element]] | None:
-    extracted = _extract_xml(xml_text)
-    if not extracted:
-        return None
-    try:
-        root = ET.fromstring(extracted)
-    except ET.ParseError:
-        return None
-    parent_map = {child: parent for parent in root.iter() for child in parent}
-    return root, parent_map
-
-
-def _res_id_short(node: ET.Element) -> str:
-    rid = node.attrib.get("resource-id", "").strip()
-    if ":id/" in rid:
-        return rid.split(":id/", 1)[1].lower()
-    return rid.lower()
 
 
 def _own_labels(node: ET.Element) -> list[str]:

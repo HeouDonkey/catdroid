@@ -354,7 +354,7 @@ _SAMPLE_UI_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 
 
 def test_ui_actions_parse_find_tap_scroll_wait_and_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("catdroid.adb.ui_actions.time.sleep", lambda _s: None)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time.sleep", lambda _s: None)
 
     nodes = parse_ui_nodes(_SAMPLE_UI_XML)
     # TextView "secret.txt" inside clickable LinearLayout inherits parent's clickable center (540, 380).
@@ -1199,7 +1199,7 @@ _FOUND = '<hierarchy rotation="0"><node index="0" text="允许" class="android.w
 
 def test_ui_tap_waits_before_swiping_when_wait_timeout_given(monkeypatch: pytest.MonkeyPatch) -> None:
     tick = _Tick()
-    monkeypatch.setattr("catdroid.adb.ui_actions.time", tick)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time", tick)
     # Screen is loading: first 3 dumps are empty, then the button appears WITHOUT any swipe.
     adb = _ui_adb([_EMPTY, _EMPTY, _EMPTY, _FOUND], tick)
     res = ui_tap(adb, text="允许", wait_timeout_s=5.0, scroll_if_needed=True, max_scrolls=3)
@@ -1213,7 +1213,7 @@ def test_ui_tap_waits_before_swiping_when_wait_timeout_given(monkeypatch: pytest
 
 def test_ui_tap_grace_period_is_bounded_by_wait_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     tick = _Tick()
-    monkeypatch.setattr("catdroid.adb.ui_actions.time", tick)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time", tick)
     adb = _ui_adb([_EMPTY, _EMPTY, _EMPTY, _FOUND], tick)
     res = ui_tap(adb, text="允许", wait_timeout_s=0.5, scroll_if_needed=True, max_scrolls=1)
     assert res["outcome"] == "allowed"
@@ -1227,7 +1227,7 @@ def test_ui_tap_grace_period_is_bounded_by_wait_timeout(monkeypatch: pytest.Monk
 def test_ui_tap_swipes_immediately_without_wait_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Backward compat: scroll_if_needed with no wait still scrolls at once."""
     tick = _Tick()
-    monkeypatch.setattr("catdroid.adb.ui_actions.time", tick)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time", tick)
     adb = _ui_adb([_EMPTY, _FOUND], tick)
     res = ui_tap(adb, text="允许", scroll_if_needed=True, max_scrolls=2)
     assert res["outcome"] == "allowed"
@@ -1237,7 +1237,7 @@ def test_ui_tap_swipes_immediately_without_wait_timeout(monkeypatch: pytest.Monk
 
 def test_ui_tap_stops_scrolling_when_swipe_leaves_ui_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     tick = _Tick()
-    monkeypatch.setattr("catdroid.adb.ui_actions.time", tick)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time", tick)
     # Every dump is byte-identical: the list is at its end. Must stop after the FIRST swipe.
     adb = _ui_adb([_EMPTY], tick)
     res = ui_tap(adb, text="Never", wait_timeout_s=10.0, scroll_if_needed=True, max_scrolls=5)
@@ -1250,7 +1250,7 @@ def test_ui_tap_stops_scrolling_when_swipe_leaves_ui_unchanged(monkeypatch: pyte
 
 def test_ui_tap_keeps_scrolling_while_ui_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     tick = _Tick()
-    monkeypatch.setattr("catdroid.adb.ui_actions.time", tick)
+    monkeypatch.setattr("catdroid.adb.ui_driver.time", tick)
     v0 = '<hierarchy><node index="0" text="0" class="android.widget.FrameLayout" package="p" bounds="[0,0][1080,2400]" /></hierarchy>'
     v1 = '<hierarchy><node index="0" text="a" class="android.widget.FrameLayout" package="p" bounds="[0,0][1080,2400]" /></hierarchy>'
     v2 = '<hierarchy><node index="0" text="b" class="android.widget.FrameLayout" package="p" bounds="[0,0][1080,2400]" /></hierarchy>'

@@ -7,6 +7,7 @@ from catdroid.adb.lockscreen import LockscreenController
 from catdroid.adb.observer import ObservationSession
 from catdroid.adb.surface import merge_manifest_surface, merge_sandbox_visibility, parse_dumpsys_package
 from catdroid.adb.transport import AdbTransport
+from catdroid.adb.ui_driver import UiDriver
 from catdroid.adb.ui_actions import (
     find_ui_nodes,
     parse_ui_nodes,
@@ -39,6 +40,7 @@ __all__ = [
     "LockscreenController",
     "ObservationSession",
     "PERMISSION_DIALOG_MARKERS",
+    "UiDriver",
     "auto_confirm_ui",
     "detect_auth_blocker",
     "find_confirm_target",
