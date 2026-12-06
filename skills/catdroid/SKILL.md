@@ -48,6 +48,9 @@ catdroid spawn --alias hunt1 --perm-preset network,contacts --perm CAMERA --gran
 # Note: --queries-* only adds Android 11+ <queries> visibility; it NEVER grants access permissions.
 # install any standalone target/PoC APK with auto-confirm & conflict recovery:
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
+# inspect lock state or unlock a PIN-locked device (stdin/file only, never logged):
+catdroid unlock --state-only --json
+catdroid unlock --unlock-pin-file ./pin.txt --json
 ```
 
 `spawn` synthesizes a binary AXML manifest in pure Python, signs with APK Signature v2, installs
@@ -303,13 +306,19 @@ catdroid mcp        # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Thirteen token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
+Sixteen orthogonal, token-budgeted tools, each returning the same `ok`/`outcome` envelope (errors are
 returned as JSON, never raised, and large payloads are trimmed with `_truncated: true`):
 
-`catdroid_devices`, `catdroid_spawn` (`spawn` / `install_apk` / `despawn` / `ui_confirm`),
-`catdroid_perm`, `catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`,
-`catdroid_provider`, `catdroid_service`, `catdroid_binder`, `catdroid_socket`,
-`catdroid_sink_bait`, `catdroid_dex_run`, and `catdroid_campaign`.
+- `catdroid_devices` — enumerate devices + doctor diagnostics.
+- `catdroid_device` — `install_apk`, `uninstall_apk`, `lock_state`, `unlock`.
+- `catdroid_spawn` — `spawn` (morphed probe APK) and `despawn`.
+- `catdroid_perm` — `presets`, `status`, `grant`, `revoke`, `set`, `request`.
+- `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface`.
+- `catdroid_ui` — `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot`.
+- `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`,
+  `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`.
+- `catdroid_campaign` — `sweep`, `diff`, `deeplinks`, `provider_audit`, `batch` (1–25 `{op, params}` items), `report`.
+- `catdroid_demo` — `schema`, `validate`, `run` (declarative ADB demo automation + MP4 recording).
 
 `catdroid_campaign` actions:
 
@@ -338,16 +347,22 @@ use `sweep` → `diff` → `report`.
 
 ## Host internals (for extending CatDroid)
 
-The Python host is modular so CLI, SDK, and MCP stay in sync:
+The Python host is layered and plugin-extensible so CLI, SDK, and MCP stay in sync:
 
-- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_recon`, `_ipc`,
-  `_lowlevel`, `_perm`, `_campaign`) composed by `CatDroidSession`.
-- `catdroid/cli/cmd_*.py` — Typer command groups; `_common.py` holds option aliases and
-  error/JSON handling.
-- `catdroid/mcp/tools_*.py` — MCP tools; `_core.py` holds the server, `_guard`, and session
-  factory; `server.py` re-exports SDK names so `monkeypatch("catdroid.mcp.server.<name>")`
-  works.
+- `catdroid/core/` — stdlib-only `errors`, canonical `envelope`, and `NamedRegistry`.
+- `catdroid/adb/` — focused host services (`transport`, `inventory`, `lockscreen`, `installer`,
+  `ui_hierarchy`, `ui_driver`, `ui_confirm`, `observer`, `surface`, and composed `AdbClient`).
+- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_ui`, `_recon`, `_ipc`,
+  `_lowlevel`, `_perm`, `_campaign`, `_demo`) composed by `CatDroidSession`.
+- `catdroid/cli/cmd_*.py` — split Typer command groups (`recon`, `activity`, `broadcast`,
+  `provider`, `service`, `sink_bait`, `m3`, `perm`, `ui`, `campaign`, `demo`); `_common.py`
+  holds shared option aliases, `_intent_from`/`_values_from`, and error/JSON handling.
+- `catdroid/mcp/tools_*.py` — 16 MCP tools (`core`, `ui`, `ipc`, `lowlevel`, `campaign`, `demo`);
+  `_core.py` holds the server, `_guard`, and session factory; `server.py` re-exports SDK names so
+  `monkeypatch("catdroid.mcp.server.<name>")` works.
 - `catdroid/campaign/` — `sweeper.py`, `diff.py`, and `report.py`.
+- `catdroid/demo/ops/` — `@register_demo_op` plugin classes (`DemoOp`) automatically drive
+  `scenario.py` schema/validation and `runner.py` step dispatch.
 - `ParcelCodec` lives in `catdroid/protocol/`; AXML synthesis/parsing in `catdroid/spawn/`.
 
 `AgentClient` keeps the NDJSON connection open and reuses a cached `adb forward` per probe,

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](cli/pyproject.toml)
 [![Android 10-17](https://img.shields.io/badge/Android-10--17%20(API%2029--37)-3DDC84.svg)](docs/SPEC.md)
-[![MCP 2.0](https://img.shields.io/badge/MCP-2.0%20(13%20tools)-6f42c1.svg)](skills/catdroid/SKILL.md)
+[![MCP 2.0](https://img.shields.io/badge/MCP-2.0%20(16%20tools)-6f42c1.svg)](skills/catdroid/SKILL.md)
 
 **AI-agent-native, zero-permission dynamic security probe for non-rooted Android.**
 
@@ -38,7 +38,7 @@ catdroid despawn --alias hunt1 --json
   `evidence.json` + `report.md` for review.
 - **Multi-user aware**: `--user <id>` scopes ADB commands and probe state to work profiles;
   `catdroid devices --users` lists Android users per device.
-- **MCP 2.0 server** (`catdroid mcp`) with thirteen token-budgeted tools plus three read-only
+- **MCP 2.0 server** (`catdroid mcp`) with sixteen orthogonal, token-budgeted tools plus three read-only
   resources (`catdroid://devices`, `catdroid://presets`, `catdroid://probes`).
 - **Keep-alive NDJSON transport**: a batch of probes reuses one agent TCP connection and a
   cached `adb forward`, cutting per-call latency, and `catdroid_campaign(action="batch")`
@@ -84,6 +84,8 @@ catdroid spawn --alias hunt1 --json    # derives dev.catdroid.agent.hunt1, signs
 catdroid spawn --alias hunt2 --perm-preset network,contacts --grant --json  # add --unlock-pin-file <path|-> if locked
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
 catdroid uninstall com.example.poc --json # symmetric standalone package uninstall (also --user <id>)
+catdroid unlock --state-only --json    # inspect wakefulness, keyguard, and TrustManager deviceLocked state
+catdroid unlock --unlock-pin-file ./pin.txt --json # wake screen and unlock PIN via stdin (never logged)
 catdroid ui confirm --kind auto --json # hands-free confirm for install/perm popups
 catdroid ui dump --clickable-only --json # inspect foreground UI hierarchy (pickers/SAF)
 catdroid ui tap --text Allow --wait 5 --json # selector-based tap (also swipe/key/text)
@@ -199,12 +201,17 @@ catdroid mcp     # stdio JSON-RPC; stdout is reserved for the protocol
 {"mcpServers": {"catdroid": {"command": "catdroid", "args": ["mcp"]}}}
 ```
 
-Tools: `catdroid_devices` (honors `CATDROID_SERIAL`, optional `serial` / `all_devices`), `catdroid_spawn` (`spawn` / `install_apk` / `uninstall_apk` / `despawn` / `ui_confirm` / UI actions, plus `unlock_pin_file`),
+Tools: `catdroid_devices` (honors `CATDROID_SERIAL`, optional `serial` / `all_devices`),
+`catdroid_device` (`install_apk` / `uninstall_apk` / `unlock` / `lock_state`),
+`catdroid_spawn` (`spawn` / `despawn`, plus `unlock_pin_file`),
 `catdroid_perm` (`presets` / `status` / `grant` / `revoke` / `set` / `request`),
-`catdroid_recon`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
+`catdroid_recon`,
+`catdroid_ui` (`confirm` / `dump` / `tap` / `wait` / `swipe` / `key` / `text` / `screenshot`),
+`catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`,
 `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`,
-`catdroid_dex_run`, and `catdroid_campaign` (`sweep` / `diff` / `deeplinks` /
-`provider_audit` / `batch` / `report` / `demo_schema` / `demo_validate` / `demo_run`). `batch` runs 1–25 ops sequentially over the
+`catdroid_dex_run`,
+`catdroid_campaign` (`sweep` / `diff` / `deeplinks` / `provider_audit` / `batch` / `report`), and
+`catdroid_demo` (`schema` / `validate` / `run`). `batch` runs 1–25 ops sequentially over the
 keep-alive connection with optional `stop_on_error`. Three read-only resources are also
 exposed for cheap orientation: `catdroid://devices`, `catdroid://presets`, and
 `catdroid://probes`. Errors come back as JSON (`ok: false`), never as protocol failures;
@@ -212,13 +219,22 @@ oversized results are trimmed with `"_truncated": true` to protect the model con
 
 ## Architecture
 
-The host is a thin, modular Python package:
+The host is a layered, plugin-extensible Python package:
 
-- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_recon`, `_ipc`,
+- `catdroid/core/` — stdlib-only foundation (`errors`, canonical `envelope`, and generic `NamedRegistry`).
+- `catdroid/adb/` — focused single-purpose host services: `transport` (`AdbTransport` & port-forward cache),
+  `inventory` (`DeviceInventory`), `lockscreen` (`LockscreenController` using universal observable-state
+  wake/unlock handling without ROM-specific branches), `installer` (`ApkInstaller`), unified
+  `ui_hierarchy` + `ui_driver` (`UiDriver`), `ui_confirm`, `observer`, `surface`, and composed `AdbClient`.
+- `catdroid/sdk/_*.py` — session mixins (`_base`, `_lifecycle`, `_ui`, `_recon`, `_ipc`,
   `_lowlevel`, `_perm`, `_campaign`, `_demo`) composed by `CatDroidSession`.
-- `catdroid/cli/cmd_*.py` — Typer command groups; `catdroid/mcp/tools_*.py` — MCP tools;
-  `catdroid/campaign/` — sweeper, diff engine, and report renderer;
-  `catdroid/demo/` — native ADB `screenrecord` and declarative JSON scenario automation.
+- `catdroid/cli/cmd_*.py` — split Typer command groups (`recon`, `activity`, `broadcast`,
+  `provider`, `service`/`handle`, `sink`/`bait`, `m3`, `perm`, `ui`, `campaign`, `demo`) plus `unlock`.
+- `catdroid/mcp/tools_*.py` — 16 orthogonal MCP tools (`core`, `ui`, `ipc`, `lowlevel`, `campaign`, `demo`);
+  `catdroid/campaign/` — sweeper, diff engine, and report renderer.
+- `catdroid/demo/` — native ADB `screenrecord` (`recorder.py`), registry-driven `scenario.py`/`runner.py`,
+  and extensible `demo/ops/` (`DemoOp` subclasses decorated with `@register_demo_op` auto-wire schema,
+  validation, and execution with zero runner/scenario edits).
 - `catdroid/spawn/` — pure-Python AXML synthesis **and parsing** (components, intent filters,
   permissions, FileProvider paths); `catdroid/protocol/` — NDJSON protocol and `ParcelCodec`.
 
