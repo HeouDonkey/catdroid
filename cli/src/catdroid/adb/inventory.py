@@ -12,10 +12,128 @@ from pathlib import Path
 from typing import Any
 
 from catdroid import state
+from catdroid.adb import install_guard
+from catdroid.adb.surface import parse_dumpsys_package
 from catdroid.adb.transport import AdbTransport, _resolve_adb, parse_adb_devices_output
 from catdroid.core.errors import AdbError
+from catdroid.spawn.reuse import probe_install_signature
 
 _PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}")
+_DEFAULT_PROBE_PKG = "dev.catdroid.agent"
+_RESTRICTIVE_PROTECTION_FLAGS = frozenset(
+    {
+        "signature",
+        "signatureorsystem",
+        "privileged",
+        "system",
+        "development",
+        "oem",
+        "vendorprivileged",
+        "installer",
+        "verifier",
+        "preinstalled",
+        "setup",
+        "knownsigner",
+        "internal",
+        "role",
+        "module",
+    }
+)
+
+
+def is_normal_protection_level(level: str) -> bool:
+    """Return True iff ``level`` represents a ``normal`` install-time permission with no restrictive flags."""
+    raw = (level or "").strip().lower()
+    if not raw:
+        return False
+    tokens = [tok.strip() for tok in raw.split("|") if tok.strip()]
+    if not tokens:
+        return False
+    base = tokens[0]
+    if base not in {"normal", "0", "0x0"}:
+        return False
+    return not any(tok in _RESTRICTIVE_PROTECTION_FLAGS for tok in tokens[1:])
+
+
+def parse_pm_list_permissions(raw: str) -> list[dict[str, Any]]:
+    """Parse ``adb shell pm list permissions -f`` output into structured entries."""
+    by_name: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("+ permission:"):
+            name = stripped.removeprefix("+ permission:").strip()
+            if name:
+                current = by_name.setdefault(
+                    name,
+                    {"name": name, "package": None, "protection_level": ""},
+                )
+            else:
+                current = None
+        elif current is not None and stripped.startswith("package:"):
+            current["package"] = stripped.removeprefix("package:").strip() or None
+        elif current is not None and stripped.startswith("protectionLevel:"):
+            level = stripped.removeprefix("protectionLevel:").strip()
+            current["protection_level"] = level
+            current["is_normal"] = is_normal_protection_level(level)
+
+    out: list[dict[str, Any]] = []
+    for name in sorted(by_name):
+        entry = by_name[name]
+        entry.setdefault("is_normal", is_normal_protection_level(str(entry.get("protection_level") or "")))
+        out.append(entry)
+    return out
+
+
+def parse_dumpsys_permissions(raw: str) -> list[dict[str, Any]]:
+    """Parse ``adb shell dumpsys package permissions`` output into structured entries."""
+    by_name: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        m_perm = re.match(r"Permission\s+\[([^\]]+)\]", stripped)
+        if m_perm:
+            name = m_perm.group(1).strip()
+            if name:
+                current = by_name.setdefault(
+                    name,
+                    {"name": name, "package": None, "protection_level": ""},
+                )
+            else:
+                current = None
+            continue
+        if current is None:
+            continue
+        if stripped.startswith("sourcePackage="):
+            current["package"] = stripped.removeprefix("sourcePackage=").strip() or None
+        if "prot=" in stripped:
+            m_prot = re.search(r"prot=([^\s]+)", stripped)
+            if m_prot:
+                level = m_prot.group(1).strip()
+                current["protection_level"] = level
+                current["is_normal"] = is_normal_protection_level(level)
+
+    out: list[dict[str, Any]] = []
+    for name in sorted(by_name):
+        entry = by_name[name]
+        entry.setdefault("is_normal", is_normal_protection_level(str(entry.get("protection_level") or "")))
+        out.append(entry)
+    return out
+
+
+def _derive_alias_from_pkg(pkg: str, taken: set[str]) -> str:
+    if pkg == _DEFAULT_PROBE_PKG and "default" not in taken:
+        return "default"
+    if pkg.startswith(f"{_DEFAULT_PROBE_PKG}."):
+        suffix = pkg.removeprefix(f"{_DEFAULT_PROBE_PKG}.")
+        if suffix and suffix not in taken:
+            return suffix
+    if pkg not in taken:
+        return pkg
+    idx = 2
+    while f"{pkg}_{idx}" in taken:
+        idx += 1
+    return f"{pkg}_{idx}"
 
 
 @dataclass(frozen=True)
@@ -31,6 +149,7 @@ class DeviceRecord:
     build_type: str | None = None
     probes: list[dict[str, Any]] | None = None
     users: list[dict[str, Any]] | None = None
+    install_auth_cooldown: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -47,6 +166,8 @@ class DeviceRecord:
         }
         if self.users is not None:
             out["users"] = self.users
+        if self.install_auth_cooldown is not None:
+            out["install_auth_cooldown"] = self.install_auth_cooldown
         return out
 
 
@@ -106,34 +227,257 @@ class DeviceInventory:
         proc = self.transport.run(["shell", "pm", "path", *self.transport._user_args(), pkg], timeout=8.0)
         return proc.returncode == 0 and "package:" in proc.stdout
 
-    def detect_installed_probes(self) -> list[dict[str, Any]]:
-        tracked = state.list_probes(self.transport.serial, user_id=self.transport.user_id)
-        by_pkg: dict[str, dict[str, Any]] = {}
-        for rec in tracked:
-            pkg = str(rec.get("package_name", ""))
-            if pkg and self.is_package_installed(pkg):
-                item = dict(rec)
-                item["installed"] = True
-                by_pkg[pkg] = item
+    def list_device_permissions(self, *, normal_only: bool = False) -> list[dict[str, Any]]:
+        """Enumerate permissions declared on the target device (generic, zero vendor hardcoding)."""
+        entries: list[dict[str, Any]] = []
+        proc = self.transport.run(["shell", "pm", "list", "permissions", "-f"], timeout=15.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            entries = parse_pm_list_permissions(proc.stdout)
+        if not entries:
+            dump = self.transport.run(["shell", "dumpsys", "package", "permissions"], timeout=20.0)
+            if dump.returncode == 0 and dump.stdout.strip():
+                entries = parse_dumpsys_permissions(dump.stdout)
+        if normal_only:
+            return [e for e in entries if e.get("is_normal")]
+        return entries
 
-        # Also catch default or catdroid-named probes installed outside state.json
+    def list_normal_permissions(self) -> list[str]:
+        """Return sorted ``protectionLevel=normal`` permission names discovered on this device."""
+        return [str(e["name"]) for e in self.list_device_permissions(normal_only=True) if e.get("name")]
+
+    def inspect_installed_probe(self, pkg: str) -> dict[str, Any]:
+        """Inspect an installed probe package via ``dumpsys package`` and build a live metadata dict."""
+        try:
+            raw = self.dumpsys_package(pkg)
+        except AdbError:
+            return {
+                "package_name": pkg,
+                "exists_on_device": False,
+                "is_catdroid_probe": pkg == _DEFAULT_PROBE_PKG or pkg.startswith(f"{_DEFAULT_PROBE_PKG}."),
+                "target_sdk": None,
+                "min_sdk": None,
+                "version_code": None,
+                "version_name": None,
+                "debuggable": None,
+                "last_update_time": None,
+                "first_install_time": None,
+                "permissions": [],
+                "defined_permissions": [],
+                "authorities": {},
+                "resolver_components": {},
+                "install_signature": probe_install_signature({"permissions": []}),
+            }
+
+        parsed = parse_dumpsys_package(raw, pkg)
+        meta = parsed.get("metadata") or {}
+        authorities: dict[str, str] = {}
+        for item in parsed.get("content_provider_authorities") or []:
+            auth = str(item.get("authority") or "").strip()
+            prov = str(item.get("provider") or "")
+            if not auth:
+                continue
+            if auth.endswith(".catdroid.bootstrap") or "BootstrapProvider" in prov:
+                authorities["bootstrap"] = auth
+            elif auth.endswith(".catdroid.sink") or "ProbeProvider" in prov:
+                authorities["sink"] = auth
+        is_probe = (
+            pkg == _DEFAULT_PROBE_PKG
+            or pkg.startswith(f"{_DEFAULT_PROBE_PKG}.")
+            or "bootstrap" in authorities
+            or "dev.catdroid.agent.BootstrapProvider" in raw
+        )
+        live: dict[str, Any] = {
+            "package_name": pkg,
+            "exists_on_device": bool(parsed.get("exists_on_device")),
+            "is_catdroid_probe": is_probe,
+            "target_sdk": meta.get("target_sdk"),
+            "min_sdk": meta.get("min_sdk"),
+            "version_code": meta.get("version_code"),
+            "version_name": meta.get("version_name"),
+            "debuggable": meta.get("debuggable"),
+            "last_update_time": meta.get("last_update_time"),
+            "first_install_time": meta.get("first_install_time"),
+            "permissions": list(parsed.get("requested_permissions") or []),
+            "defined_permissions": list(parsed.get("defined_permissions") or []),
+            "authorities": authorities,
+            "resolver_components": dict(parsed.get("resolver_components") or {}),
+        }
+        live["install_signature"] = probe_install_signature(live)
+        return live
+
+    def reconcile_probes(
+        self,
+        *,
+        persist: bool = True,
+        state_path: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reconcile ``state.json`` with live installed CatDroid probes and clear recovered cooldowns."""
+        tracked = state.list_probes(
+            self.transport.serial, path=state_path, user_id=self.transport.user_id
+        )
+        tracked_by_pkg: dict[str, list[dict[str, Any]]] = {}
+        for rec in tracked:
+            pkg = str(rec.get("package_name") or "").strip()
+            if pkg:
+                tracked_by_pkg.setdefault(pkg, []).append(rec)
+
         proc = self.transport.run(
             ["shell", "pm", "list", "packages", *self.transport._user_args(), "catdroid"],
             timeout=8.0,
         )
-        if proc.returncode == 0:
+        list_ok = proc.returncode == 0
+        discovered_pkgs: set[str] = set()
+        if list_ok:
             for line in proc.stdout.splitlines():
-                line = line.strip()
-                if line.startswith("package:"):
-                    pkg = line.removeprefix("package:")
-                    if pkg not in by_pkg:
-                        by_pkg[pkg] = {
-                            "alias": "default" if pkg == "dev.catdroid.agent" else None,
-                            "package_name": pkg,
-                            "installed": True,
-                            "tracked": False,
-                        }
-        return list(by_pkg.values())
+                stripped = line.strip()
+                if stripped.startswith("package:"):
+                    discovered_pkgs.add(stripped.removeprefix("package:").strip())
+
+        if not list_ok:
+            # Avoid mutating persisted state when `pm list packages` itself fails.
+            fallback: list[dict[str, Any]] = []
+            for rec in tracked:
+                pkg = str(rec.get("package_name") or "").strip()
+                if pkg and self.is_package_installed(pkg):
+                    item = dict(rec)
+                    item["installed"] = True
+                    fallback.append(item)
+            return fallback
+
+        installed_tracked_pkgs: set[str] = set()
+        for pkg, recs in list(tracked_by_pkg.items()):
+            if pkg in discovered_pkgs or self.is_package_installed(pkg):
+                installed_tracked_pkgs.add(pkg)
+            elif persist:
+                for rec in recs:
+                    state.remove_probe(
+                        self.transport.serial,
+                        alias=str(rec.get("alias") or "") or None,
+                        pkg=pkg,
+                        path=state_path,
+                        user_id=self.transport.user_id,
+                    )
+
+        candidate_pkgs = sorted(installed_tracked_pkgs | discovered_pkgs)
+        live_by_pkg: dict[str, dict[str, Any]] = {}
+        for pkg in candidate_pkgs:
+            live = self.inspect_installed_probe(pkg)
+            if (
+                pkg not in installed_tracked_pkgs
+                and live.get("exists_on_device")
+                and not live.get("is_catdroid_probe")
+            ):
+                continue
+            live_by_pkg[pkg] = live
+
+        # Detect manual install completing a previously cooldown-blocked package.
+        cooldown = install_guard.get_active_cooldown(self.transport.serial)
+        recovered_pending_alias: str | None = None
+        recovered_pkg: str | None = None
+        if cooldown:
+            blocked_pkg = cooldown.get("package_name")
+            if isinstance(blocked_pkg, str) and blocked_pkg in live_by_pkg:
+                live_blocked = live_by_pkg[blocked_pkg]
+                was_installed = cooldown.get("was_installed")
+                prev_sig = cooldown.get("previous_install_signature")
+                recovered = (was_installed is False) or (
+                    prev_sig is not None and live_blocked.get("install_signature") != prev_sig
+                )
+                if recovered:
+                    install_guard.clear_cooldown(self.transport.serial)
+                    recovered_pkg = blocked_pkg
+                    pending_alias = cooldown.get("pending_alias")
+                    if isinstance(pending_alias, str) and pending_alias.strip():
+                        recovered_pending_alias = pending_alias.strip()
+
+        # Assign aliases deterministically, self-healing `default` when appropriate.
+        alias_to_pkg: dict[str, str] = {}
+        for pkg in installed_tracked_pkgs:
+            if pkg not in live_by_pkg:
+                continue
+            for rec in tracked_by_pkg.get(pkg, []):
+                al = str(rec.get("alias") or "").strip()
+                if al:
+                    alias_to_pkg[al] = pkg
+
+        def _claim_alias(target_alias: str, target_pkg: str) -> None:
+            prev_holder = alias_to_pkg.get(target_alias)
+            if prev_holder and prev_holder != target_pkg and prev_holder in live_by_pkg:
+                other_holders = {p for a, p in alias_to_pkg.items() if a != target_alias}
+                if prev_holder not in other_holders:
+                    taken = set(alias_to_pkg.keys())
+                    new_alias = _derive_alias_from_pkg(prev_holder, taken)
+                    alias_to_pkg[new_alias] = prev_holder
+            alias_to_pkg[target_alias] = target_pkg
+
+        if recovered_pkg and recovered_pending_alias:
+            _claim_alias(recovered_pending_alias, recovered_pkg)
+
+        if _DEFAULT_PROBE_PKG in live_by_pkg:
+            default_holder = alias_to_pkg.get("default")
+            base_is_untracked = _DEFAULT_PROBE_PKG not in installed_tracked_pkgs
+            if default_holder is None or (base_is_untracked and default_holder != _DEFAULT_PROBE_PKG):
+                _claim_alias("default", _DEFAULT_PROBE_PKG)
+
+        assigned_pkgs = set(alias_to_pkg.values())
+        for pkg in sorted(live_by_pkg):
+            if pkg in assigned_pkgs:
+                continue
+            al = _derive_alias_from_pkg(pkg, set(alias_to_pkg.keys()))
+            alias_to_pkg[al] = pkg
+            assigned_pkgs.add(pkg)
+
+        # Build output & sync state.json
+        results: list[dict[str, Any]] = []
+        pkg_alias_counts: dict[str, int] = {}
+        for p in alias_to_pkg.values():
+            pkg_alias_counts[p] = pkg_alias_counts.get(p, 0) + 1
+
+        # Track whether any primary alias moved away from a package so stale aliases can be cleared.
+        emitted_pkgs: set[str] = set()
+        for al in sorted(alias_to_pkg):
+            pkg = alias_to_pkg[al]
+            live = live_by_pkg[pkg]
+            preserve = pkg_alias_counts.get(pkg, 0) > 1 or pkg in emitted_pkgs
+            emitted_pkgs.add(pkg)
+            if persist:
+                synced = state.sync_probe_record(
+                    self.transport.serial,
+                    al,
+                    live,
+                    path=state_path,
+                    user_id=self.transport.user_id,
+                    preserve_existing_aliases=preserve,
+                )
+            else:
+                synced = {
+                    "alias": al,
+                    "package_name": pkg,
+                    "target_sdk": live.get("target_sdk"),
+                    "min_sdk": live.get("min_sdk"),
+                    "version_code": live.get("version_code"),
+                    "last_update_time": live.get("last_update_time"),
+                    "permissions": list(live.get("permissions") or []),
+                    "authorities": dict(live.get("authorities") or {}),
+                    "defined_permissions": list(live.get("defined_permissions") or []),
+                    "resolver_components": dict(live.get("resolver_components") or {}),
+                }
+            item = dict(synced)
+            item["installed"] = True
+            item["install_signature"] = live.get("install_signature")
+            if live.get("exists_on_device"):
+                item.setdefault("defined_permissions", list(live.get("defined_permissions") or []))
+                item.setdefault("resolver_components", dict(live.get("resolver_components") or {}))
+                if live.get("debuggable") is not None:
+                    item["debuggable"] = live.get("debuggable")
+                if live.get("version_name") is not None:
+                    item["version_name"] = live.get("version_name")
+            item["tracked"] = pkg in installed_tracked_pkgs
+            results.append(item)
+        return results
+
+    def detect_installed_probes(self) -> list[dict[str, Any]]:
+        return self.reconcile_probes(persist=True)
 
     def pull_package_manifest_axml(self, pkg: str) -> bytes | None:
         """Pull the base APK of ``pkg`` and return its binary ``AndroidManifest.xml`` (None on failure)."""
@@ -212,6 +556,7 @@ def list_devices(
         inventory = DeviceInventory(AdbTransport(serial=dev_serial, adb_path=adb))
         props = inventory.read_props()
         installed_probes = inventory.detect_installed_probes()
+        cooldown = install_guard.get_active_cooldown(dev_serial)
         sdk_val: int | None = None
         if props.get("sdk") and props["sdk"].isdigit():
             sdk_val = int(props["sdk"])
@@ -228,6 +573,7 @@ def list_devices(
                 build_type=props.get("build_type"),
                 probes=installed_probes,
                 users=inventory.list_users() if include_users else None,
+                install_auth_cooldown=cooldown,
             )
         )
     return records

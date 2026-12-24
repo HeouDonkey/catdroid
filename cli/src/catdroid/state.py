@@ -46,20 +46,27 @@ def _save_raw(data: dict[str, Any], path: Path | None = None) -> None:
 
 
 def record_spawn(
-    serial: str, alias: str, meta: dict[str, Any], path: Path | None = None, *, user_id: int | None = None
+    serial: str,
+    alias: str,
+    meta: dict[str, Any],
+    path: Path | None = None,
+    *,
+    user_id: int | None = None,
+    preserve_existing_aliases: bool = False,
 ) -> dict[str, Any]:
     data = _load_raw(path)
     dev = data["devices"].setdefault(serial, {})
     pkg = str(meta["package_name"])
     key = _scoped_key(alias, user_id)
     # Ensure a package isn't duplicated under another stale alias on the same device and user
-    stale_aliases = [
-        k
-        for k, v in dev.items()
-        if isinstance(v, dict) and v.get("package_name") == pkg and _in_scope(v, user_id) and k != key
-    ]
-    for k in stale_aliases:
-        del dev[k]
+    if not preserve_existing_aliases:
+        stale_aliases = [
+            k
+            for k, v in dev.items()
+            if isinstance(v, dict) and v.get("package_name") == pkg and _in_scope(v, user_id) and k != key
+        ]
+        for k in stale_aliases:
+            del dev[k]
 
     record: dict[str, Any] = {
         "alias": alias,
@@ -75,9 +82,145 @@ def record_spawn(
         record["user_id"] = user_id
     if isinstance(meta.get("manifest_spec"), dict):
         record["manifest_spec"] = meta["manifest_spec"]
+    for opt_key in (
+        "version_code",
+        "last_update_time",
+        "synced_from_device",
+        "defined_permissions",
+        "resolver_components",
+        "reused_alias",
+        "reused_from_alias",
+    ):
+        if opt_key in meta and meta[opt_key] is not None:
+            record[opt_key] = meta[opt_key]
     dev[key] = record
     _save_raw(data, path)
     return record
+
+
+def aliases_for_package(
+    serial: str,
+    pkg: str,
+    *,
+    path: Path | None = None,
+    user_id: int | None = None,
+) -> list[str]:
+    """Return all registered aliases pointing to ``pkg`` on ``(serial, user_id)``."""
+    data = _load_raw(path)
+    dev = data["devices"].get(serial, {})
+    aliases: list[str] = []
+    for key, rec in sorted(dev.items()):
+        if isinstance(rec, dict) and rec.get("package_name") == pkg and _in_scope(rec, user_id):
+            aliases.append(str(rec.get("alias") or key))
+    return aliases
+
+
+def sync_probe_record(
+    serial: str,
+    alias: str,
+    live_meta: dict[str, Any],
+    *,
+    path: Path | None = None,
+    user_id: int | None = None,
+    preserve_existing_aliases: bool = False,
+) -> dict[str, Any]:
+    """Synchronize a tracked probe record with live on-device ``dumpsys`` metadata.
+
+    Preserves the stored ``manifest_spec`` when ``target_sdk``, ``version_code``, and
+    ``last_update_time`` have not drifted out-of-band; otherwise refreshes the record and marks
+    ``synced_from_device=True`` so stale specs cannot cause false Reuse-First hits.
+    """
+    data = _load_raw(path)
+    dev = data["devices"].setdefault(serial, {})
+    pkg = str(live_meta["package_name"])
+    key = _scoped_key(alias, user_id)
+
+    existing: dict[str, Any] | None = None
+    cur = dev.get(key)
+    if isinstance(cur, dict) and _in_scope(cur, user_id) and cur.get("package_name") == pkg:
+        existing = dict(cur)
+    else:
+        for v in dev.values():
+            if isinstance(v, dict) and _in_scope(v, user_id) and v.get("package_name") == pkg:
+                existing = dict(v)
+                break
+
+    if not preserve_existing_aliases:
+        stale_aliases = [
+            k
+            for k, v in dev.items()
+            if isinstance(v, dict) and v.get("package_name") == pkg and _in_scope(v, user_id) and k != key
+        ]
+        for k in stale_aliases:
+            del dev[k]
+
+    drifted = False
+    if existing is None:
+        drifted = True
+    else:
+        for field in ("target_sdk", "version_code", "last_update_time"):
+            live_val = live_meta.get(field)
+            prev_val = existing.get(field)
+            if live_val is not None and prev_val is not None and live_val != prev_val:
+                drifted = True
+                break
+        live_perms = sorted(str(p) for p in (live_meta.get("permissions") or []))
+        prev_perms = sorted(str(p) for p in (existing.get("permissions") or []))
+        if live_meta.get("exists_on_device") and prev_perms and not (set(prev_perms) <= set(live_perms)):
+            # Missing a previously declared permission indicates out-of-band binary replacement.
+            # OS-synthesized additive permissions (when target_sdk/version_code/last_update_time
+            # are unchanged) must not wipe the authoritative stored manifest_spec.
+            drifted = True
+
+    live_perms_list = list(live_meta.get("permissions") or [])
+    record: dict[str, Any] = dict(existing) if existing is not None else {}
+    record["alias"] = alias
+    record["package_name"] = pkg
+    if live_meta.get("target_sdk") is not None:
+        record["target_sdk"] = live_meta["target_sdk"]
+    if live_meta.get("min_sdk") is not None:
+        record["min_sdk"] = live_meta["min_sdk"]
+    if live_meta.get("version_code") is not None:
+        record["version_code"] = live_meta["version_code"]
+    if live_meta.get("last_update_time") is not None:
+        record["last_update_time"] = live_meta["last_update_time"]
+    if live_meta.get("exists_on_device"):
+        record["permissions"] = live_perms_list
+        if live_meta.get("authorities"):
+            record["authorities"] = live_meta["authorities"]
+        if live_meta.get("defined_permissions") is not None:
+            record["defined_permissions"] = live_meta["defined_permissions"]
+        if live_meta.get("resolver_components") is not None:
+            record["resolver_components"] = live_meta["resolver_components"]
+    else:
+        record.setdefault("permissions", live_perms_list)
+        record.setdefault("authorities", live_meta.get("authorities") or {})
+
+    record.setdefault("cert_sha256", existing.get("cert_sha256") if existing else None)
+    record.setdefault("spawned_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+    if user_id is not None:
+        record["user_id"] = user_id
+
+    if not drifted and isinstance(existing, dict) and isinstance(existing.get("manifest_spec"), dict):
+        record["manifest_spec"] = existing["manifest_spec"]
+        record["synced_from_device"] = bool(existing.get("synced_from_device", False))
+    else:
+        spec_min = int(record.get("min_sdk") or 29)
+        spec_target = int(record.get("target_sdk") or 29)
+        record["manifest_spec"] = {
+            "package_name": pkg,
+            "min_sdk": spec_min,
+            "target_sdk": spec_target,
+            "version_code": int(record.get("version_code") or 1),
+            "version_name": str(live_meta.get("version_name") or "0.1.0"),
+            "debuggable": bool(live_meta.get("debuggable", False)),
+            "permissions": list(record.get("permissions") or []),
+        }
+        record["synced_from_device"] = True
+
+    dev[key] = record
+    _save_raw(data, path)
+    return dict(record)
 
 
 def get_probe_record(

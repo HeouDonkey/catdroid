@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from catdroid.adb import install_guard
 from catdroid.adb.inventory import DeviceInventory
 from catdroid.adb.lockscreen import _LOCKSCREEN_UNLOCK_HINT, LockscreenController
 from catdroid.adb.transport import AdbTransport
@@ -42,6 +43,38 @@ class ApkInstaller:
         self.inventory = inventory
         self.lockscreen = lockscreen
 
+    def _try_clear_cooldown_on_manual_install(self, cooldown: dict[str, Any]) -> bool:
+        blocked_pkg = cooldown.get("package_name")
+        if not isinstance(blocked_pkg, str) or not blocked_pkg:
+            return False
+        try:
+            installed_now = self.inventory.is_package_installed(blocked_pkg)
+        except Exception:
+            return False
+        if not installed_now:
+            return False
+        if cooldown.get("was_installed") is False:
+            install_guard.clear_cooldown(self.transport.serial)
+            try:
+                self.inventory.reconcile_probes(persist=True)
+            except Exception:
+                pass
+            return True
+        prev_sig = cooldown.get("previous_install_signature")
+        if isinstance(prev_sig, dict):
+            try:
+                live = self.inventory.inspect_installed_probe(blocked_pkg)
+            except Exception:
+                return False
+            if live.get("install_signature") != prev_sig:
+                install_guard.clear_cooldown(self.transport.serial)
+                try:
+                    self.inventory.reconcile_probes(persist=True)
+                except Exception:
+                    pass
+                return True
+        return False
+
     def _run_install_command(
         self,
         args: list[str],
@@ -51,6 +84,7 @@ class ApkInstaller:
         install_timeout: float,
         auto_confirm: bool,
         unlock_pin_file: str | Path | None = None,
+        package_name: str | None = None,
     ) -> tuple[int, str, str, list[dict[str, Any]]]:
         tapped_steps: list[dict[str, Any]] = []
         if not auto_confirm:
@@ -176,6 +210,31 @@ class ApkInstaller:
                                     f"Installation confirmation requires manual authentication "
                                     f"({res.get('reason')})"
                                 )
+                            eff_pkg = package_name or getattr(self, "_current_install_pkg", None)
+                            was_installed: bool | None = None
+                            prev_sig: dict[str, Any] | None = None
+                            if isinstance(eff_pkg, str) and eff_pkg:
+                                try:
+                                    was_installed = bool(self.inventory.is_package_installed(eff_pkg))
+                                    if was_installed:
+                                        live_prev = self.inventory.inspect_installed_probe(eff_pkg)
+                                        if isinstance(live_prev.get("install_signature"), dict):
+                                            prev_sig = live_prev["install_signature"]
+                                except Exception:
+                                    pass
+                            entry = install_guard.record_auth_failure(
+                                self.transport.serial,
+                                reason=res.get("reason"),
+                                activity=res.get("activity"),
+                                package_name=eff_pkg if isinstance(eff_pkg, str) and eff_pkg else None,
+                                lockscreen_detected=lockscreen,
+                                was_installed=was_installed,
+                                previous_install_signature=prev_sig,
+                                user_id=self.transport.user_id,
+                            )
+                            if entry:
+                                details["cooldown_s"] = entry["cooldown_s"]
+                                details["cooldown_expires_at"] = entry["expires_at"]
                             raise AdbError("ERR_INSTALL_REQUIRES_AUTH", message, details)
                         if res.get("status") == "tapped":
                             tapped_steps.append(
@@ -251,6 +310,32 @@ class ApkInstaller:
                     {"apk_path": str(apk_path)},
                 )
 
+        cooldown = install_guard.get_active_cooldown(self.transport.serial)
+        if cooldown is not None:
+            pin_candidate = (
+                unlock_pin_file
+                if unlock_pin_file is not None
+                else (
+                    self.lockscreen.resolve_unlock_pin_file()
+                    if hasattr(self.lockscreen, "resolve_unlock_pin_file")
+                    else None
+                )
+            )
+            can_retry_lockscreen = bool(cooldown.get("lockscreen_detected")) and pin_candidate is not None
+            if not can_retry_lockscreen and not self._try_clear_cooldown_on_manual_install(cooldown):
+                refreshed = install_guard.get_active_cooldown(self.transport.serial)
+                if refreshed is not None:
+                    try:
+                        probes = self.inventory.detect_installed_probes()
+                    except Exception:
+                        probes = []
+                    msg, details = install_guard.format_cooldown_error_details(
+                        refreshed,
+                        installed_probes=probes,
+                        serial=self.transport.serial,
+                    )
+                    raise AdbError("ERR_INSTALL_AUTH_COOLDOWN", msg, details)
+
         def build_args(bypass: bool) -> list[str]:
             args = ["install", *self.transport._user_args(), "-r"]
             if grant_permissions:
@@ -265,8 +350,11 @@ class ApkInstaller:
             unlock_res = self.lockscreen.unlock_device(unlock_pin_file)
             if not unlock_res.get("unlocked") or unlock_res.get("still_locked"):
                 self.lockscreen._raise_unlock_failed(unlock_res, stage="pre_install")
+            install_guard.clear_cooldown(self.transport.serial, only_if_lockscreen=True)
         all_steps: list[dict[str, Any]] = []
         reinstalled_after_conflict = False
+        prev_install_pkg = getattr(self, "_current_install_pkg", None)
+        self._current_install_pkg = package_name
         try:
             rc, out, err, steps = self._run_install_command(
                 build_args(use_bypass),
@@ -352,8 +440,10 @@ class ApkInstaller:
             }
             if unlock_res is not None:
                 res_out["unlock"] = unlock_res
+            install_guard.clear_cooldown(self.transport.serial)
             return res_out
         finally:
+            self._current_install_pkg = prev_install_pkg
             if temp_apk is not None:
                 temp_apk.unlink(missing_ok=True)
 

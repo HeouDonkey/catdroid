@@ -28,23 +28,30 @@ Safety rules that are never optional:
 
 - Only touch devices you are authorised to test. Ask before installing on a physical phone
   that is not yours; **never** install on a device belonging to another person.
-- Keep `targetSdk >= 30` on production/Pixel devices. Lower SDK installs need
-  `--bypass-low-target-sdk-block` and can trip Play Protect.
-- Serialize runs: one probe alias per investigation (`--alias hunt1`). Clean up afterwards
-  (`catdroid despawn --alias hunt1`), then verify `adb forward --list` is empty and
-  `adb shell pm list packages | grep catdroid` returns nothing.
+- `targetSdk=29` is the default and installs cleanly on Android 10–17 without
+  `--bypass-low-target-sdk-block`, giving unrestricted package visibility so most `<queries>`
+  reinstalls disappear. Pass `--target-sdk 35` / `37` explicitly only when testing Android 11+
+  high-SDK visibility or behavior restrictions.
+- Reuse installed probes before spawning new ones (do not `spawn` unless required).
+  Serialize runs with one alias per investigation (`--alias hunt1`). Clean up afterwards
+  (`catdroid despawn --alias hunt1`; shared/reused aliases remove only the alias without
+  uninstalling the backing probe). Verify `adb forward --list` is empty when tearing down fully.
 
 ## The hunting loop
 
-### 1. Identify and spawn (or install) a probe
+### 1. Identify and spawn (Reuse-First) or pre-build reusable probes
 
 ```bash
-catdroid spawn --alias hunt1 --target-sdk 35 --json
-# optional manifest morphing & composable permissions:
-catdroid spawn --alias hunt1 --perm-preset network,contacts --perm CAMERA --grant \
-  --queries-pkg com.target.app --queries-action android.intent.action.VIEW \
-  --probe-launch-mode singleTask --probe-task-affinity com.target.app \
-  --sink-read-perm com.target.permission.READ_BAIT --json
+# Default target_sdk=29 (full package visibility without <queries>); reuses compatible live probes:
+catdroid spawn --alias hunt1 --json
+# Force rebuild + install only when truly needed:
+catdroid spawn --alias hunt1 --force-reinstall --json
+# Explicitly test high-SDK (Android 11+ / 15+) behavior restrictions:
+catdroid spawn --alias sdk35 --target-sdk 35 --queries-pkg com.target.app --json
+# Pre-build/install reusable long-lived probes (zero vendor hardcoding):
+catdroid spawn --alias permbox --perm-preset permbox --build-only --out ./permbox.apk --json
+catdroid spawn --alias normal-all --device-normal-perms --build-only --out ./normal-all.apk --json
+# Note: --perm-preset normal-all is equivalent to --device-normal-perms (scans protectionLevel=normal on device).
 # Note: --queries-* only adds Android 11+ <queries> visibility; it NEVER grants access permissions.
 # install any standalone target/PoC APK with auto-confirm & conflict recovery:
 catdroid install ./target.apk --grant --reinstall-on-conflict --json
@@ -53,19 +60,30 @@ catdroid unlock --state-only --json
 catdroid unlock --unlock-pin-file ./pin.txt --json
 ```
 
-`spawn` synthesizes a binary AXML manifest in pure Python, signs with APK Signature v2, installs
-with `-r` (auto-retrying signature/downgrade conflicts when `--reinstall-on-conflict` is active
-and auto-tapping safe OEM/Play Protect confirm prompts unless `--no-auto-confirm` is set), and
-pings the probe. Password/PIN confirmation prompts always abort with `ERR_INSTALL_REQUIRES_AUTH`.
+`spawn` runs **Reuse-First** before building or calling `adb install`: it reconciles live
+installed probes from `dumpsys package` (healing stale `state.json` aliases such as `default`)
+and reuses any compatible online probe (`reused: true`, `reused_reason`: e.g.
+`queries_skipped_for_target_sdk_le_29`, `exact_probe_match`, or `existing_probe_covers_spec`).
+Zero-permission requests never reuse a high-permission probe (`permbox`/`normal-all`), custom
+spoofed packages never reuse `dev.catdroid.agent`, and explicit `target_sdk=35`/`37` requests
+never reuse a `target_sdk=29` probe.
+
+If an installer demands interactive authentication/CAPTCHA, `spawn`/`install` aborts with
+`ERR_INSTALL_REQUIRES_AUTH` and trips a per-device circuit breaker (default **600s**, configured
+via `CATDROID_INSTALL_AUTH_COOLDOWN_S`, `0` disables). During cooldown, subsequent installs fail
+fast with `ERR_INSTALL_AUTH_COOLDOWN` listing installed probes to reuse instead. After finishing
+a manual install on the phone, run `catdroid_spawn(action="reconcile")` (or `catdroid devices`)
+to sync `state.json` and clear the cooldown automatically.
 
 ### 1b. Dynamic & composable permissions (`catdroid perm`)
 
 ```bash
-catdroid perm presets --json                              # 15 presets + AppOps mappings
+catdroid perm presets --json                              # built-in presets (incl. normal-aosp, permbox) + AppOps
+catdroid perm scan-normal --json                          # scan device generically for protectionLevel=normal perms
 catdroid perm status --alias hunt1 --json                 # declared/granted/denied/appops
-catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --json     # hot pm grant/appops, or auto-morphs
-catdroid perm revoke READ_CONTACTS --json                 # hot revoke (or morph if install-time)
-catdroid perm set --preset zero --json                    # converge to exact permission combo
+catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --json     # hot pm grant/appops first; auto-morphs only if allowed
+catdroid perm revoke READ_CONTACTS --json                 # hot revoke (or morph if install-time and allowed)
+catdroid perm set --preset zero --no-auto-morph --json    # converge without silent reinstall
 catdroid perm request READ_CONTACTS --json                # real TrampolineActivity runtime prompt
 catdroid ui confirm --kind auto --json                    # wake + auto-tap visible confirm UI
 catdroid ui dump --clickable-only --json                  # normalize current foreground UI hierarchy
@@ -75,7 +93,11 @@ catdroid ui wait --activity DocumentsActivity --json      # wait for activity/el
 
 Notes:
 - Shorthands (`CAMERA`) expand to `android.permission.CAMERA`; dotted names stay verbatim.
-- Restricted OEM ROMs (ColorOS/OnePlus/MIUI) may deny `adb shell` `pm grant`/`revoke` (`shell_denied`): `spawn --grant` / `perm grant` automatically fall back to `perm request` UI confirmation when `--auto-confirm` is enabled, and `perm revoke` / `perm set` cleanly uninstall+reinstall to clear cached OEM grants.
+- `perm` always prefers hot `pm grant` / `pm revoke` / `appops` changes. Silent `auto_morph`
+  reinstalls are blocked automatically during an active `ERR_INSTALL_REQUIRES_AUTH` cooldown
+  (`ERR_INSTALL_AUTH_COOLDOWN`) or when `CATDROID_NO_AUTO_MORPH=1` (`ERR_AUTO_MORPH_DISABLED`),
+  returning `missing_permissions`, `installed_probes`, and `matching_probes`.
+- Restricted OEM ROMs may deny `adb shell` `pm grant`/`revoke` (`shell_denied`): `spawn --grant` / `perm grant` automatically fall back to `perm request` UI confirmation when `--auto-confirm` is enabled, and `perm revoke` / `perm set` cleanly uninstall+reinstall only when auto-morph is permitted.
 - `SYSTEM_ALERT_WINDOW` and other special permissions are toggled via `appops set` and reported under `appops_allowed` (even when `checkSelfPermission` stays `denied`).
 - On `targetSdk >= 36` / Android 17, requesting `INTERNET` causes the system to also synthesize `ACCESS_LOCAL_NETWORK` into `declared`; `perm set --preset zero` strips both cleanly.
 
@@ -311,8 +333,8 @@ returned as JSON, never raised, and large payloads are trimmed with `_truncated:
 
 - `catdroid_devices` — enumerate devices + doctor diagnostics.
 - `catdroid_device` — `install_apk`, `uninstall_apk`, `lock_state`, `unlock`.
-- `catdroid_spawn` — `spawn` (morphed probe APK) and `despawn`.
-- `catdroid_perm` — `presets`, `status`, `grant`, `revoke`, `set`, `request`.
+- `catdroid_spawn` — `spawn` (Reuse-First, default `target_sdk=29`, `permbox`/`normal-all`/`build_only`/`force_reinstall`), `reconcile`, and `despawn`.
+- `catdroid_perm` — `presets`, `scan_normal`, `status`, `grant`, `revoke`, `set`, `request` (hot-first; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
 - `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface`.
 - `catdroid_ui` — `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot`.
 - `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`,

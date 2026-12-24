@@ -49,8 +49,117 @@ class _PermMixin:
         return _session_mod.ManifestSpec(
             package_name=self.pkg,
             permissions=list(current_requested or []),
-            target_sdk=int(rec.get("target_sdk") or 35) if rec else 35,
+            target_sdk=int(rec.get("target_sdk") or 29) if rec else 29,
             min_sdk=int(rec.get("min_sdk") or 29) if rec else 29,
+        )
+
+    def _available_probes_for_hint(
+        self, needed_perms: list[str]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        import catdroid.sdk.session as _session_mod
+
+        raw_probes: list[dict[str, Any]] = []
+        detect_fn = getattr(self.adb, "detect_installed_probes", None)
+        if callable(detect_fn):
+            try:
+                raw_probes = list(detect_fn() or [])
+            except Exception:
+                raw_probes = []
+        if not raw_probes:
+            try:
+                raw_probes = _session_mod.state.list_probes(
+                    self.serial, user_id=getattr(self, "user_id", None)
+                )
+            except Exception:
+                raw_probes = []
+
+        summaries = _session_mod.install_guard.summarize_installed_probes(raw_probes)
+        needed_set = set(needed_perms)
+        matching: list[dict[str, Any]] = []
+        if needed_set:
+            for probe, summary in zip(raw_probes, summaries):
+                declared = {str(p) for p in (probe.get("permissions") or [])}
+                spec = probe.get("manifest_spec")
+                if not declared and isinstance(spec, dict):
+                    declared = {str(p) for p in (spec.get("permissions") or [])}
+                if needed_set <= declared:
+                    matching.append(summary)
+        return summaries, matching
+
+    def _ensure_auto_morph_allowed(
+        self,
+        *,
+        auto_morph: bool,
+        missing_permissions: list[str],
+        reason_kind: str,
+        declared: list[str] | None = None,
+    ) -> None:
+        import catdroid.sdk.session as _session_mod
+
+        if not auto_morph:
+            if reason_kind == "not_installed":
+                raise _session_mod.ProtocolError(
+                    "ERR_PROBE_NOT_INSTALLED",
+                    f"Probe package {self.pkg} is not installed (enable auto_morph to spawn)",
+                    {"package_name": self.pkg},
+                )
+            raise _session_mod.ProtocolError(
+                "ERR_PERMISSION_NOT_DECLARED",
+                f"Permissions not declared in {self.pkg} Manifest: {', '.join(missing_permissions)}",
+                {"missing_permissions": missing_permissions, "package_name": self.pkg},
+            )
+
+        cooldown = _session_mod.install_guard.get_active_cooldown(self.serial)
+        no_morph = _session_mod.install_guard.is_auto_morph_disabled_by_env()
+        if cooldown is None and not no_morph:
+            return
+
+        summaries, matching = self._available_probes_for_hint(missing_permissions)
+        match_hint = (
+            f" Matching installed probes: {', '.join(str(m.get('package_name')) for m in matching)}."
+            if matching
+            else ""
+        )
+        missing_txt = ", ".join(missing_permissions) if missing_permissions else "(probe not installed)"
+        if cooldown is not None:
+            msg, cd_details = _session_mod.install_guard.format_cooldown_error_details(
+                cooldown,
+                installed_probes=summaries,
+                serial=self.serial,
+            )
+            full_msg = (
+                f"Auto-morph suppressed during ERR_INSTALL_REQUIRES_AUTH cooldown "
+                f"({cd_details['remaining_cooldown_s']:.1f}s remaining); "
+                f"undeclared/unmodifiable permissions on {self.pkg}: {missing_txt}.{match_hint} {msg}"
+            )
+            raise _session_mod.ProtocolError(
+                "ERR_INSTALL_AUTH_COOLDOWN",
+                full_msg,
+                {
+                    **cd_details,
+                    "package_name": self.pkg,
+                    "reason_kind": reason_kind,
+                    "missing_permissions": list(missing_permissions),
+                    "matching_probes": matching,
+                    "blocked_by": "install_auth_cooldown",
+                },
+            )
+
+        raise _session_mod.ProtocolError(
+            "ERR_AUTO_MORPH_DISABLED",
+            (
+                f"CATDROID_NO_AUTO_MORPH forbids silent reinstall of {self.pkg} "
+                f"for permissions: {missing_txt}.{match_hint} "
+                "Switch to a probe that already declares these permissions (e.g. permbox or normal-all)."
+            ),
+            {
+                "package_name": self.pkg,
+                "reason_kind": reason_kind,
+                "missing_permissions": list(missing_permissions),
+                "installed_probes": summaries,
+                "matching_probes": matching,
+                "blocked_by": "CATDROID_NO_AUTO_MORPH",
+            },
         )
 
     def _read_live_perm_state(self) -> dict[str, Any]:
@@ -227,6 +336,9 @@ class _PermMixin:
         """Inspect declared, granted, denied, and AppOps permissions of the installed probe."""
         import catdroid.sdk.session as _session_mod
 
+        reconcile_default = getattr(self, "_ensure_reconciled_default", None)
+        if callable(reconcile_default):
+            reconcile_default()
         if not self.adb.is_package_installed(self.pkg):
             raise _session_mod.ProtocolError(
                 "ERR_PROBE_NOT_INSTALLED",
@@ -266,6 +378,9 @@ class _PermMixin:
         import catdroid.sdk.session as _session_mod
 
         t0 = time.monotonic()
+        reconcile_default = getattr(self, "_ensure_reconciled_default", None)
+        if callable(reconcile_default):
+            reconcile_default()
         target_perms = _session_mod.resolve_permissions(perms, presets)
         if not target_perms:
             raise ValueError("Specify at least one permission or preset to grant")
@@ -277,12 +392,11 @@ class _PermMixin:
         morph_spec: ManifestSpec | None = None
 
         if not self.adb.is_package_installed(self.pkg):
-            if not auto_morph:
-                raise _session_mod.ProtocolError(
-                    "ERR_PROBE_NOT_INSTALLED",
-                    f"Probe package {self.pkg} is not installed (enable auto_morph to spawn)",
-                    {"package_name": self.pkg},
-                )
+            self._ensure_auto_morph_allowed(
+                auto_morph=auto_morph,
+                missing_permissions=list(target_perms),
+                reason_kind="not_installed",
+            )
             spec = self._load_or_infer_manifest_spec([])
             spec.permissions = _session_mod.resolve_permissions([*spec.permissions, *target_perms])
             spawn_res = self.spawn(
@@ -304,12 +418,12 @@ class _PermMixin:
             declared_set = set(live["declared"])
             missing_in_manifest = [p for p in target_perms if p not in declared_set]
             if missing_in_manifest:
-                if not auto_morph:
-                    raise _session_mod.ProtocolError(
-                        "ERR_PERMISSION_NOT_DECLARED",
-                        f"Permissions not declared in {self.pkg} Manifest: {', '.join(missing_in_manifest)}",
-                        {"missing_permissions": missing_in_manifest, "package_name": self.pkg},
-                    )
+                self._ensure_auto_morph_allowed(
+                    auto_morph=auto_morph,
+                    missing_permissions=missing_in_manifest,
+                    reason_kind="undeclared",
+                    declared=live["declared"],
+                )
                 spec = self._load_or_infer_manifest_spec(live["declared"])
                 spec.permissions = _session_mod.resolve_permissions([*spec.permissions, *missing_in_manifest])
                 spawn_res = self.spawn(
@@ -378,6 +492,9 @@ class _PermMixin:
         import catdroid.sdk.session as _session_mod
 
         t0 = time.monotonic()
+        reconcile_default = getattr(self, "_ensure_reconciled_default", None)
+        if callable(reconcile_default):
+            reconcile_default()
         if not self.adb.is_package_installed(self.pkg):
             raise _session_mod.ProtocolError(
                 "ERR_PROBE_NOT_INSTALLED",
@@ -430,6 +547,13 @@ class _PermMixin:
         spawn_install: dict[str, Any] | None = None
         need_clean_reinstall = bool(actions["requires_reinstall"])
         if (actions["requires_morph"] or need_clean_reinstall) and auto_morph:
+            morph_perms = list(dict.fromkeys([*actions["requires_morph"], *actions["requires_reinstall"]]))
+            self._ensure_auto_morph_allowed(
+                auto_morph=True,
+                missing_permissions=morph_perms,
+                reason_kind="revoke_morph",
+                declared=live["declared"],
+            )
             target_set = set(target_perms)
             keep_runtime = (
                 [
@@ -519,6 +643,7 @@ class _PermMixin:
         *,
         presets: list[str] | None = None,
         grant: bool = True,
+        auto_morph: bool = True,
         auto_confirm: bool = True,
         install_timeout: float = 35.0,
     ) -> dict[str, Any]:
@@ -526,6 +651,9 @@ class _PermMixin:
         import catdroid.sdk.session as _session_mod
 
         t0 = time.monotonic()
+        reconcile_default = getattr(self, "_ensure_reconciled_default", None)
+        if callable(reconcile_default):
+            reconcile_default()
         if perms is None and presets is None:
             raise ValueError("Specify permissions or --preset (use --preset zero for none)")
         desired = _session_mod.resolve_permissions(perms, presets)
@@ -552,6 +680,11 @@ class _PermMixin:
         }
 
         if not self.adb.is_package_installed(self.pkg):
+            self._ensure_auto_morph_allowed(
+                auto_morph=auto_morph,
+                missing_permissions=list(desired),
+                reason_kind="not_installed",
+            )
             spec = self._load_or_infer_manifest_spec([])
             spec.permissions = desired
             spawn_res = self.spawn(
@@ -583,6 +716,21 @@ class _PermMixin:
 
             if need_morph:
                 need_clean_reinstall = bool(revoke_actions.get("requires_reinstall"))
+                morph_perms = list(
+                    dict.fromkeys(
+                        [
+                            *[p for p in desired if p not in declared_set],
+                            *revoke_actions.get("requires_morph", []),
+                            *revoke_actions.get("requires_reinstall", []),
+                        ]
+                    )
+                )
+                self._ensure_auto_morph_allowed(
+                    auto_morph=auto_morph,
+                    missing_permissions=morph_perms,
+                    reason_kind="undeclared" if any(p not in declared_set for p in desired) else "revoke_morph",
+                    declared=live["declared"],
+                )
                 spec = self._load_or_infer_manifest_spec(live["declared"])
                 spec.permissions = desired
                 if need_clean_reinstall:
@@ -669,6 +817,9 @@ class _PermMixin:
         import catdroid.sdk.session as _session_mod
 
         t0 = time.monotonic()
+        reconcile_default = getattr(self, "_ensure_reconciled_default", None)
+        if callable(reconcile_default):
+            reconcile_default()
         target_perms = _session_mod.resolve_permissions(perms, presets)
         if not target_perms:
             raise ValueError("Specify at least one permission or preset to request")
@@ -676,12 +827,11 @@ class _PermMixin:
         morphed = False
         added_to_manifest: list[str] = []
         if not self.adb.is_package_installed(self.pkg):
-            if not auto_morph:
-                raise _session_mod.ProtocolError(
-                    "ERR_PROBE_NOT_INSTALLED",
-                    f"Probe package {self.pkg} is not installed (enable auto_morph to spawn)",
-                    {"package_name": self.pkg},
-                )
+            self._ensure_auto_morph_allowed(
+                auto_morph=auto_morph,
+                missing_permissions=list(target_perms),
+                reason_kind="not_installed",
+            )
             spec = self._load_or_infer_manifest_spec([])
             spec.permissions = _session_mod.resolve_permissions([*spec.permissions, *target_perms])
             self.spawn(
@@ -699,12 +849,12 @@ class _PermMixin:
             declared_set = set(live["declared"])
             missing = [p for p in target_perms if p not in declared_set]
             if missing:
-                if not auto_morph:
-                    raise _session_mod.ProtocolError(
-                        "ERR_PERMISSION_NOT_DECLARED",
-                        f"Permissions not declared in {self.pkg} Manifest: {', '.join(missing)}",
-                        {"missing_permissions": missing, "package_name": self.pkg},
-                    )
+                self._ensure_auto_morph_allowed(
+                    auto_morph=auto_morph,
+                    missing_permissions=missing,
+                    reason_kind="undeclared",
+                    declared=live["declared"],
+                )
                 spec = self._load_or_infer_manifest_spec(live["declared"])
                 spec.permissions = _session_mod.resolve_permissions([*spec.permissions, *missing])
                 self.spawn(

@@ -143,15 +143,20 @@ def catdroid_device(
 @mcp_server.tool(
     name="catdroid_spawn",
     description=(
-        "action='spawn' synthesizes a morphed probe APK in pure Python (binary AXML manifest + "
-        "APK Signature v2), installs it (with optional UI auto-confirm and runtime grants), and "
-        "verifies wakeup ping. queries_packages/queries_actions/queries_authorities only expand "
-        "Android 11+ <queries> package visibility and NEVER grant access permissions. "
-        "action='despawn' uninstalls the probe and cleans up forwards/local state. "
-        "For action='spawn' the probe package defaults to dev.catdroid.agent.<alias> (derived from "
-        "alias; the 'default' alias keeps dev.catdroid.agent) unless pkg is given. "
-        "unlock_pin_file (a file path, or '-' for stdin) unlocks a PIN-locked screen before "
-        "spawn; the PIN is never logged."
+        "Manage CatDroid probes with Reuse-First matching and device-level auth cooldown. "
+        "action='spawn' defaults to target_sdk=29 (full package visibility on Android 10-17 without "
+        "<queries>; pass target_sdk=35/37 explicitly when testing high-SDK limits). Before building "
+        "or calling adb install, spawn reconciles live installed probes and reuses any compatible "
+        "probe (returning reused=true, reused_reason) unless force_reinstall=true or fresh_key=true. "
+        "Pre-built reusable options: perm_presets=['permbox'] (common AOSP normal/dangerous/special "
+        "perms) or perm_presets=['normal-all'] / include_device_normal_perms=true (generic scan of "
+        "protectionLevel=normal permissions on this device). build_only=true writes the signed APK "
+        "to output_path without calling adb install. If ERR_INSTALL_REQUIRES_AUTH trips the device "
+        "cooldown (CATDROID_INSTALL_AUTH_COOLDOWN_S, default 600s), new installs fail fast with "
+        "ERR_INSTALL_AUTH_COOLDOWN listing available probes. action='reconcile' syncs state.json "
+        "with live installed probes and clears cooldown after manual install. action='despawn' "
+        "removes the alias (skipping uninstall if shared by another alias). "
+        "unlock_pin_file unlocks a PIN-locked screen before install; the PIN is never logged."
     ),
 )
 @_guard
@@ -161,7 +166,7 @@ def catdroid_spawn(
     alias: str = "default",
     pkg: str | None = None,
     unlock_pin_file: str | None = None,
-    target_sdk: int = 35,
+    target_sdk: int = 29,
     min_sdk: int = 29,
     permissions: list[str] | None = None,
     perm_presets: list[str] | None = None,
@@ -185,13 +190,24 @@ def catdroid_spawn(
     reinstall_on_conflict: bool | None = None,
     bypass_low_target_sdk: bool | None = None,
     install_timeout: float = 35.0,
+    force_reinstall: bool = False,
+    include_device_normal_perms: bool = False,
+    build_only: bool = False,
+    output_path: str | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
+    from catdroid.spawn import split_dynamic_presets
 
     op = (action or "").strip().lower()
     if op == "spawn":
         resolved_pkg = pkg if pkg else _srv_mod.derive_package_for_alias(alias)
-        resolved_perms = _srv_mod.resolve_permissions(permissions, perm_presets)
+        static_presets, dynamic_presets = split_dynamic_presets(perm_presets)
+        want_device_normal = bool(include_device_normal_perms or "normal-all" in dynamic_presets)
+        session = _srv_mod.CatDroidSession(serial=serial, pkg=resolved_pkg)
+        extra_perms = list(permissions or [])
+        if want_device_normal:
+            extra_perms = [*session.adb.list_normal_permissions(), *extra_perms]
+        resolved_perms = _srv_mod.resolve_permissions(extra_perms, static_presets)
         spec = _srv_mod.ManifestSpec(
             package_name=resolved_pkg,
             min_sdk=min_sdk,
@@ -218,7 +234,6 @@ def catdroid_spawn(
             sink_read_permission=sink_read_permission,
             sink_write_permission=sink_write_permission,
         )
-        session = _srv_mod.CatDroidSession(serial=serial, pkg=spec.package_name)
         spawn_kwargs: dict[str, Any] = {
             "alias": alias,
             "fresh_key": fresh_key,
@@ -230,7 +245,19 @@ def catdroid_spawn(
         }
         if unlock_pin_file is not None:
             spawn_kwargs["unlock_pin_file"] = unlock_pin_file
+        if force_reinstall:
+            spawn_kwargs["force_reinstall"] = True
+        if pkg is not None:
+            spawn_kwargs["package_pinned"] = True
+        if build_only:
+            spawn_kwargs["build_only"] = True
+        if output_path is not None:
+            spawn_kwargs["output_path"] = output_path
         return session.spawn(spec, **spawn_kwargs)
+
+    if op == "reconcile":
+        session = _srv_mod.CatDroidSession(serial=serial)
+        return session.reconcile_probes()
 
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.
@@ -238,7 +265,7 @@ def catdroid_spawn(
         session = _srv_mod.CatDroidSession(serial=serial, pkg=explicit_pkg, alias=alias)
         return session.despawn(alias=alias, pkg=explicit_pkg)
 
-    raise ValueError("catdroid_spawn action must be 'spawn' or 'despawn'")
+    raise ValueError("catdroid_spawn action must be 'spawn', 'reconcile', or 'despawn'")
 
 
 # ---------------------------------------------------------------------------
@@ -249,12 +276,15 @@ def catdroid_spawn(
 @mcp_server.tool(
     name="catdroid_perm",
     description=(
-        "Dynamically inspect, combine, grant, revoke, and request permissions on the probe. "
-        "action='presets' lists built-in composable presets; 'status' shows live declared/granted/"
-        "denied/AppOps state; 'grant' grants permissions/presets (hot pm grant/appops, auto-morphing "
-        "Manifest when undeclared if auto_morph=true); 'revoke' revokes runtime/AppOps or strips "
-        "install-time permissions via Manifest morph; 'set' converges onto an exact combination; "
-        "'request' triggers real Activity.requestPermissions() via TrampolineActivity."
+        "Dynamically inspect, combine, grant, revoke, and request permissions on the probe "
+        "(hot pm grant/revoke/appops first). action='presets' lists built-in composable presets "
+        "(including 'permbox'); 'scan_normal' generically scans the device for all "
+        "protectionLevel=normal permissions; 'status' shows live declared/granted/denied/AppOps "
+        "state; 'grant' grants permissions/presets (auto-morphing Manifest only when allowed); "
+        "'revoke' revokes runtime/AppOps or strips install-time permissions; 'set' converges onto "
+        "an exact combination; 'request' triggers real Activity.requestPermissions(). "
+        "Silent auto-morph reinstalls are blocked during ERR_INSTALL_REQUIRES_AUTH cooldown "
+        "or when CATDROID_NO_AUTO_MORPH=1, returning available probes to reuse instead."
     ),
 )
 @_guard
@@ -281,6 +311,8 @@ def catdroid_perm(
         return _srv_mod.CatDroidSession.perm_presets()
 
     session = _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s)
+    if op == "scan_normal":
+        return session.list_normal_permissions()
     if op == "status":
         return session.perm_status()
     if op == "grant":
@@ -305,6 +337,7 @@ def catdroid_perm(
             perms=permissions,
             presets=presets,
             grant=grant,
+            auto_morph=auto_morph,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
@@ -320,7 +353,7 @@ def catdroid_perm(
             observe_pkg=observe_pkg,
         )
     raise ValueError(
-        "catdroid_perm action must be 'presets', 'status', 'grant', 'revoke', 'set', or 'request'"
+        "catdroid_perm action must be 'presets', 'scan_normal', 'status', 'grant', 'revoke', 'set', or 'request'"
     )
 
 

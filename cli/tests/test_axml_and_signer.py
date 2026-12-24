@@ -54,6 +54,7 @@ def test_default_zero_perm_probe_apk() -> None:
     spec = ManifestSpec()
     apk_bytes, meta = build_probe_apk(spec)
     assert meta["package_name"] == "dev.catdroid.agent"
+    assert meta["target_sdk"] == 29
     # Budget: agent DEX (<=200 KB, see test_agent_dex_is_within_budget) plus manifest, resources
     # and signature.
     assert meta["size_bytes"] < 210_000
@@ -66,7 +67,7 @@ def test_default_zero_perm_probe_apk() -> None:
         badging = subprocess.check_output([aapt2, "dump", "badging", str(apk_path)], text=True)
         assert "package: name='dev.catdroid.agent'" in badging
         assert "minSdkVersion:'29'" in badging
-        assert "targetSdkVersion:'35'" in badging
+        assert "targetSdkVersion:'29'" in badging
         assert "uses-permission:" not in badging
 
         xmltree = subprocess.check_output(

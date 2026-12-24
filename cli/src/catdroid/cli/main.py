@@ -242,7 +242,11 @@ def spawn(
         None, "--pkg", help="Custom Android package name (default: dev.catdroid.agent.<alias>, derived from --alias)"
     ),
     min_sdk: int = typer.Option(29, "--min-sdk"),
-    target_sdk: int = typer.Option(35, "--target-sdk"),
+    target_sdk: int = typer.Option(
+        29,
+        "--target-sdk",
+        help="Target SDK version (default 29 for full package visibility without <queries>; pass 35/37 to test high-SDK restrictions)",
+    ),
     version_code: int = typer.Option(1, "--version-code"),
     version_name: str = typer.Option("0.1.0", "--version-name"),
     label: str = typer.Option("CatDroid", "--label"),
@@ -273,6 +277,26 @@ def spawn(
     sink_read_perm: str | None = typer.Option(None, "--sink-read-perm", help="ProbeProvider android:readPermission"),
     sink_write_perm: str | None = typer.Option(None, "--sink-write-perm", help="ProbeProvider android:writePermission"),
     fresh_key: bool = typer.Option(False, "--fresh-key", help="Sign with an ephemeral fresh RSA keypair"),
+    force_reinstall: bool = typer.Option(
+        False,
+        "--force-reinstall",
+        help="Bypass Reuse-First matching and force rebuild + adb install",
+    ),
+    device_normal_perms: bool = typer.Option(
+        False,
+        "--device-normal-perms",
+        help="Scan the device generically and declare all protectionLevel=normal permissions",
+    ),
+    build_only: bool = typer.Option(
+        False,
+        "--build-only",
+        help="Build and sign the probe APK to disk without running adb install",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        help="Output APK file path when using --build-only",
+    ),
     install_timeout: float = typer.Option(
         35.0,
         "--install-timeout",
@@ -288,11 +312,24 @@ def spawn(
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Synthesize a custom-manifest CatDroid probe APK in pure Python, sign v2, install, and verify ping."""
+    from catdroid.spawn import split_dynamic_presets
+
     opts = _ctx_opts(ctx, serial=serial, json_out=json_out, user=user)
     resolved_pkg = pkg if pkg else derive_package_for_alias(alias)
 
     def _run() -> dict[str, Any]:
-        resolved_perms = resolve_permissions(perm, perm_preset)
+        static_presets, dynamic_presets = split_dynamic_presets(perm_preset)
+        want_device_normal = bool(device_normal_perms or "normal-all" in dynamic_presets)
+        session_kwargs: dict[str, Any] = {
+            "serial": opts["serial"], "pkg": resolved_pkg, "timeout_s": opts["timeout"]
+        }
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
+        extra_perms = list(perm)
+        if want_device_normal:
+            extra_perms = [*session.adb.list_normal_permissions(), *extra_perms]
+        resolved_perms = resolve_permissions(extra_perms, static_presets)
         spec = ManifestSpec(
             package_name=resolved_pkg,
             version_code=version_code,
@@ -317,12 +354,6 @@ def spawn(
             sink_read_permission=sink_read_perm,
             sink_write_permission=sink_write_perm,
         )
-        session_kwargs: dict[str, Any] = {
-            "serial": opts["serial"], "pkg": spec.package_name, "timeout_s": opts["timeout"]
-        }
-        if opts.get("user") is not None:
-            session_kwargs["user_id"] = opts["user"]
-        session = CatDroidSession(**session_kwargs)
         spawn_kwargs: dict[str, Any] = {
             "alias": alias,
             "fresh_key": fresh_key,
@@ -334,6 +365,14 @@ def spawn(
         }
         if unlock_pin_file is not None:
             spawn_kwargs["unlock_pin_file"] = unlock_pin_file
+        if force_reinstall:
+            spawn_kwargs["force_reinstall"] = True
+        if pkg is not None:
+            spawn_kwargs["package_pinned"] = True
+        if build_only:
+            spawn_kwargs["build_only"] = True
+        if out is not None:
+            spawn_kwargs["output_path"] = out
         return session.spawn(spec, **spawn_kwargs)
 
     _run_with_errors(_run, as_json=opts["json"], title=f"Spawned {resolved_pkg} (alias={alias})")

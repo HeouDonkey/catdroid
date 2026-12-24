@@ -197,6 +197,23 @@ class AdbClient:
     def detect_installed_probes(self) -> list[dict[str, Any]]:
         return self.inventory.detect_installed_probes()
 
+    def inspect_installed_probe(self, pkg: str) -> dict[str, Any]:
+        return self.inventory.inspect_installed_probe(pkg)
+
+    def reconcile_probes(
+        self,
+        *,
+        persist: bool = True,
+        state_path: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.inventory.reconcile_probes(persist=persist, state_path=state_path)
+
+    def list_device_permissions(self, *, normal_only: bool = False) -> list[dict[str, Any]]:
+        return self.inventory.list_device_permissions(normal_only=normal_only)
+
+    def list_normal_permissions(self) -> list[str]:
+        return self.inventory.list_normal_permissions()
+
     def pull_package_manifest_axml(self, pkg: str) -> bytes | None:
         return self.inventory.pull_package_manifest_axml(pkg)
 

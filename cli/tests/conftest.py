@@ -123,6 +123,22 @@ class FakeAdbTransport:
         return f"Packages:\n  Package [{pkg}] (abc):\n"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_catdroid_install_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Any:
+    """Isolate device-level ERR_INSTALL_REQUIRES_AUTH cooldown state per test."""
+    from catdroid.adb import install_guard
+
+    guard_dir = tmp_path_factory.mktemp("catdroid_guard")
+    monkeypatch.setenv("CATDROID_INSTALL_GUARD_FILE", str(guard_dir / "install_auth_cooldown.json"))
+    monkeypatch.delenv("CATDROID_INSTALL_AUTH_COOLDOWN_S", raising=False)
+    monkeypatch.delenv("CATDROID_NO_AUTO_MORPH", raising=False)
+    install_guard.clear_all_cooldowns()
+    yield
+    install_guard.clear_all_cooldowns()
+
+
 @pytest.fixture
 def fake_transport() -> FakeAdbTransport:
     """Provide a fresh :class:`FakeAdbTransport` double."""

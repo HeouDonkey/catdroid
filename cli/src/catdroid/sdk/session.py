@@ -14,6 +14,7 @@ from catdroid.adb import (
     ObservationSession,
     auto_confirm_ui,
     find_ui_nodes,
+    install_guard,
     merge_manifest_surface,
     merge_sandbox_visibility,
     parse_dumpsys_package,
@@ -29,12 +30,16 @@ from catdroid.adb import (
 from catdroid.dex import compile_java, load_precompiled_dex
 from catdroid.protocol import AgentClient, ProtocolError
 from catdroid.spawn import (
+    DYNAMIC_PERMISSION_PRESETS,
     SPECIAL_PERMISSION_APPOPS,
     ManifestSpec,
     appop_for_permission,
     build_probe_apk,
+    derive_package_for_alias,
+    evaluate_probe_reuse,
     list_permission_presets,
     resolve_permissions,
+    split_dynamic_presets,
 )
 from catdroid.sdk._base import _SessionBase
 from catdroid.sdk._campaign import _CampaignMixin
@@ -50,6 +55,7 @@ __all__ = [
     "AdbClient",
     "AgentClient",
     "CatDroidSession",
+    "DYNAMIC_PERMISSION_PRESETS",
     "ManifestSpec",
     "ObservationSession",
     "ProtocolError",
@@ -58,7 +64,10 @@ __all__ = [
     "auto_confirm_ui",
     "build_probe_apk",
     "compile_java",
+    "derive_package_for_alias",
+    "evaluate_probe_reuse",
     "find_ui_nodes",
+    "install_guard",
     "list_permission_presets",
     "load_precompiled_dex",
     "merge_manifest_surface",
@@ -66,6 +75,7 @@ __all__ = [
     "parse_dumpsys_package",
     "parse_ui_nodes",
     "resolve_permissions",
+    "split_dynamic_presets",
     "state",
     "try_auto_confirm_once",
     "ui_dump",

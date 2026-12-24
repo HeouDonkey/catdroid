@@ -62,6 +62,37 @@ _CORE_PRESETS: dict[str, tuple[str, ...]] = {
         "android.permission.MANAGE_EXTERNAL_STORAGE",
         "android.permission.REQUEST_INSTALL_PACKAGES",
     ),
+    "normal-aosp": (
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+        "android.permission.CHANGE_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_ADMIN",
+        "android.permission.NFC",
+        "android.permission.VIBRATE",
+        "android.permission.WAKE_LOCK",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "android.permission.EXPAND_STATUS_BAR",
+        "android.permission.REORDER_TASKS",
+        "android.permission.GET_PACKAGE_SIZE",
+        "android.permission.KILL_BACKGROUND_PROCESSES",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.READ_SYNC_SETTINGS",
+        "android.permission.WRITE_SYNC_SETTINGS",
+        "android.permission.READ_SYNC_STATS",
+        "android.permission.ACCESS_NOTIFICATION_POLICY",
+        "android.permission.SET_WALLPAPER",
+        "android.permission.SET_WALLPAPER_HINTS",
+        "android.permission.TRANSMIT_IR",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.QUERY_ALL_PACKAGES",
+    ),
 }
 
 _DANGEROUS_PRESET_GROUPS = (
@@ -87,16 +118,43 @@ def _dedupe_ordered(items: Iterable[str]) -> list[str]:
     return out
 
 
+_DANGEROUS_ALL: tuple[str, ...] = tuple(
+    _dedupe_ordered(
+        perm
+        for group in _DANGEROUS_PRESET_GROUPS
+        for perm in _CORE_PRESETS[group]
+    )
+)
+
 PERMISSION_PRESETS: dict[str, tuple[str, ...]] = {
     **_CORE_PRESETS,
-    "dangerous-all": tuple(
+    "dangerous-all": _DANGEROUS_ALL,
+    "permbox": tuple(
         _dedupe_ordered(
-            perm
-            for group in _DANGEROUS_PRESET_GROUPS
-            for perm in _CORE_PRESETS[group]
+            [
+                *_CORE_PRESETS["normal-aosp"],
+                *_DANGEROUS_ALL,
+                *_CORE_PRESETS["special"],
+            ]
         )
     ),
 }
+
+DYNAMIC_PERMISSION_PRESETS: frozenset[str] = frozenset({"normal-all"})
+
+
+def split_dynamic_presets(presets: Iterable[str] | None) -> tuple[list[str], list[str]]:
+    """Split preset tokens into ``(static_presets, dynamic_presets)``."""
+    static: list[str] = []
+    dynamic: list[str] = []
+    for token in expand_permission_tokens(presets):
+        key = token.lower()
+        if key in DYNAMIC_PERMISSION_PRESETS:
+            if key not in dynamic:
+                dynamic.append(key)
+        else:
+            static.append(token)
+    return static, dynamic
 
 SPECIAL_PERMISSION_APPOPS: dict[str, str] = {
     "android.permission.SYSTEM_ALERT_WINDOW": "SYSTEM_ALERT_WINDOW",

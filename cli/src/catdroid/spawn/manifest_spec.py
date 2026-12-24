@@ -86,7 +86,7 @@ class ManifestSpec(BaseModel):
     version_code: int = 1
     version_name: str = "0.1.0"
     min_sdk: int = 29
-    target_sdk: int = 35
+    target_sdk: int = 29
     label: str = "CatDroid"
     debuggable: bool = False
     shared_user_id: str | None = None

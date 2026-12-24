@@ -14,16 +14,20 @@ from catdroid.spawn.manifest_spec import (
     parse_meta_data_spec,
 )
 from catdroid.spawn.permissions import (
+    DYNAMIC_PERMISSION_PRESETS,
     PERMISSION_PRESETS,
     SPECIAL_PERMISSION_APPOPS,
     appop_for_permission,
     list_permission_presets,
     normalize_permission_name,
     resolve_permissions,
+    split_dynamic_presets,
 )
+from catdroid.spawn.reuse import evaluate_probe_reuse, probe_install_signature
 
 __all__ = [
     "CustomPermissionSpec",
+    "DYNAMIC_PERMISSION_PRESETS",
     "DataSpec",
     "IntentFilterSpec",
     "ManifestSpec",
@@ -34,6 +38,7 @@ __all__ = [
     "appop_for_permission",
     "build_probe_apk",
     "derive_package_for_alias",
+    "evaluate_probe_reuse",
     "list_permission_presets",
     "normalize_permission_name",
     "parse_axml",
@@ -42,5 +47,7 @@ __all__ = [
     "parse_intent_filter_spec",
     "parse_manifest_axml",
     "parse_meta_data_spec",
+    "probe_install_signature",
     "resolve_permissions",
+    "split_dynamic_presets",
 ]

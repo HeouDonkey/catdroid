@@ -126,6 +126,7 @@ def perm_set(
     perms: list[str] | None = typer.Argument(None, help="Exact permission set (combine with --preset; use --preset zero for none)"),
     preset: list[str] = typer.Option([], "--preset", help="Composable preset(s) defining target permission set"),
     grant: bool = typer.Option(True, "--grant/--no-grant", help="Grant all permissions in the target set"),
+    auto_morph: bool = typer.Option(True, "--auto-morph/--no-auto-morph", help="Allow auto-morphing Manifest when target set differs"),
     auto_confirm: bool = typer.Option(True, "--auto-confirm/--no-auto-confirm", help="Auto-tap safe OEM/Play Protect install dialogs when morphing"),
     install_timeout: float = typer.Option(35.0, "--install-timeout", help="Install timeout when morphing"),
     serial: str | None = typer.Option(None, "-s", "--serial"),
@@ -146,11 +147,34 @@ def perm_set(
             perms=list(perms) if perms is not None else ([] if preset else None),
             presets=list(preset),
             grant=grant,
+            auto_morph=auto_morph,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
 
     _run_with_errors(_run, as_json=opts["json"], title="Permission Set")
+
+
+@perm_app.command("scan-normal")
+def perm_scan_normal(
+    ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Scan the device generically for all protectionLevel=normal permissions."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+    _run_with_errors(
+        lambda: _session_from(opts).list_normal_permissions(),
+        as_json=opts["json"],
+        title="Device Normal Permissions",
+    )
 
 
 @perm_app.command("request")

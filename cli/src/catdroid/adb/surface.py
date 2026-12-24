@@ -195,12 +195,22 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
                 continue
 
             if in_requested_perms:
-                if stripped and not stripped.endswith(":"):
+                if (
+                    not stripped
+                    or stripped.endswith(":")
+                    or stripped.startswith("User ")
+                    or any(ch in stripped for ch in (" ", "=", "[", "\t"))
+                ):
+                    in_requested_perms = False
+                else:
                     _append_unique(result["requested_permissions"], stripped)
-                continue
+                    continue
 
             if in_install_perms:
-                continue
+                if stripped.startswith(("firstInstallTime=", "lastUpdateTime=", "versionCode=", "versionName=", "codePath=", "sharedUser=", "flags=[")):
+                    in_install_perms = False
+                else:
+                    continue
 
             if stripped.startswith("versionCode="):
                 for key in ("versionCode", "minSdk", "targetSdk"):
@@ -214,6 +224,10 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
                 result["metadata"]["code_path"] = stripped.removeprefix("codePath=").strip()
             elif stripped.startswith("sharedUser="):
                 result["metadata"]["shared_user"] = stripped.removeprefix("sharedUser=").strip()
+            elif stripped.startswith("firstInstallTime="):
+                result["metadata"]["first_install_time"] = stripped.removeprefix("firstInstallTime=").strip()
+            elif stripped.startswith("lastUpdateTime="):
+                result["metadata"]["last_update_time"] = stripped.removeprefix("lastUpdateTime=").strip()
             elif stripped.startswith("flags=["):
                 flags_str = stripped.removeprefix("flags=[").rstrip("]").strip()
                 flags = flags_str.split()

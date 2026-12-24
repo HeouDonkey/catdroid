@@ -49,8 +49,8 @@ All tools return CatDroid's canonical envelope (`ok`, `outcome`, `duration_ms`, 
 | --- | --- | --- |
 | `catdroid_devices` | — | List online devices (honors `CATDROID_SERIAL`; pass `serial` or `all_devices=True` to expand) and attached probes |
 | `catdroid_device` | `install_apk`, `uninstall_apk`, `lock_state`, `unlock` | Manage local APK install/removal and inspect/unlock screen state (`unlock_pin_file`) |
-| `catdroid_spawn` | `spawn`, `despawn` | Pure-Python binary AXML synthesis, APK v2 signing, install/wakeup (`spawn`), and full teardown (`despawn`) |
-| `catdroid_perm` | `presets`, `status`, `grant`, `revoke`, `set`, `request` | Inspect presets and toggle or request runtime/AppOps permissions on a probe persona |
+| `catdroid_spawn` | `spawn`, `reconcile`, `despawn` | Reuse-First probe lifecycle: defaults to `target_sdk=29` (full visibility without `<queries>`), reuses compatible live probes (`reused: true`), supports `permbox` / `normal-all` / `build_only` / `force_reinstall`, reconciles state after manual install, and honors `ERR_INSTALL_AUTH_COOLDOWN` |
+| `catdroid_perm` | `presets`, `scan_normal`, `status`, `grant`, `revoke`, `set`, `request` | Inspect presets (incl. `permbox`), scan device `protectionLevel=normal` perms, and toggle or request runtime/AppOps permissions (hot-first; auto-morph blocked during cooldown or `CATDROID_NO_AUTO_MORPH=1`) |
 | `catdroid_recon` | `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs_stat`, `fs_read`, `surface`, `spike_hidden_api` | Sandbox identity, visibility checks, sandbox filesystem probes, attack-surface mapping, and hidden-API checks |
 | `catdroid_ui` | `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot` | Host-side ADB UI inspection, permission/installer dialog confirmation, SAF picker driving, and screenshots |
 
@@ -89,7 +89,10 @@ Agents can read these lightweight MCP resources before calling device tools:
 ## 4. Best Practices for AI Agents
 
 1. **Pin a target device** when multiple phones are attached (`CATDROID_SERIAL` or explicit `serial`).
-2. **Use `ok` vs `outcome` accurately**: `"ok": true, "outcome": "denied"` means CatDroid worked and Android blocked access; `"ok": false` means tooling/arguments/unlock failed.
-3. **Batch repetitive probes**: pass multiple `{op, params}` items to `catdroid_campaign(action="batch")` so calls reuse one keep-alive TCP socket and cached `adb forward`.
-4. **Always pair every investigation with `catdroid_spawn(action="despawn")`** at teardown.
-5. **Follow the hunting loop** in [`skills/catdroid/SKILL.md`](../skills/catdroid/SKILL.md) for systematic reconnaissance, verification, and evidence collection.
+2. **Prefer Reuse-First & avoid unnecessary `catdroid_spawn` calls**: `catdroid_spawn` defaults to `target_sdk=29`, which grants full Android 10–17 package visibility without `<queries>` (eliminating most rebuilds). Pass `target_sdk=35`/`37` only when specifically testing high-SDK restrictions. Compatible installed probes are reused automatically (`reused: true`, `reused_reason`); pass `force_reinstall=true` only when a fresh APK install is actually required.
+3. **Reuse pre-built multi-permission probes**: install `perm_presets=["permbox"]` (common AOSP normal/dangerous/special perms) or `perm_presets=["normal-all"]` / `include_device_normal_perms=true` (generic scan of all `protectionLevel=normal` permissions on the connected device) once — optionally with `build_only=true, output_path="..."` for manual install — and toggle dangerous/AppOps permissions with `catdroid_perm` hot `pm grant`/`pm revoke`/`appops`.
+4. **Respect the install-auth circuit breaker**: when `ERR_INSTALL_REQUIRES_AUTH` fires on a device, CatDroid enters a per-serial cooldown (default `600s`, configurable via `CATDROID_INSTALL_AUTH_COOLDOWN_S`, `0` disables). Subsequent installs fast-fail with `ERR_INSTALL_AUTH_COOLDOWN` listing installed probes to reuse, and `catdroid_perm` blocks silent auto-morph reinstalls (also controllable independently via `CATDROID_NO_AUTO_MORPH=1`). After completing a manual install on the phone, call `catdroid_spawn(action="reconcile")` to sync `state.json` and clear cooldown automatically.
+5. **Use `ok` vs `outcome` accurately**: `"ok": true, "outcome": "denied"` means CatDroid worked and Android blocked access; `"ok": false` means tooling/arguments/unlock/cooldown blocked the action.
+6. **Batch repetitive probes**: pass multiple `{op, params}` items to `catdroid_campaign(action="batch")` so calls reuse one keep-alive TCP socket and cached `adb forward`.
+7. **Always clean up intentionally**: `catdroid_spawn(action="despawn")` drops shared aliases without uninstalling probes still referenced by another alias.
+8. **Follow the hunting loop** in [`skills/catdroid/SKILL.md`](../skills/catdroid/SKILL.md) for systematic reconnaissance, verification, and evidence collection.
