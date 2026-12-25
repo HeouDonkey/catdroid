@@ -174,21 +174,113 @@ def _empty_store() -> dict[str, Any]:
     return {"version": LEASE_STORE_VERSION, "leases": {}}
 
 
+_VALID_LEASE_STATUSES = frozenset({"active", "released", "expired"})
+_LEASE_LIST_FIELDS = (
+    "requested_permissions",
+    "acquired_permissions",
+    "acquired_appops",
+    "preexisting_permissions",
+    "preexisting_appops",
+)
+
+
+def _coerce_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    parsed = _coerce_finite_float(val)
+    return default if parsed is None else parsed
+
+
+def _coerce_optional_user_id(val: Any) -> tuple[bool, int | None]:
+    if val is None:
+        return True, None
+    if isinstance(val, bool) or not isinstance(val, int):
+        return False, None
+    return True, int(val)
+
+
+def _sanitize_lease_record(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize a persisted lease record, returning None if malformed."""
+    if not isinstance(raw, dict):
+        return None
+    lease_id = raw.get("lease_id")
+    serial = raw.get("serial")
+    package_name = raw.get("package_name")
+    if (
+        not isinstance(lease_id, str)
+        or not lease_id.strip()
+        or not isinstance(serial, str)
+        or not serial.strip()
+        or not isinstance(package_name, str)
+        or not package_name.strip()
+    ):
+        return None
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in _VALID_LEASE_STATUSES:
+        return None
+    uid_ok, norm_uid = _coerce_optional_user_id(raw.get("user_id"))
+    if not uid_ok:
+        return None
+    expires_at = _coerce_finite_float(raw.get("expires_at"))
+    if expires_at is None:
+        return None
+    raw_created = raw.get("created_at")
+    if raw_created is None:
+        created_at = 0.0
+    else:
+        parsed_created = _coerce_finite_float(raw_created)
+        if parsed_created is None:
+            return None
+        created_at = parsed_created
+    raw_ttl = raw.get("ttl_s")
+    ttl_s: float | None = None
+    if raw_ttl is not None:
+        ttl_s = _coerce_finite_float(raw_ttl)
+        if ttl_s is None:
+            return None
+    clean = dict(raw)
+    for list_field in _LEASE_LIST_FIELDS:
+        if list_field in clean and clean[list_field] is not None:
+            if not isinstance(clean[list_field], list):
+                return None
+    clean["lease_id"] = lease_id
+    clean["serial"] = serial
+    clean["package_name"] = package_name
+    clean["user_id"] = norm_uid
+    clean["status"] = status
+    clean["expires_at"] = expires_at
+    clean["created_at"] = created_at
+    if ttl_s is not None:
+        clean["ttl_s"] = ttl_s
+    return clean
+
+
 def load_store(path: Path | None = None) -> dict[str, Any]:
-    """Load the lease store JSON, returning an empty store if missing or corrupted."""
+    """Load the lease store JSON, skipping malformed lease records instead of crashing."""
     target = path if path is not None else lease_file_path()
     if not target.is_file():
         return _empty_store()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("leases"), dict):
-            clean_leases = {
-                str(k): dict(v)
-                for k, v in raw["leases"].items()
-                if isinstance(v, dict) and v.get("lease_id")
-            }
+            clean_leases: dict[str, dict[str, Any]] = {}
+            for k, v in raw["leases"].items():
+                sanitized = _sanitize_lease_record(v)
+                if sanitized is not None:
+                    clean_leases[str(k)] = sanitized
+            raw_ver = raw.get("version")
+            version = (
+                int(raw_ver)
+                if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver > 0
+                else LEASE_STORE_VERSION
+            )
             return {
-                "version": int(raw.get("version") or LEASE_STORE_VERSION),
+                "version": version,
                 "leases": clean_leases,
             }
     except (OSError, json.JSONDecodeError, ValueError, TypeError):
@@ -237,9 +329,12 @@ def matches_scope(
     package_name: str,
 ) -> bool:
     """Return True when ``lease`` belongs to ``(serial, user_id, package_name)``."""
+    uid_ok, lease_uid = _coerce_optional_user_id(lease.get("user_id"))
+    if not uid_ok:
+        return False
     return (
         lease.get("serial") == serial
-        and normalize_user_id(lease.get("user_id")) == normalize_user_id(user_id)
+        and lease_uid == normalize_user_id(user_id)
         and lease.get("package_name") == package_name
     )
 
@@ -259,7 +354,7 @@ def all_leases_for_scope(
         if isinstance(lease, dict)
         and matches_scope(lease, serial=serial, user_id=user_id, package_name=package_name)
     ]
-    scoped.sort(key=lambda item: (float(item.get("created_at") or 0.0), str(item.get("lease_id") or "")))
+    scoped.sort(key=lambda item: (_safe_float(item.get("created_at"), 0.0), str(item.get("lease_id") or "")))
     return scoped
 
 
@@ -323,7 +418,7 @@ def mark_expired_in_scope(
     for lease in active_leases_for_scope(
         store, serial=serial, user_id=user_id, package_name=package_name
     ):
-        expires_at = float(lease.get("expires_at") or 0.0)
+        expires_at = _safe_float(lease.get("expires_at"), 0.0)
         if expires_at <= now:
             lease["status"] = "expired"
             expired.append(lease)
@@ -343,7 +438,7 @@ def clear_active_in_scope(
     for lease in active_leases_for_scope(
         store, serial=serial, user_id=user_id, package_name=package_name
     ):
-        expires_at = float(lease.get("expires_at") or 0.0)
+        expires_at = _safe_float(lease.get("expires_at"), 0.0)
         lease["status"] = "expired" if expires_at <= now else "released"
         cleared_ids.append(str(lease["lease_id"]))
     return cleared_ids
@@ -367,7 +462,12 @@ def prune_historical_leases(
         return
     inactive.sort(
         key=lambda item: (
-            float(item[1].get("expires_at") or item[1].get("created_at") or 0.0),
+            _safe_float(
+                item[1].get("expires_at")
+                if item[1].get("expires_at") is not None
+                else item[1].get("created_at"),
+                0.0,
+            ),
             item[0],
         )
     )
@@ -380,7 +480,7 @@ def annotate_lease(lease: dict[str, Any], *, now: float) -> dict[str, Any]:
     """Return a copy of ``lease`` annotated with ``remaining_s``."""
     out = dict(lease)
     if out.get("status") == "active":
-        expires_at = float(out.get("expires_at") or 0.0)
+        expires_at = _safe_float(out.get("expires_at"), 0.0)
         out["remaining_s"] = round(max(0.0, expires_at - now), 3)
     else:
         out["remaining_s"] = 0.0

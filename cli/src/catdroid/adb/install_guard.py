@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import tempfile
 import threading
@@ -36,6 +37,8 @@ def get_install_auth_cooldown_s() -> float:
         val = float(raw)
     except ValueError:
         return DEFAULT_INSTALL_AUTH_COOLDOWN_S
+    if not math.isfinite(val):
+        return DEFAULT_INSTALL_AUTH_COOLDOWN_S
     return max(0.0, val) if val > 0 else 0.0
 
 
@@ -48,6 +51,8 @@ def is_auto_morph_disabled_by_env() -> bool:
 def guard_file_path() -> Path:
     """Return the persisted cooldown state file path."""
     override = (os.environ.get("CATDROID_INSTALL_GUARD_FILE") or "").strip()
+    if not override:
+        override = (os.environ.get("CATDROID_INSTALL_AUTH_FILE") or "").strip()
     if override:
         return Path(override).expanduser()
     return state.state_file_path().with_name("install_auth_cooldown.json")

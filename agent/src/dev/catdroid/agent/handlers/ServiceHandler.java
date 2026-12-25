@@ -148,6 +148,7 @@ public final class ServiceHandler {
         data.put("component", component != null ? component : JSONObject.NULL);
 
         HandlerThread replyThread = null;
+        final AtomicReference<Message> replyRef = new AtomicReference<>();
         try {
             Messenger messenger = new Messenger(binder);
             Message message = Message.obtain();
@@ -162,14 +163,17 @@ public final class ServiceHandler {
             }
 
             final CountDownLatch replyLatch = new CountDownLatch(1);
-            final AtomicReference<Message> replyRef = new AtomicReference<>();
             if (expectReply) {
                 replyThread = new HandlerThread("catdroid-service-reply");
                 replyThread.start();
                 Handler replyHandler = new Handler(replyThread.getLooper()) {
                     @Override
                     public void handleMessage(Message reply) {
-                        replyRef.set(reply);
+                        // Copy before returning: Looper.loopOnce() recycles and zeroes `reply` immediately after dispatch.
+                        Message copy = Message.obtain(reply);
+                        if (!replyRef.compareAndSet(null, copy)) {
+                            copy.recycle();
+                        }
                         replyLatch.countDown();
                     }
                 };
@@ -182,23 +186,27 @@ public final class ServiceHandler {
             if (expectReply) {
                 boolean gotReply = replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS);
                 data.put("reply_received", gotReply);
-                Message reply = replyRef.get();
+                Message reply = replyRef.getAndSet(null);
                 if (reply != null) {
-                    JSONObject replyObj = new JSONObject();
-                    replyObj.put("what", reply.what);
-                    replyObj.put("arg1", reply.arg1);
-                    replyObj.put("arg2", reply.arg2);
-                    JSONObject replyData = new JSONObject();
                     try {
-                        Bundle bundle = reply.getData();
-                        if (bundle != null) {
-                            replyData = TypedValueCodec.serializeBundle(bundle);
+                        JSONObject replyObj = new JSONObject();
+                        replyObj.put("what", reply.what);
+                        replyObj.put("arg1", reply.arg1);
+                        replyObj.put("arg2", reply.arg2);
+                        JSONObject replyData = new JSONObject();
+                        try {
+                            Bundle bundle = reply.getData();
+                            if (bundle != null) {
+                                replyData = TypedValueCodec.serializeBundle(bundle);
+                            }
+                        } catch (Throwable t) {
+                            replyData.put("error", JsonUtil.errorObject(t));
                         }
-                    } catch (Throwable t) {
-                        replyData.put("error", JsonUtil.errorObject(t));
+                        replyObj.put("data", replyData);
+                        data.put("reply", replyObj);
+                    } finally {
+                        reply.recycle();
                     }
-                    replyObj.put("data", replyData);
-                    data.put("reply", replyObj);
                 }
             }
             return Outcome.allowed(data);
@@ -218,6 +226,10 @@ public final class ServiceHandler {
         } finally {
             if (replyThread != null) {
                 replyThread.quitSafely();
+            }
+            Message leftover = replyRef.getAndSet(null);
+            if (leftover != null) {
+                leftover.recycle();
             }
             if (oneShot != null) {
                 try {

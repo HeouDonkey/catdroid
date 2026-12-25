@@ -72,7 +72,8 @@ def test_state_store_roundtrip(tmp_path: Path) -> None:
         path=st_path,
     )
     assert state.resolve_package("SER1", alias="legacy", path=st_path) == "dev.catdroid.legacy"
-    assert state.resolve_package("SER1", path=st_path) == "dev.catdroid.agent"
+    # Single registered probe without "default" auto-selects that probe.
+    assert state.resolve_package("SER1", path=st_path) == "dev.catdroid.legacy"
     rec = state.get_probe_record("SER1", alias="legacy", path=st_path)
     assert rec is not None
     assert rec["manifest_spec"]["permissions"] == ["INTERNET"]
@@ -87,6 +88,8 @@ def test_state_store_roundtrip(tmp_path: Path) -> None:
     removed = state.remove_probe("SER1", alias="legacy", path=st_path)
     assert removed is not None
     assert state.list_probes("SER1", path=st_path) == []
+    # Zero registered probes falls back to default package name.
+    assert state.resolve_package("SER1", path=st_path) == "dev.catdroid.agent"
 
 
 def test_agent_client_wakeup_and_retry() -> None:

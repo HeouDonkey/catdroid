@@ -31,6 +31,8 @@ def parse_bounds(bounds: str) -> tuple[int, int, int, int] | None:
     x1, y1, x2, y2 = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
     if x2 <= x1 or y2 <= y1:
         return None
+    if x2 <= 0 or y2 <= 0:
+        return None
     return (x1, y1, x2, y2)
 
 
@@ -42,7 +44,12 @@ def _extract_xml(raw: str) -> str | None:
         idx = raw.find("<hierarchy")
     if idx < 0:
         return None
-    return raw[idx:].strip()
+    text = raw[idx:]
+    end_tag = "</hierarchy>"
+    end_idx = text.rfind(end_tag)
+    if end_idx >= 0:
+        text = text[: end_idx + len(end_tag)]
+    return text.strip()
 
 
 def _parse_tree(xml_text: str) -> tuple[ET.Element, dict[ET.Element, ET.Element]] | None:

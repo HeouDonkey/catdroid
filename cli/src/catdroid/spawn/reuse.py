@@ -15,6 +15,14 @@ from catdroid.spawn.manifest_spec import (
 from catdroid.spawn.permissions import normalize_permission_name
 
 DEFAULT_BASE_PKG = "dev.catdroid.agent"
+# OS-synthesized additive permissions that Android injects into dumpsys requested permissions
+# even when an authoritative targetSdk<=32/36 zero-perm ManifestSpec declares no permissions.
+_OS_IMPLICIT_ADDITIVE_PERMS: frozenset[str] = frozenset(
+    {
+        "android.permission.ACCESS_LOCAL_NETWORK",
+        "android.permission.POST_NOTIFICATIONS",
+    }
+)
 
 
 def _is_catdroid_namespace_pkg(pkg: str) -> bool:
@@ -216,6 +224,24 @@ def evaluate_probe_reuse(
                     and req_queries_auths <= set(cand_spec.queries_authorities)
                 ):
                     continue
+            else:
+                # Zero-<queries> request on targetSdk >= 30 tests Android 11+ visibility restriction;
+                # never reuse a probe that declares <queries> (or an unverified synced probe).
+                if cand_spec is None or synced_from_device:
+                    continue
+                if (
+                    cand_spec.queries_packages
+                    or cand_spec.queries_actions
+                    or cand_spec.queries_authorities
+                ):
+                    continue
+                raw_queries = cand.get("queries")
+                if isinstance(raw_queries, dict) and (
+                    raw_queries.get("packages")
+                    or raw_queries.get("actions")
+                    or raw_queries.get("authorities")
+                ):
+                    continue
 
         # 4. Declared permissions (strict zero-perm fidelity!)
         if synced_from_device or cand_spec is None:
@@ -231,6 +257,8 @@ def evaluate_probe_reuse(
         if not req_perms:
             if len(declared_perms) != 0:
                 continue
+            if cand_perms - _OS_IMPLICIT_ADDITIVE_PERMS:
+                continue
         else:
             if not (req_perms <= cand_perms):
                 continue
@@ -242,7 +270,10 @@ def evaluate_probe_reuse(
             cand_custom_perms |= _norm_custom_perm_set(cand_spec.custom_permissions)
         if cand.get("defined_permissions"):
             cand_custom_perms |= _norm_custom_perm_set(cand.get("defined_permissions"))
-        if req_custom_perms and not (req_custom_perms <= cand_custom_perms):
+        if req_custom_perms:
+            if not (req_custom_perms <= cand_custom_perms):
+                continue
+        elif cand_custom_perms:
             continue
 
         # 6. Meta-data (requires authoritative stored manifest_spec)
@@ -251,6 +282,12 @@ def evaluate_probe_reuse(
                 continue
             cand_meta = _norm_meta_data_set(cand_spec.meta_data)
             if not (req_meta <= cand_meta):
+                continue
+        else:
+            if cand_spec is not None and not synced_from_device:
+                if _norm_meta_data_set(cand_spec.meta_data):
+                    continue
+            elif cand.get("meta_data"):
                 continue
 
         # 7. Intent filters on ProbeActivity / ProbeReceiver / ProbeService
@@ -289,7 +326,16 @@ def evaluate_probe_reuse(
         if cand_debuggable is None and req.debuggable:
             continue
 
-        cand_shared_uid = cand_spec.shared_user_id if cand_spec is not None else cand.get("shared_user_id")
+        if cand_spec is not None and not synced_from_device:
+            cand_shared_uid = (
+                cand_spec.shared_user_id
+                if cand_spec.shared_user_id is not None
+                else cand.get("shared_user_id")
+            )
+        else:
+            cand_shared_uid = cand.get("shared_user_id")
+            if cand_shared_uid is None and cand_spec is not None:
+                cand_shared_uid = cand_spec.shared_user_id
         if cand_shared_uid != req.shared_user_id:
             continue
 
@@ -308,7 +354,11 @@ def evaluate_probe_reuse(
                 continue
 
         if req.label != "CatDroid":
-            cand_lbl = cand_spec.label if cand_spec is not None else cand.get("label")
+            cand_lbl = (
+                cand_spec.label
+                if (cand_spec is not None and not synced_from_device)
+                else cand.get("label")
+            )
             if cand_lbl != req.label:
                 continue
 

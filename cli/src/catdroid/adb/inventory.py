@@ -6,7 +6,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,12 +20,21 @@ from catdroid.adb.transport import AdbTransport, _resolve_adb, parse_adb_devices
 from catdroid.core.errors import AdbError
 from catdroid.spawn.reuse import probe_install_signature
 
-_PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}")
+_PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^}]*):([0-9a-fA-F]+)\}")
 _DUMPSYS_USER_RE = re.compile(r"^\s*User\s+(\d+):")
 _DUMPSYS_RUNTIME_PERM_RE = re.compile(
     r"^\s*([A-Za-z0-9_.$]+):\s*granted=(true|false)(?:,\s*flags=\[\s*([^\]]*)\])?"
 )
 _DEFAULT_PROBE_PKG = "dev.catdroid.agent"
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: OrderedDict[tuple[str, int | None, str, str], bytes] = OrderedDict()
+_MANIFEST_CACHE_MAX_ENTRIES = 32
+
+
+def clear_manifest_cache() -> None:
+    """Clear the bounded in-memory AndroidManifest.xml AXML cache."""
+    with _MANIFEST_CACHE_LOCK:
+        _MANIFEST_CACHE.clear()
 _RESTRICTIVE_PROTECTION_FLAGS = frozenset(
     {
         "signature",
@@ -159,7 +170,15 @@ def parse_dumpsys_runtime_permissions(
 
     for line in raw.splitlines():
         stripped = line.strip()
-        if line.startswith(("Queries:", "Dexopt state:", "Key Set Manager:", "Domain verification status:")):
+        if stripped == "Hidden system packages:" or line.startswith(
+            (
+                "Queries:",
+                "Dexopt state:",
+                "Key Set Manager:",
+                "Domain verification status:",
+                "Hidden system packages:",
+            )
+        ):
             if in_package_block:
                 break
             continue
@@ -491,8 +510,10 @@ class DeviceInventory:
                 live_blocked = live_by_pkg[blocked_pkg]
                 was_installed = cooldown.get("was_installed")
                 prev_sig = cooldown.get("previous_install_signature")
-                recovered = (was_installed is False) or (
-                    prev_sig is not None and live_blocked.get("install_signature") != prev_sig
+                recovered = (
+                    (was_installed is False)
+                    or (prev_sig is not None and live_blocked.get("install_signature") != prev_sig)
+                    or (was_installed is None and prev_sig is None)
                 )
                 if recovered:
                     install_guard.clear_cooldown(self.transport.serial)
@@ -608,6 +629,13 @@ class DeviceInventory:
             if not apk_path:
                 return None
 
+            cache_key = (self.transport.serial, self.transport.user_id, pkg, apk_path)
+            with _MANIFEST_CACHE_LOCK:
+                cached = _MANIFEST_CACHE.get(cache_key)
+                if cached is not None:
+                    _MANIFEST_CACHE.move_to_end(cache_key)
+                    return cached
+
             fd, tmp_name = tempfile.mkstemp(prefix="catdroid_", suffix=".apk")
             os.close(fd)
             temp_apk = Path(tmp_name)
@@ -615,7 +643,13 @@ class DeviceInventory:
             if pull.returncode != 0 or not temp_apk.is_file():
                 return None
             with zipfile.ZipFile(temp_apk) as apk:
-                return apk.read("AndroidManifest.xml")
+                manifest_bytes = apk.read("AndroidManifest.xml")
+            with _MANIFEST_CACHE_LOCK:
+                _MANIFEST_CACHE[cache_key] = manifest_bytes
+                _MANIFEST_CACHE.move_to_end(cache_key)
+                while len(_MANIFEST_CACHE) > _MANIFEST_CACHE_MAX_ENTRIES:
+                    _MANIFEST_CACHE.popitem(last=False)
+            return manifest_bytes
         except Exception:
             return None
         finally:

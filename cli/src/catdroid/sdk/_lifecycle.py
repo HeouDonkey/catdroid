@@ -381,9 +381,21 @@ class _LifecycleMixin:
             pkg=target_pkg,
             user_id=user_id,
         )
+        uninstalled = bool(uninstall_res.get("uninstalled"))
+        not_found = (not uninstalled) and (removed_state is None)
+        outcome = "not_found" if not_found else "allowed"
+        error = (
+            {
+                "code": "ERR_PACKAGE_NOT_FOUND",
+                "message": f"Package {target_pkg} is not installed on {self.serial} and was not tracked in local state",
+                "details": {"package_name": target_pkg, "alias": alias, "serial": self.serial},
+            }
+            if not_found
+            else None
+        )
         return {
             "ok": True,
-            "outcome": "allowed",
+            "outcome": outcome,
             "serial": self.serial,
             "package_name": target_pkg,
             "removed_forwards": removed_forwards,
@@ -392,11 +404,11 @@ class _LifecycleMixin:
             "data": {
                 "package_name": target_pkg,
                 "alias": alias,
-                "uninstalled": bool(uninstall_res.get("uninstalled")),
+                "uninstalled": uninstalled,
                 "skipped_shared_probe": False,
                 "removed_forwards": removed_forwards,
             },
-            "error": None,
+            "error": error,
         }
 
     def lock_state(self) -> dict[str, Any]:

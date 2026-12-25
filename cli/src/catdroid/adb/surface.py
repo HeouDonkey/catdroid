@@ -15,6 +15,7 @@ RESOLVER_SECTIONS = {
 }
 
 COMPONENT_LINE_RE = re.compile(r"^\s+[0-9a-fA-F]+\s+([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)(?:\s+filter\s+([0-9a-fA-F]+))?")
+_PACKAGE_HEADER_RE = re.compile(r"^\s*Package\s+\[([^\]]+)\]")
 
 
 def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
@@ -38,8 +39,8 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
     if not raw.strip() or f"Unable to find package: {target_pkg}" in raw:
         return result
 
-    # Quick check whether package section exists
-    if f"Package [{target_pkg}]" not in raw and "Resolver Table:" not in raw:
+    # Verify that an actual Package [<target_pkg>] header exists (avoid false positives from unrelated Resolver Tables).
+    if not re.search(rf"^\s*Package\s+\[{re.escape(target_pkg)}\]", raw, re.MULTILINE):
         return result
     result["exists_on_device"] = True
 
@@ -56,11 +57,22 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
     in_permissions = False
     in_authorities = False
     in_package_block = False
+    in_hidden_system_packages = False
     in_requested_perms = False
     in_install_perms = False
 
     for line in lines:
         stripped = line.strip()
+
+        if stripped == "Hidden system packages:":
+            current_resolver = None
+            in_permissions = False
+            in_authorities = False
+            in_package_block = False
+            in_hidden_system_packages = True
+            in_requested_perms = False
+            in_install_perms = False
+            continue
 
         # Detect top-level sections
         matched_section = False
@@ -97,11 +109,12 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
             in_install_perms = False
             continue
 
-        if line.startswith(f"  Package [{target_pkg}]") or line.startswith(f"Package [{target_pkg}]"):
+        m_pkg = _PACKAGE_HEADER_RE.match(line)
+        if m_pkg:
             current_resolver = None
             in_permissions = False
             in_authorities = False
-            in_package_block = True
+            in_package_block = (m_pkg.group(1) == target_pkg) and not in_hidden_system_packages
             in_requested_perms = False
             in_install_perms = False
             continue
@@ -189,7 +202,7 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
                 in_requested_perms = False
                 in_install_perms = True
                 continue
-            if stripped.startswith(("User 0:", "declared permissions:")):
+            if stripped.startswith(("User ", "declared permissions:")):
                 in_requested_perms = False
                 in_install_perms = False
                 continue
@@ -209,6 +222,9 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
             if in_install_perms:
                 if stripped.startswith(("firstInstallTime=", "lastUpdateTime=", "versionCode=", "versionName=", "codePath=", "sharedUser=", "flags=[")):
                     in_install_perms = False
+                elif stripped.startswith("User ") or stripped.endswith(":"):
+                    in_install_perms = False
+                    continue
                 else:
                     continue
 

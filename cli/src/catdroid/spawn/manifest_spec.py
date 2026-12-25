@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import re
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from catdroid.spawn.permissions import expand_permission_tokens, normalize_permission_name
 
 LAUNCH_MODES: tuple[str, ...] = ("standard", "singleTop", "singleTask", "singleInstance")
+_ASCII_PKG_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_VERSION_CODE = 0x7FFFFFFF
 LAUNCH_MODE_CODES: dict[str, int] = {
     "standard": 0,
     "singleTop": 1,
@@ -154,12 +156,38 @@ class ManifestSpec(BaseModel):
     @classmethod
     def _validate_package_name(cls, v: str) -> str:
         parts = v.split(".")
-        if len(parts) < 2 or any(not p or not (p[0].isalpha() or p[0] == "_") for p in parts):
+        if len(parts) < 2:
             raise ValueError(f"Invalid Android package name: {v!r}")
         for part in parts:
-            if not all(ch.isalnum() or ch == "_" for ch in part):
+            if not _ASCII_PKG_SEG_RE.match(part):
                 raise ValueError(f"Invalid Android package name segment: {part!r}")
+            if part in _JAVA_KEYWORDS:
+                raise ValueError(
+                    f"Invalid Android package name segment {part!r}: Java keyword is not allowed"
+                )
         return v
+
+    @field_validator("version_code")
+    @classmethod
+    def _validate_version_code(cls, v: int) -> int:
+        if isinstance(v, bool) or v < 0 or v > _MAX_VERSION_CODE:
+            raise ValueError(f"version_code must be between 0 and {_MAX_VERSION_CODE} (got {v!r})")
+        return v
+
+    @field_validator("min_sdk", "target_sdk")
+    @classmethod
+    def _validate_sdk_positive(cls, v: int) -> int:
+        if isinstance(v, bool) or v <= 0:
+            raise ValueError(f"SDK level must be a positive integer (got {v!r})")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_sdk_bounds(self) -> ManifestSpec:
+        if self.min_sdk > self.target_sdk:
+            raise ValueError(
+                f"min_sdk ({self.min_sdk}) must be <= target_sdk ({self.target_sdk})"
+            )
+        return self
 
     @property
     def bootstrap_authority(self) -> str:

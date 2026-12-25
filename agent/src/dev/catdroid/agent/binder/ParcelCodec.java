@@ -283,28 +283,36 @@ public final class ParcelCodec {
                     "parcelable:pending_intent requires a pi_* id or an object and a Context");
         }
         JSONObject spec = (JSONObject) raw;
-        String kind = spec.optString("self", "activity").toLowerCase(Locale.ROOT);
+        String rawKind = spec.has("kind") && !spec.isNull("kind")
+                ? spec.optString("kind", "activity")
+                : spec.optString("self", "activity");
+        String kind = rawKind.trim().isEmpty() ? "activity" : rawKind.trim().toLowerCase(Locale.ROOT);
         int requestCode = spec.optInt("request_code", 0);
         boolean immutable = spec.optBoolean("immutable", true);
         Intent intent = TypedValueCodec.buildIntent(ctx, registry, spec.optJSONObject("intent"));
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= 31) {
+        int flags = spec.has("flags")
+                ? TypedValueCodec.resolvePendingIntentFlags(spec.opt("flags"))
+                : PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 31
+                && (flags & (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_MUTABLE)) == 0) {
             flags |= immutable ? PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_MUTABLE;
         }
         // FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT (API 34): mutable PendingIntents must target an explicit Intent otherwise.
-        if (!immutable && Build.VERSION.SDK_INT >= 34 && intent.getComponent() == null
-                && intent.getPackage() == null) {
+        if ((flags & PendingIntent.FLAG_MUTABLE) != 0 && Build.VERSION.SDK_INT >= 34
+                && intent.getComponent() == null && intent.getPackage() == null) {
             flags |= 1 << 16;
         }
         switch (kind) {
             case "activity":
                 return PendingIntent.getActivity(ctx, requestCode, intent, flags);
             case "broadcast":
+            case "receiver":
                 return PendingIntent.getBroadcast(ctx, requestCode, intent, flags);
             case "service":
+            case "foreground_service":
                 return PendingIntent.getService(ctx, requestCode, intent, flags);
             default:
-                throw new IllegalArgumentException("Unsupported pending_intent self: " + kind);
+                throw new IllegalArgumentException("Unsupported pending_intent kind: " + kind);
         }
     }
 

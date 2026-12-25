@@ -149,9 +149,13 @@ class ParsedElement:
         return [c for c in self.children if c.tag == tag]
 
     def walk(self) -> list[ParsedElement]:
-        out: list[ParsedElement] = [self]
-        for c in self.children:
-            out.extend(c.walk())
+        out: list[ParsedElement] = []
+        stack: list[ParsedElement] = [self]
+        while stack:
+            node = stack.pop()
+            out.append(node)
+            if node.children:
+                stack.extend(reversed(node.children))
         return out
 
 
@@ -160,46 +164,77 @@ class ParsedElement:
 # ---------------------------------------------------------------------------
 
 
-def _read_len16(data: bytes, pos: int) -> tuple[int, int]:
+def _read_len16(data: bytes, pos: int, limit: int) -> tuple[int, int]:
+    if pos < 0 or pos + 2 > limit:
+        raise ValueError("truncated AXML UTF-16 string length")
     (length,) = struct.unpack_from("<H", data, pos)
     pos += 2
     if length & 0x8000:
+        if pos + 2 > limit:
+            raise ValueError("truncated AXML extended UTF-16 string length")
         (low,) = struct.unpack_from("<H", data, pos)
         pos += 2
         length = ((length & 0x7FFF) << 16) | low
     return length, pos
 
 
-def _read_len8(data: bytes, pos: int) -> tuple[int, int]:
+def _read_len8(data: bytes, pos: int, limit: int) -> tuple[int, int]:
+    if pos < 0 or pos >= limit:
+        raise ValueError("truncated AXML UTF-8 string length")
     first = data[pos]
     pos += 1
     length = first & 0x7F
     if first & 0x80:
+        if pos >= limit:
+            raise ValueError("truncated AXML extended UTF-8 string length")
         length = (length << 8) | data[pos]
         pos += 1
     return length, pos
 
 
-def _decode_pool_string(data: bytes, pos: int, utf8: bool) -> str:
+def _decode_pool_string(data: bytes, pos: int, utf8: bool, limit: int) -> str:
+    if pos < 0 or pos >= limit:
+        raise ValueError("AXML string offset out of bounds")
     if utf8:
-        _char_len, pos = _read_len8(data, pos)
-        byte_len, pos = _read_len8(data, pos)
+        _char_len, pos = _read_len8(data, pos, limit)
+        byte_len, pos = _read_len8(data, pos, limit)
+        if pos + byte_len > limit:
+            raise ValueError("truncated AXML UTF-8 string entry")
         return data[pos : pos + byte_len].decode("utf-8", errors="replace")
-    char_len, pos = _read_len16(data, pos)
-    return data[pos : pos + 2 * char_len].decode("utf-16-le", errors="replace")
+    char_len, pos = _read_len16(data, pos, limit)
+    byte_len = 2 * char_len
+    if pos + byte_len > limit:
+        raise ValueError("truncated AXML UTF-16 string entry")
+    return data[pos : pos + byte_len].decode("utf-16-le", errors="replace")
 
 
-def _parse_string_pool(data: bytes, offset: int) -> list[str]:
-    chunk_type, header_size, _size = struct.unpack_from("<HHI", data, offset)
+def _parse_string_pool(data: bytes, offset: int, chunk_end: int | None = None) -> list[str]:
+    max_end = len(data) if chunk_end is None else min(len(data), chunk_end)
+    if offset < 0 or offset + 28 > max_end:
+        raise ValueError("truncated AXML string pool header")
+    chunk_type, header_size, size = struct.unpack_from("<HHI", data, offset)
     if chunk_type != RES_STRING_POOL_TYPE:
         raise ValueError(f"expected string pool chunk, got 0x{chunk_type:04x}")
+    if size < 28 or offset + size > max_end:
+        raise ValueError("invalid AXML string pool size")
+    pool_end = offset + size
+    if header_size < 28 or offset + header_size > pool_end:
+        raise ValueError("invalid AXML string pool header size")
     string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from(
         "<IIIII", data, offset + 8
     )
-    utf8 = bool(flags & UTF8_FLAG)
-    offsets = struct.unpack_from(f"<{string_count}I", data, offset + header_size)
+    offsets_start = offset + header_size
+    offsets_end = offsets_start + 4 * string_count
+    if offsets_end > pool_end:
+        raise ValueError("AXML string pool offset table exceeds chunk bounds")
+    if string_count == 0:
+        return []
     base = offset + strings_start
-    return [_decode_pool_string(data, base + off, utf8) for off in offsets]
+    if strings_start < header_size or base < offsets_end or base > pool_end:
+        raise ValueError("invalid AXML string pool strings_start offset")
+    utf8 = bool(flags & UTF8_FLAG)
+    offsets = struct.unpack_from(f"<{string_count}I", data, offsets_start)
+    return [_decode_pool_string(data, base + off, utf8, pool_end) for off in offsets]
 
 
 def _signed32(value: int) -> int:
@@ -305,65 +340,81 @@ class _AxmlReader:
         if chunk_type != RES_XML_TYPE:
             raise ValueError(f"not a binary XML document (chunk type 0x{chunk_type:04x})")
         end = min(total_size, len(data)) if total_size else len(data)
+        if header_size < 8 or header_size > end:
+            raise ValueError(f"invalid AXML document header size: {header_size}")
         root: ParsedElement | None = None
         stack: list[ParsedElement] = []
         ns_stack: list[str] = []
         off = header_size
-        while off + 8 <= end:
-            chunk_type, chunk_header, chunk_size = struct.unpack_from("<HHI", data, off)
-            if chunk_size < 8 or off + chunk_size > end:
-                break
-            body = off + chunk_header
-            if chunk_type == RES_STRING_POOL_TYPE:
-                self.strings = _parse_string_pool(data, off)
-            elif chunk_type == RES_XML_RESOURCE_MAP_TYPE:
-                count = (chunk_size - chunk_header) // 4
-                self.resource_map = list(struct.unpack_from(f"<{count}I", data, body)) if count > 0 else []
-            elif chunk_type == RES_XML_START_NAMESPACE_TYPE:
-                prefix_idx, uri_idx = struct.unpack_from("<ii", data, body)
-                uri = self._str(uri_idx)
-                if uri is not None:
-                    self.prefix_by_uri[uri] = self._str(prefix_idx) or ""
-                    ns_stack.append(uri)
-            elif chunk_type == RES_XML_END_NAMESPACE_TYPE:
-                if ns_stack:
-                    self.prefix_by_uri.pop(ns_stack.pop(), None)
-            elif chunk_type == RES_XML_START_ELEMENT_TYPE:
-                line = struct.unpack_from("<i", data, off + 8)[0]
-                ns_idx, name_idx = struct.unpack_from("<ii", data, body)
-                attr_start, attr_size, attr_count, _id_idx, _class_idx, _style_idx = struct.unpack_from(
-                    "<HHHHHH", data, body + 8
-                )
-                attrs: list[ParsedAttribute] = []
-                attr_off = body + attr_start
-                for _ in range(attr_count):
-                    a_ns, a_name, a_raw = struct.unpack_from("<iii", data, attr_off)
-                    _v_size, _res0, v_type, v_data = struct.unpack_from("<HBBI", data, attr_off + 12)
-                    attr_off += attr_size
-                    ns_uri = self._ns_uri(a_ns)
-                    name, res_id = self._attr_name(a_name)
-                    value, raw = self._decode_value(v_type, a_raw, v_data)
-                    attrs.append(ParsedAttribute(ns_uri, name, raw, v_type, v_data, value, res_id))
-                elem = ParsedElement(
-                    tag=self._str(name_idx) or f"elem_{name_idx}",
-                    ns=self._ns_uri(ns_idx),
-                    line=line,
-                    attributes=attrs,
-                )
-                for attr in attrs:
-                    elem.attrs.setdefault(self._attr_key(attr.ns, attr.name), attr.value)
-                    elem.attrs.setdefault(attr.name, attr.value)
-                if stack:
-                    stack[-1].children.append(elem)
-                elif root is None:
-                    root = elem
-                stack.append(elem)
-            elif chunk_type == RES_XML_END_ELEMENT_TYPE:
-                if stack:
-                    stack.pop()
-            elif chunk_type == RES_XML_CDATA_TYPE:
-                pass  # character data carries no manifest semantics
-            off += chunk_size
+        try:
+            while off + 8 <= end:
+                chunk_type, chunk_header, chunk_size = struct.unpack_from("<HHI", data, off)
+                if chunk_size < 8 or off + chunk_size > end:
+                    break
+                if chunk_header < 8 or chunk_header > chunk_size:
+                    raise ValueError(f"invalid AXML chunk header size: {chunk_header}")
+                chunk_end = off + chunk_size
+                body = off + chunk_header
+                if chunk_type == RES_STRING_POOL_TYPE:
+                    self.strings = _parse_string_pool(data, off, chunk_end)
+                elif chunk_type == RES_XML_RESOURCE_MAP_TYPE:
+                    count = (chunk_end - body) // 4
+                    self.resource_map = list(struct.unpack_from(f"<{count}I", data, body)) if count > 0 else []
+                elif chunk_type == RES_XML_START_NAMESPACE_TYPE:
+                    if body + 8 > chunk_end:
+                        raise ValueError("truncated AXML start-namespace chunk")
+                    prefix_idx, uri_idx = struct.unpack_from("<ii", data, body)
+                    uri = self._str(uri_idx)
+                    if uri is not None:
+                        self.prefix_by_uri[uri] = self._str(prefix_idx) or ""
+                        ns_stack.append(uri)
+                elif chunk_type == RES_XML_END_NAMESPACE_TYPE:
+                    if ns_stack:
+                        self.prefix_by_uri.pop(ns_stack.pop(), None)
+                elif chunk_type == RES_XML_START_ELEMENT_TYPE:
+                    if off + 12 > chunk_end or body + 20 > chunk_end:
+                        raise ValueError("truncated AXML start-element chunk")
+                    line = struct.unpack_from("<i", data, off + 8)[0]
+                    ns_idx, name_idx = struct.unpack_from("<ii", data, body)
+                    attr_start, attr_size, attr_count, _id_idx, _class_idx, _style_idx = struct.unpack_from(
+                        "<HHHHHH", data, body + 8
+                    )
+                    attr_off = body + attr_start
+                    if attr_size < 20:
+                        raise ValueError(f"invalid AXML attribute size: {attr_size}")
+                    if attr_off > chunk_end or attr_off + attr_count * attr_size > chunk_end:
+                        raise ValueError("AXML attributes exceed chunk bounds")
+                    attrs: list[ParsedAttribute] = []
+                    for _ in range(attr_count):
+                        a_ns, a_name, a_raw = struct.unpack_from("<iii", data, attr_off)
+                        _v_size, _res0, v_type, v_data = struct.unpack_from("<HBBI", data, attr_off + 12)
+                        attr_off += attr_size
+                        ns_uri = self._ns_uri(a_ns)
+                        name, res_id = self._attr_name(a_name)
+                        value, raw = self._decode_value(v_type, a_raw, v_data)
+                        attrs.append(ParsedAttribute(ns_uri, name, raw, v_type, v_data, value, res_id))
+                    elem = ParsedElement(
+                        tag=self._str(name_idx) or f"elem_{name_idx}",
+                        ns=self._ns_uri(ns_idx),
+                        line=line,
+                        attributes=attrs,
+                    )
+                    for attr in attrs:
+                        elem.attrs.setdefault(self._attr_key(attr.ns, attr.name), attr.value)
+                        elem.attrs.setdefault(attr.name, attr.value)
+                    if stack:
+                        stack[-1].children.append(elem)
+                    elif root is None:
+                        root = elem
+                    stack.append(elem)
+                elif chunk_type == RES_XML_END_ELEMENT_TYPE:
+                    if stack:
+                        stack.pop()
+                elif chunk_type == RES_XML_CDATA_TYPE:
+                    pass  # character data carries no manifest semantics
+                off = chunk_end
+        except (struct.error, IndexError) as exc:
+            raise ValueError(f"malformed AXML binary data: {exc}") from exc
         if root is None:
             raise ValueError("AXML document contains no root element")
         return root

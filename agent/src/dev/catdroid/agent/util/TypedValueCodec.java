@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.app.PendingIntent;
@@ -939,10 +940,22 @@ public final class TypedValueCodec {
         if (ctx == null) {
             throw new IllegalArgumentException("pending_intent requires a Context");
         }
-        String kind = spec.optString("kind", "activity").toLowerCase(Locale.ROOT);
+        String rawKind = spec.has("kind") && !spec.isNull("kind")
+                ? spec.optString("kind", "activity")
+                : spec.optString("self", "activity");
+        String kind = rawKind.trim().isEmpty() ? "activity" : rawKind.trim().toLowerCase(Locale.ROOT);
         int requestCode = spec.optInt("request_code", 0);
         int flags = spec.has("flags") ? resolvePendingIntentFlags(spec.opt("flags")) : 0;
+        boolean immutable = spec.optBoolean("immutable", true);
         Intent inner = buildIntent(ctx, handles, spec.optJSONObject("intent"));
+        if (Build.VERSION.SDK_INT >= 31
+                && (flags & (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_MUTABLE)) == 0) {
+            flags |= immutable ? PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_MUTABLE;
+        }
+        if ((flags & PendingIntent.FLAG_MUTABLE) != 0 && Build.VERSION.SDK_INT >= 34
+                && inner.getComponent() == null && inner.getPackage() == null) {
+            flags |= 1 << 16;
+        }
         switch (kind) {
             case "activity":
                 return PendingIntent.getActivity(ctx, requestCode, inner, flags);
