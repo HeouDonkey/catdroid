@@ -222,9 +222,47 @@ def catdroid_campaign(
             )
         payload["sink"] = _collect("sink", lambda: session.sink_events())
         if include_sweep and target_pkg:
-            payload["sweep"] = _collect(
-                "sweep", lambda: session.sweep(audit_target, observe=observe)
+            from catdroid.campaign import sweep_surface
+            from catdroid.sdk import CatDroidSession
+
+            surf_sec = payload.get("surface")
+            surf_data = (
+                surf_sec.get("data")
+                if isinstance(surf_sec, dict)
+                and surf_sec.get("ok")
+                and isinstance(surf_sec.get("data"), dict)
+                else None
             )
+            sweep_fn = getattr(session, "sweep", None)
+            uses_real_sweep = getattr(sweep_fn, "__func__", None) is CatDroidSession.sweep
+            if surf_data is not None and uses_real_sweep:
+                payload["sweep"] = _collect(
+                    "sweep",
+                    lambda: sweep_surface(
+                        session,
+                        audit_target,
+                        kinds=kinds,
+                        limit=limit,
+                        active=active,
+                        launch_activities=launch_activities,
+                        include_protected=include_protected,
+                        observe=observe,
+                        surface_data=surf_data,
+                    ),
+                )
+            else:
+                payload["sweep"] = _collect(
+                    "sweep",
+                    lambda: session.sweep(
+                        audit_target,
+                        kinds=kinds,
+                        limit=limit,
+                        active=active,
+                        launch_activities=launch_activities,
+                        include_protected=include_protected,
+                        observe=observe,
+                    ),
+                )
         return session.export_report(payload, out_dir, title=title)
 
     raise ValueError(f"unknown catdroid_campaign action: {action!r}")

@@ -225,9 +225,12 @@ def resolve_permissions(
     for preset_raw in expand_permission_tokens(presets):
         key = preset_raw.lower()
         if key not in PERMISSION_PRESETS:
-            available = ", ".join(PERMISSION_PRESETS.keys())
+            available = ", ".join(
+                [*PERMISSION_PRESETS.keys(), *sorted(DYNAMIC_PERMISSION_PRESETS)]
+            )
             raise ValueError(
-                f"Unknown permission preset {preset_raw!r}; available presets: {available}"
+                f"Unknown permission preset {preset_raw!r}; available presets: {available} "
+                "(normal-all and universal are dynamic presets resolved by spawn / build_universal_probe)"
             )
         resolved.extend(PERMISSION_PRESETS[key])
 

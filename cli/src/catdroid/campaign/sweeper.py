@@ -395,6 +395,14 @@ def probe_component(
 
     payload = res if isinstance(res, dict) else {}
     outcome = payload.get("outcome") or ("allowed" if payload.get("ok", True) else "error")
+    res_data = payload.get("data")
+    if (
+        probe == "vis_resolve"
+        and str(outcome) == _ACCESSIBLE
+        and isinstance(res_data, dict)
+        and res_data.get("count") == 0
+    ):
+        outcome = "not_found"
     result = _base_result(
         kind,
         component,
@@ -466,6 +474,7 @@ def sweep_surface(
     launch_activities: bool = False,
     include_protected: bool = False,
     observe: bool = False,
+    surface_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sweep every exported component of ``target_pkg`` within a bounded probe budget."""
     started = time.monotonic()
@@ -475,8 +484,11 @@ def sweep_surface(
     except (TypeError, ValueError):
         raise ValueError(f"limit must be an integer, got {limit!r}") from None
 
-    surf_res = session.surface(target_pkg, with_agent=True, with_manifest=True)
-    surf_data = (surf_res.get("data") if isinstance(surf_res, dict) else None) or {}
+    if surface_data is not None:
+        surf_data = surface_data
+    else:
+        surf_res = session.surface(target_pkg, with_agent=True, with_manifest=True)
+        surf_data = (surf_res.get("data") if isinstance(surf_res, dict) else None) or {}
     sandbox_visible = (surf_data.get("sandbox_comparison") or {}).get("visible_from_sandbox")
 
     if not surf_data.get("exists_on_device"):

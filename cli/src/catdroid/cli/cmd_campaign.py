@@ -174,6 +174,21 @@ def report_cmd(
     include_sweep: bool = typer.Option(
         False, "--include-sweep/--no-include-sweep", help="Include a bounded surface sweep in the report"
     ),
+    kinds: list[str] = typer.Option(
+        [],
+        "--kinds",
+        help=f"Component kinds to sweep when --include-sweep is set (default {DEFAULT_KINDS})",
+    ),
+    limit: int = typer.Option(30, "--limit", help="Maximum total sweep probes when --include-sweep is set"),
+    active: bool = typer.Option(
+        False, "--active", help="Actively bind services and send broadcasts during --include-sweep"
+    ),
+    launch_activities: bool = typer.Option(
+        False, "--launch-activities", help="Launch activities during --include-sweep"
+    ),
+    include_protected: bool = typer.Option(
+        False, "--include-protected", help="Include permission-protected components during --include-sweep"
+    ),
     title: str | None = typer.Option(None, "--title", help="Custom report title"),
     serial: SerialOpt = None,
     pkg: PkgOpt = None,
@@ -218,9 +233,47 @@ def report_cmd(
             )
         payload["sink"] = _collect("sink", lambda: session.sink_events())
         if include_sweep and audit_target:
-            payload["sweep"] = _collect(
-                "sweep", lambda: session.sweep(audit_target, observe=opts["observe"])
+            from catdroid.campaign import sweep_surface
+            from catdroid.sdk import CatDroidSession
+
+            surf_sec = payload.get("surface")
+            surf_data = (
+                surf_sec.get("data")
+                if isinstance(surf_sec, dict)
+                and surf_sec.get("ok")
+                and isinstance(surf_sec.get("data"), dict)
+                else None
             )
+            sweep_fn = getattr(session, "sweep", None)
+            uses_real_sweep = getattr(sweep_fn, "__func__", None) is CatDroidSession.sweep
+            if surf_data is not None and uses_real_sweep:
+                payload["sweep"] = _collect(
+                    "sweep",
+                    lambda: sweep_surface(
+                        session,
+                        audit_target,
+                        kinds=_kinds_option(kinds),
+                        limit=limit,
+                        active=active,
+                        launch_activities=launch_activities,
+                        include_protected=include_protected,
+                        observe=opts["observe"],
+                        surface_data=surf_data,
+                    ),
+                )
+            else:
+                payload["sweep"] = _collect(
+                    "sweep",
+                    lambda: session.sweep(
+                        audit_target,
+                        kinds=_kinds_option(kinds),
+                        limit=limit,
+                        active=active,
+                        launch_activities=launch_activities,
+                        include_protected=include_protected,
+                        observe=opts["observe"],
+                    ),
+                )
         return session.export_report(payload, out, title=title)
 
     _main._run_with_errors(_run, as_json=opts["json"], title="Evidence Report")

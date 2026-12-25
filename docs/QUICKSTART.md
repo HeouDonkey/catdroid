@@ -88,12 +88,13 @@ adb forward --list                            # expect empty
 ## 3. Reconnaissance & Attack-Surface Mapping
 
 ```bash
-catdroid env --json                           # probe uid, pid, SELinux context, permissions, sandbox dirs
-catdroid vis packages --filter com.target --json
-catdroid vis package com.target.app --json
-catdroid vis resolve --action android.intent.action.VIEW --data-uri myapp://home --json
-catdroid vis deeplinks com.target.app --limit 25 --json
-catdroid surface com.target.app --json        # merges dumpsys + AXML manifest + sandbox visibility diff
+# Always pass --alias when multiple probes exist (when exactly 1 probe is registered, it is auto-selected):
+catdroid env --alias hunt1 --json                           # probe uid, pid, SELinux context, permissions, sandbox dirs
+catdroid vis packages --alias hunt1 --filter com.target --json
+catdroid vis package --alias hunt1 com.target.app --json
+catdroid vis resolve --alias hunt1 --action android.intent.action.VIEW --data-uri myapp://home --json
+catdroid vis deeplinks --alias hunt1 com.target.app --limit 25 --json
+catdroid surface --alias hunt1 com.target.app --json        # merges dumpsys + AXML manifest + sandbox visibility diff
 ```
 
 Use `--observe`, `--observe-pkg <pkg>`, `--observe-delay-ms <ms>`, and `--observe-filter <substr>` on any probe command to capture a bounded host-side `logcat` / `avc: denied` / top-Activity / crash window alongside the sandbox result.
@@ -236,7 +237,7 @@ catdroid demo run --scenario examples/demo_scenario.json --output-dir ./demo-out
 catdroid sweep com.target.app --limit 30 --json
 catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode sweep --json
 catdroid diff com.target.app --left-user 0 --right-user 10 --json
-catdroid report --target com.target.app --out catdroid-evidence --include-sweep --json
+catdroid report --target com.target.app --out catdroid-evidence --include-sweep --limit 30 --json
 ```
 
 `catdroid report` writes `evidence.json` and `report.md` combining environment identity, attack surface, sink captures, and optional bounded sweep results.

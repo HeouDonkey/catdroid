@@ -25,7 +25,14 @@ def _emit_result(result: dict[str, Any], *, json_out: bool, success: bool) -> No
     data = result.get("data") or {}
     if success:
         status = data.get("status", "passed")
-        steps = data.get("steps_planned", len(data.get("steps") or []))
+        raw_steps = data.get("steps")
+        if isinstance(raw_steps, int) and not isinstance(raw_steps, bool):
+            steps_fallback = raw_steps
+        elif isinstance(raw_steps, (list, tuple, dict, set)):
+            steps_fallback = len(raw_steps)
+        else:
+            steps_fallback = 0
+        steps = data.get("steps_planned", steps_fallback)
         warnings = data.get("warnings") or []
         if status == "passed_with_warnings" or warnings:
             console.print(f"[yellow]{status}[/yellow]  steps={steps}  warnings={len(warnings)}")

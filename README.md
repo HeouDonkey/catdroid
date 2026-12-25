@@ -149,12 +149,11 @@ Every command returns a consistent JSON envelope when `--json` is passed. When a
 {
   "ok": true,
   "outcome": "denied",
-  "data": {
-    "missing_permission": "com.target.permission.READ_SECRETS"
-  },
+  "data": null,
   "error": {
     "code": "ERR_PROVIDER_PERMISSION",
-    "message": "SecurityException reading content://com.target.provider/secret"
+    "message": "SecurityException reading content://com.target.provider/secret",
+    "missing_permission": "com.target.permission.READ_SECRETS"
   }
 }
 ```

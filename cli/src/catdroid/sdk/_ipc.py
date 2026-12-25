@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable
 
 DEFAULT_AUDIT_PATHS: tuple[str, ...] = ("", "test", "../", "..%2F")
@@ -259,6 +260,22 @@ class _IpcMixin:
             raise ValueError("persist_grant requires mode='trampoline'")
         effective_for_result = bool(for_result) or bool(persist_grant)
 
+        if not any(
+            isinstance(intent_spec.get(k), str) and intent_spec.get(k, "").strip()
+            for k in ("action", "component", "data_uri", "package", "target_pkg", "mime_type")
+        ):
+            raise ValueError(
+                "activity_start requires at least one of action, component, data_uri, "
+                "target_pkg, or mime_type"
+            )
+
+        t0 = time.monotonic()
+
+        def _with_duration(res: Any) -> Any:
+            if isinstance(res, dict) and not res.get("duration_ms"):
+                res["duration_ms"] = int((time.monotonic() - t0) * 1000)
+            return res
+
         params = dict(intent_spec)
         if auto_read_uri:
             params["auto_read_uri"] = True
@@ -292,7 +309,7 @@ class _IpcMixin:
 
         if mode == "direct":
             if obs_session is None:
-                return self.agent.request("activity.start", params, timeout_s=self.timeout_s)
+                return _with_duration(self.agent.request("activity.start", params, timeout_s=self.timeout_s))
             obs_session.__enter__()
             try:
                 res = self.agent.request("activity.start", params, timeout_s=self.timeout_s)
@@ -304,7 +321,7 @@ class _IpcMixin:
                     else 0,
                 )
                 _annotate_activity_observation(res, intent_spec, self.pkg)
-                return res
+                return _with_duration(res)
             finally:
                 obs_session.__exit__(None, None, None)
 
@@ -411,7 +428,7 @@ class _IpcMixin:
                     settle_timeout_ms=settle_ms,
                 )
                 _annotate_activity_observation(awaited, intent_spec, self.pkg)
-            return awaited
+            return _with_duration(awaited)
         finally:
             if obs_session is not None:
                 obs_session.__exit__(None, None, None)

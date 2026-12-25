@@ -18,6 +18,27 @@ _SHRINK_STEPS: tuple[tuple[int, int, int], ...] = (
     (2048, 50, 120),
     (512, 20, 40),
     (128, 5, 12),
+    (64, 3, 6),
+)
+
+
+# Keys kept ahead of ordinary entries whenever dict_cap slices a wide mapping.
+_PROTECTED_KEYS: frozenset[str] = frozenset(
+    {
+        "ok",
+        "outcome",
+        "error",
+        "data",
+        "lease_id",
+        "environment_clean",
+        "residual_permissions",
+        "reused",
+        "package_name",
+        "serial",
+        "alias",
+        "code",
+        "message",
+    }
 )
 
 
@@ -37,7 +58,13 @@ def _prune(obj: Any, *, str_cap: int, list_cap: int, dict_cap: int) -> Any:
     if isinstance(obj, list):
         return [_prune(v, str_cap=str_cap, list_cap=list_cap, dict_cap=dict_cap) for v in obj[:list_cap]]
     if isinstance(obj, dict):
-        items = list(obj.items())[:dict_cap]
+        if len(obj) > dict_cap:
+            protected = [(k, v) for k, v in obj.items() if str(k) in _PROTECTED_KEYS]
+            other = [(k, v) for k, v in obj.items() if str(k) not in _PROTECTED_KEYS]
+            remaining = max(0, dict_cap - len(protected))
+            items = [*protected, *other[:remaining]]
+        else:
+            items = list(obj.items())
         return {
             str(k): _prune(v, str_cap=str_cap, list_cap=list_cap, dict_cap=dict_cap)
             for k, v in items
@@ -77,14 +104,26 @@ def truncate_for_llm(obj: Any, max_chars: int = DEFAULT_MAX_CHARS) -> Any:
         if _json_len(candidate) <= max_chars:
             return candidate
 
-    # Last resort: return a small, always-valid summary instead of the full payload.
+    # Last resort: return a small, always-valid summary preserving envelope status fields.
     preview_budget = max(1, min(max_chars // 2, 8_000))
     try:
         preview = json.dumps(obj, ensure_ascii=False, default=str)
     except (TypeError, ValueError):  # pragma: no cover - defensive
         preview = str(obj)
-    return {
+    fallback: dict[str, Any] = {
         "_truncated": True,
         "_original_chars": original,
         "_preview": preview[:preview_budget],
     }
+    if isinstance(obj, dict):
+        for key in ("ok", "outcome"):
+            if key in obj:
+                fallback[key] = obj[key]
+        if "error" in obj:
+            fallback["error"] = _prune(
+                obj["error"],
+                str_cap=max(1, min(preview_budget, 256)),
+                list_cap=5,
+                dict_cap=6,
+            )
+    return fallback

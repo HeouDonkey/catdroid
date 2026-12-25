@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from catdroid.core.errors import CatDroidError
 from catdroid.toolchain import inspect_toolchain
 
 CACHE_VERSION = "catdroid-dex-v2"
@@ -33,7 +34,7 @@ _PUBLIC_CLASS_RE = re.compile(
 )
 
 
-class DexCompileError(ValueError):
+class DexCompileError(CatDroidError, ValueError):
     """Structured compile failure preserving javac/d8 diagnostics."""
 
     code = "ERR_DEX_COMPILE"
@@ -46,11 +47,12 @@ class DexCompileError(ValueError):
         diagnostics: str = "",
         details: dict[str, object] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.message = message
+        CatDroidError.__init__(self, self.code, message, details)
         self.stage = stage
         self.diagnostics = diagnostics[-MAX_DIAGNOSTIC_CHARS:]
-        self.details = details or {}
+
+    def __str__(self) -> str:
+        return self.message
 
     def to_dict(self) -> dict[str, object]:
         details = dict(self.details)
@@ -58,7 +60,11 @@ class DexCompileError(ValueError):
             details["stage"] = self.stage
         if self.diagnostics:
             details["diagnostics"] = self.diagnostics
-        payload: dict[str, object] = {"code": self.code, "message": self.message}
+        payload: dict[str, object] = {
+            "code": self.code,
+            "message": self.message,
+            "type": type(self).__name__,
+        }
         if details:
             payload["details"] = details
         return payload
