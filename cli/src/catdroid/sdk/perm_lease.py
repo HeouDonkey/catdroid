@@ -8,6 +8,7 @@ callers share consistent reference counts per ``(serial, user_id, package_name)`
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,8 @@ LEASE_STORE_VERSION = 1
 _MAX_HISTORICAL_LEASES = 200
 
 _LEASE_LOCK = threading.RLock()
+_SCOPE_LOCKS_GUARD = threading.Lock()
+_SCOPE_LOCKS: dict[str, threading.RLock] = {}
 _HELD_LOCKS = threading.local()
 
 
@@ -74,27 +77,56 @@ def lease_file_path() -> Path:
 
 
 def lease_lock_path(path: Path | None = None) -> Path:
-    """Return the ``<path>.lock`` file used to coordinate cross-process access."""
+    """Return the ``<path>.lock`` file used to coordinate short JSON store I/O."""
     target = path if path is not None else lease_file_path()
     return Path(f"{target}.lock")
 
 
-@contextmanager
-def locked_lease_file(path: Path | None = None) -> Iterator[Path]:
-    """Acquire both thread-level and cross-process ``flock`` locks for the lease store."""
+def lease_scope_hash(serial: str, user_id: int | None, package_name: str) -> str:
+    """Return a stable 12-hex-char hash identifying ``(serial, user_id, package_name)``."""
+    norm_uid = normalize_user_id(user_id)
+    raw = f"{serial}\x00{'' if norm_uid is None else norm_uid}\x00{package_name}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def lease_scope_lock_path(
+    serial: str,
+    user_id: int | None,
+    package_name: str,
+    path: Path | None = None,
+) -> Path:
+    """Return the per-scope lock file ``<path>.<sha256(scope)[:12]>.lock``."""
     target = path if path is not None else lease_file_path()
-    key = str(target.resolve(strict=False))
+    return Path(f"{target}.{lease_scope_hash(serial, user_id, package_name)}.lock")
+
+
+def _get_scope_rlock(lock_key: str) -> threading.RLock:
+    with _SCOPE_LOCKS_GUARD:
+        lock = _SCOPE_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.RLock()
+            _SCOPE_LOCKS[lock_key] = lock
+        return lock
+
+
+@contextmanager
+def _acquire_file_lock(
+    *,
+    rlock: threading.RLock,
+    lock_path: Path,
+    target: Path,
+) -> Iterator[Path]:
+    key = str(lock_path.resolve(strict=False))
     held: set[str] | None = getattr(_HELD_LOCKS, "paths", None)
     if held is None:
         held = set()
         _HELD_LOCKS.paths = held
 
-    with _LEASE_LOCK:
+    with rlock:
         if key in held:
             yield target
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = lease_lock_path(target)
         with open(lock_path, "a+", encoding="utf-8") as lock_fh:
             try:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -109,6 +141,33 @@ def locked_lease_file(path: Path | None = None) -> Iterator[Path]:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
                 except OSError:
                     pass
+
+
+@contextmanager
+def locked_lease_scope(
+    serial: str,
+    user_id: int | None,
+    package_name: str,
+    path: Path | None = None,
+) -> Iterator[Path]:
+    """Acquire a per-scope reentrant ``RLock`` + ``flock`` so unrelated devices never block each other.
+
+    Strict lock ordering: ``locked_lease_scope`` (outer) -> ``locked_lease_file`` (inner).
+    """
+    target = path if path is not None else lease_file_path()
+    lock_path = lease_scope_lock_path(serial, user_id, package_name, target)
+    scope_rlock = _get_scope_rlock(str(lock_path.resolve(strict=False)))
+    with _acquire_file_lock(rlock=scope_rlock, lock_path=lock_path, target=target) as resolved:
+        yield resolved
+
+
+@contextmanager
+def locked_lease_file(path: Path | None = None) -> Iterator[Path]:
+    """Acquire the short store-I/O ``RLock`` + ``flock`` protecting JSON read/write transactions."""
+    target = path if path is not None else lease_file_path()
+    lock_path = lease_lock_path(target)
+    with _acquire_file_lock(rlock=_LEASE_LOCK, lock_path=lock_path, target=target) as resolved:
+        yield resolved
 
 
 def _empty_store() -> dict[str, Any]:
@@ -420,8 +479,11 @@ __all__ = [
     "held_permissions_for_leases",
     "lease_file_path",
     "lease_lock_path",
+    "lease_scope_hash",
+    "lease_scope_lock_path",
     "load_store",
     "locked_lease_file",
+    "locked_lease_scope",
     "mark_expired_in_scope",
     "matches_scope",
     "normalize_user_id",

@@ -305,5 +305,17 @@ def resolve_package(
     if isinstance(rec, dict) and rec.get("package_name"):
         return str(rec["package_name"])
     if alias is not None:
-        raise KeyError(f"No spawned probe registered with alias {alias!r} on device {serial}")
+        from catdroid.core.errors import UnknownAliasError
+
+        available = sorted(
+            str(v.get("alias") or k)
+            for k, v in dev.items()
+            if isinstance(v, dict) and _in_scope(v, user_id)
+        )
+        raise UnknownAliasError(
+            alias,
+            serial,
+            available_aliases=available,
+            user_id=user_id,
+        )
     return "dev.catdroid.agent"

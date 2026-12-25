@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Self
 
 
 class _SessionBase:
@@ -133,7 +133,7 @@ class _SessionBase:
         if callable(close_agent):
             close_agent()
 
-    def __enter__(self) -> _SessionBase:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:

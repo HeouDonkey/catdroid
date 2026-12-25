@@ -223,20 +223,38 @@ class AdbTransport:
                     removed += 1
         return removed
 
-    def wakeup_provider(self, pkg: str) -> dict[str, Any]:
+    def wakeup_provider(
+        self,
+        pkg: str,
+        *,
+        timeout: float = 20.0,
+        retries: int = 1,
+    ) -> dict[str, Any]:
         uri = f"content://{pkg}.catdroid.bootstrap"
-        proc = self.run(
-            ["shell", "content", "call", *self._user_args(), "--uri", uri, "--method", "wakeup"],
-            timeout=10.0,
-        )
-        combined = f"{proc.stdout}\n{proc.stderr}".strip()
-        if proc.returncode != 0 or "Error" in combined or "Exception" in combined or "Result: null" in combined:
-            raise AdbError(
-                "ERR_WAKEUP_FAILED",
-                f"Failed to wake probe via {uri}: {combined}",
-                {"package_name": pkg},
-            )
-        return {"uri": uri, "raw": combined}
+        attempts = max(1, int(retries) + 1)
+        for attempt in range(attempts):
+            try:
+                proc = self.run(
+                    ["shell", "content", "call", *self._user_args(), "--uri", uri, "--method", "wakeup"],
+                    timeout=timeout,
+                )
+            except AdbError as exc:
+                if exc.code == "ERR_ADB_TIMEOUT" and attempt + 1 < attempts:
+                    time.sleep(0.3)
+                    continue
+                raise
+            combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            if proc.returncode != 0 or "Error" in combined or "Exception" in combined or "Result: null" in combined:
+                if attempt + 1 < attempts:
+                    time.sleep(0.3)
+                    continue
+                raise AdbError(
+                    "ERR_WAKEUP_FAILED",
+                    f"Failed to wake probe via {uri}: {combined}",
+                    {"package_name": pkg},
+                )
+            return {"uri": uri, "raw": combined}
+        raise AssertionError("unreachable")
 
     def start_trampoline(
         self,
@@ -244,25 +262,29 @@ class AdbTransport:
         launch_id: str,
         *,
         component: str | None = None,
+        wait: bool = False,
     ) -> dict[str, Any]:
         """Start the exported translucent trampoline Activity with a prepared launch id."""
         comp = component or f"{pkg}/dev.catdroid.agent.TrampolineActivity"
-        proc = self.run(
+        cmd = [
+            "shell",
+            "am",
+            "start",
+            *self._user_args(),
+        ]
+        if wait:
+            cmd.append("-W")
+        cmd.extend(
             [
-                "shell",
-                "am",
-                "start",
-                *self._user_args(),
-                "-W",
                 "--activity-multiple-task",
                 "-n",
                 comp,
                 "--es",
                 "catdroid_launch_id",
                 launch_id,
-            ],
-            timeout=20.0,
+            ]
         )
+        proc = self.run(cmd, timeout=20.0)
         combined = f"{proc.stdout}\n{proc.stderr}".strip()
         lowered = combined.lower()
         started = proc.returncode == 0 and not any(

@@ -344,10 +344,17 @@ def test_start_trampoline_command_shape(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(client.transport, "run", fake_run)
     res = client.start_trampoline("dev.catdroid.agent", "deadbeef")
 
-    assert seen[0][:6] == ["shell", "am", "start", "-W", "--activity-multiple-task", "-n"]
-    assert seen[0][6] == "dev.catdroid.agent/dev.catdroid.agent.TrampolineActivity"
-    assert seen[0][7:] == ["--es", "catdroid_launch_id", "deadbeef"]
+    assert seen[0][:5] == ["shell", "am", "start", "--activity-multiple-task", "-n"]
+    assert "-W" not in seen[0]
+    assert seen[0][5] == "dev.catdroid.agent/dev.catdroid.agent.TrampolineActivity"
+    assert seen[0][6:] == ["--es", "catdroid_launch_id", "deadbeef"]
     assert res["started"] is True
+
+    res_wait = client.start_trampoline("dev.catdroid.agent", "deadbeef", wait=True)
+    assert seen[1][:6] == ["shell", "am", "start", "-W", "--activity-multiple-task", "-n"]
+    assert seen[1][6] == "dev.catdroid.agent/dev.catdroid.agent.TrampolineActivity"
+    assert seen[1][7:] == ["--es", "catdroid_launch_id", "deadbeef"]
+    assert res_wait["started"] is True
 
 
 def test_start_trampoline_detects_permission_denial(monkeypatch: pytest.MonkeyPatch) -> None:

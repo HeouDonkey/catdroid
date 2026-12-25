@@ -51,6 +51,7 @@ class _LifecycleMixin:
                 "outcome": "allowed",
                 "serial": self.serial,
                 "alias": alias,
+                "package_name": spec.package_name,
                 "reused": False,
                 "built_only": True,
                 "apk_path": str(out_path),
@@ -62,6 +63,16 @@ class _LifecycleMixin:
                     "apk_path": str(out_path),
                     "manual_install_cmd": f"adb -s {self.serial} install -r {out_path}",
                 },
+                "data": {
+                    "package_name": spec.package_name,
+                    "alias": alias,
+                    "reused": False,
+                    "built_only": True,
+                    "apk_path": str(out_path),
+                    "target_sdk": meta.get("target_sdk"),
+                    "permissions_count": len(meta.get("permissions") or []),
+                },
+                "error": None,
             }
 
         # Reuse-First: check live reconciled probes on the device before building or installing.
@@ -141,6 +152,7 @@ class _LifecycleMixin:
                     "outcome": ping_res.get("outcome", "allowed"),
                     "serial": self.serial,
                     "alias": alias,
+                    "package_name": cand_pkg,
                     "reused": True,
                     "reused_reason": reason,
                     "reused_package": cand_pkg,
@@ -155,6 +167,17 @@ class _LifecycleMixin:
                     },
                     "state": rec,
                     "probe_ping": ping_res.get("data"),
+                    "data": {
+                        "package_name": cand_pkg,
+                        "alias": alias,
+                        "reused": True,
+                        "reused_reason": reason,
+                        "reused_from_alias": orig_alias,
+                        "target_sdk": cand_meta.get("target_sdk"),
+                        "permissions_count": len(cand_meta.get("permissions") or []),
+                        "probe_ping": ping_res.get("data"),
+                    },
+                    "error": None,
                 }
                 if grant_permissions and getattr(spec, "permissions", None):
                     live = self._read_live_perm_state()
@@ -199,19 +222,40 @@ class _LifecycleMixin:
         if callable(close_prev):
             close_prev()
         self.agent = _session_mod.AgentClient(self.adb, self.pkg)
-        ping_res = self.agent.request("ping", {}, timeout_s=self.timeout_s)
+        try:
+            ping_res = self.agent.request("ping", {}, timeout_s=self.timeout_s)
+        except (AdbError, _session_mod.ProtocolError) as first_exc:
+            if getattr(first_exc, "code", "") not in {
+                "ERR_ADB_TIMEOUT",
+                "ERR_SOCKET_TIMEOUT",
+                "ERR_WAKEUP_FAILED",
+                "ERR_AGENT_UNREACHABLE",
+            }:
+                raise
+            ping_res = self.agent.request("ping", {}, timeout_s=max(float(self.timeout_s), 20.0))
 
         out: dict[str, Any] = {
             "ok": bool(ping_res.get("ok", True)),
             "outcome": ping_res.get("outcome", "allowed"),
             "serial": self.serial,
             "alias": alias,
+            "package_name": spec.package_name,
             "reused": False,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "apk": meta,
             "install": install_res,
             "state": rec,
             "probe_ping": ping_res.get("data"),
+            "data": {
+                "package_name": spec.package_name,
+                "alias": alias,
+                "reused": False,
+                "target_sdk": meta.get("target_sdk"),
+                "permissions_count": len(meta.get("permissions") or []),
+                "installed": bool(install_res.get("installed", True)),
+                "probe_ping": ping_res.get("data"),
+            },
+            "error": None,
         }
         if grant_permissions and getattr(spec, "permissions", None):
             live = self._read_live_perm_state()
@@ -259,6 +303,13 @@ class _LifecycleMixin:
             "apk_path": str(resolved_path),
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "install": install_res,
+            "data": {
+                "apk_path": str(resolved_path),
+                "package_name": install_res.get("package_name") or package_name,
+                "installed": bool(install_res.get("installed", True)),
+                "install": install_res,
+            },
+            "error": None,
         }
 
     def uninstall_apk(self, pkg: str) -> dict[str, Any]:
@@ -276,6 +327,12 @@ class _LifecycleMixin:
             "package_name": target_pkg,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "uninstall": uninstall_res,
+            "data": {
+                "package_name": target_pkg,
+                "uninstalled": uninstalled,
+                "uninstall": uninstall_res,
+            },
+            "error": None,
         }
 
     def despawn(self, *, alias: str | None = None, pkg: str | None = None) -> dict[str, Any]:
@@ -306,6 +363,15 @@ class _LifecycleMixin:
                         "remaining_aliases": remaining,
                     },
                     "removed_state": removed_state,
+                    "data": {
+                        "package_name": target_pkg,
+                        "alias": alias,
+                        "uninstalled": False,
+                        "skipped_shared_probe": True,
+                        "remaining_aliases": remaining,
+                        "removed_forwards": 0,
+                    },
+                    "error": None,
                 }
         removed_forwards = self.adb.remove_forward_for_socket(f"catdroid_{target_pkg}")
         uninstall_res = self.adb.uninstall(target_pkg)
@@ -323,6 +389,14 @@ class _LifecycleMixin:
             "removed_forwards": removed_forwards,
             "uninstall": uninstall_res,
             "removed_state": removed_state,
+            "data": {
+                "package_name": target_pkg,
+                "alias": alias,
+                "uninstalled": bool(uninstall_res.get("uninstalled")),
+                "skipped_shared_probe": False,
+                "removed_forwards": removed_forwards,
+            },
+            "error": None,
         }
 
     def lock_state(self) -> dict[str, Any]:
@@ -387,9 +461,15 @@ class _LifecycleMixin:
         probes = self.adb.reconcile_probes(persist=persist)
         cooldown = _session_mod.install_guard.get_active_cooldown(self.serial)
         user_id = getattr(self, "user_id", None)
-        default_pkg = _session_mod.state.resolve_package(
-            self.serial, pkg=None, alias="default", user_id=user_id
-        )
+        default_pkg: str | None = None
+        for probe in probes or []:
+            if isinstance(probe, dict) and probe.get("alias") == "default" and probe.get("package_name"):
+                default_pkg = str(probe["package_name"])
+                break
+        if default_pkg is None:
+            default_pkg = _session_mod.state.resolve_package(
+                self.serial, pkg=None, alias=None, user_id=user_id
+            )
         return {
             "ok": True,
             "outcome": "allowed",

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import socket
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Self
 
 from catdroid.adb.client import AdbClient
 from catdroid.core.errors import AdbError, ProtocolError, format_tool_error
@@ -16,12 +17,13 @@ from catdroid.core.errors import AdbError, ProtocolError, format_tool_error
 class _Connection:
     """One live TCP connection to the forwarded agent socket plus its buffered line reader."""
 
-    __slots__ = ("sock", "reader", "port")
+    __slots__ = ("sock", "reader", "port", "last_used")
 
     def __init__(self, sock: socket.socket, port: int) -> None:
         self.sock = sock
         self.reader = sock.makefile("rb")
         self.port = port
+        self.last_used = time.monotonic()
 
     def close(self) -> None:
         try:
@@ -64,11 +66,19 @@ class AgentClient:
     before the heavier ``wakeup_provider`` path runs.
     """
 
-    def __init__(self, adb: AdbClient, pkg: str, *, keep_alive: bool = True) -> None:
+    def __init__(
+        self,
+        adb: AdbClient,
+        pkg: str,
+        *,
+        keep_alive: bool = True,
+        keep_alive_ttl_s: float = 15.0,
+    ) -> None:
         self.adb = adb
         self.pkg = pkg
         self.socket_name = f"catdroid_{pkg}"
         self.keep_alive = keep_alive
+        self.keep_alive_ttl_s = max(0.0, float(keep_alive_ttl_s))
         self._lock = threading.Lock()
         self._conn: _Connection | None = None
         self._last_epoch: str | None = None
@@ -79,10 +89,15 @@ class AgentClient:
     # ------------------------------------------------------------------
 
     def _take_conn(self, port: int) -> _Connection | None:
-        """Detach the cached connection, dropping it if the forward now lives on another port."""
+        """Detach the cached connection, dropping it if its port changed or TTL expired."""
         with self._lock:
             conn, self._conn = self._conn, None
-        if conn is not None and conn.port != port:
+        if conn is None:
+            return None
+        if conn.port != port:
+            conn.close()
+            return None
+        if self.keep_alive_ttl_s > 0 and (time.monotonic() - conn.last_used) >= self.keep_alive_ttl_s:
             conn.close()
             return None
         return conn
@@ -100,6 +115,12 @@ class AgentClient:
             conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     def _ensure_forward(self, *, force_refresh: bool = False) -> int:
         if force_refresh:
@@ -151,16 +172,26 @@ class AgentClient:
         ).encode("utf-8")
 
     def _probe_same_epoch(self, timeout_s: float) -> tuple[str | None, int | None]:
-        try:
-            port = self._ensure_forward()
-            res = self._open_and_send(port, self._build_ping_line(timeout_s), min(timeout_s, 3.0))
-            epoch = res.get("epoch")
-            if isinstance(epoch, str) and epoch:
-                self._last_epoch = epoch
-                return epoch, port
-            return None, port
-        except (OSError, ProtocolError):
-            return None, None
+        ping_timeout = min(timeout_s, 3.0)
+        for attempt in range(2):
+            try:
+                if attempt == 0:
+                    port = self._ensure_forward()
+                else:
+                    try:
+                        port = self._ensure_forward(force_refresh=True)
+                    except TypeError:
+                        port = self._ensure_forward()
+                res = self._open_and_send(port, self._build_ping_line(timeout_s), ping_timeout)
+                epoch = res.get("epoch")
+                if isinstance(epoch, str) and epoch:
+                    self._last_epoch = epoch
+                    return epoch, port
+                return None, port
+            except (OSError, ProtocolError):
+                if attempt == 1:
+                    return None, None
+        return None, None
 
     def _send_with_cached_or_new(self, port: int, raw_line: bytes, timeout_s: float) -> dict[str, Any]:
         conn = self._take_conn(port)
@@ -332,10 +363,26 @@ class AgentClient:
         self._record_epoch(res)
         return self._annotate_retry(res, count=retry_count + 1, reason="agent_wakeup")
 
+    def _call_wakeup_provider(self, timeout_s: float) -> None:
+        wakeup_fn = self.adb.wakeup_provider
+        wakeup_timeout = max(float(timeout_s), 20.0)
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(wakeup_fn)
+            accepts_timeout = "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            wakeup_fn(self.pkg, timeout=wakeup_timeout)
+        else:
+            wakeup_fn(self.pkg)
+
     def _request_with_wakeup(self, raw_line: bytes, timeout_s: float) -> dict[str, Any]:
         # Wake probe via BootstrapProvider (clears Cached App Freezer / cold start) and retry
         try:
-            self.adb.wakeup_provider(self.pkg)
+            self._call_wakeup_provider(timeout_s)
         except Exception:
             try:
                 self.adb.remove_forward_for_socket(self.socket_name)
@@ -369,6 +416,7 @@ class AgentClient:
         except BaseException:
             conn.close()
             raise
+        conn.last_used = time.monotonic()
         self._keep_or_close(conn)
         return parsed
 

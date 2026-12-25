@@ -132,10 +132,18 @@ class _PermMixin:
                     f"Probe package {self.pkg} is not installed (enable auto_morph to spawn)",
                     {"package_name": self.pkg},
                 )
+            hint = (
+                "Pass auto_morph=True (--auto-morph) to rebuild the probe Manifest, "
+                "or switch to a reusable probe that already declares these permissions (e.g. universal)."
+            )
             raise _session_mod.ProtocolError(
                 "ERR_PERMISSION_NOT_DECLARED",
-                f"Permissions not declared in {self.pkg} Manifest: {', '.join(missing_permissions)}",
-                {"missing_permissions": missing_permissions, "package_name": self.pkg},
+                f"Permissions not declared in {self.pkg} Manifest: {', '.join(missing_permissions)}. {hint}",
+                {
+                    "missing_permissions": missing_permissions,
+                    "package_name": self.pkg,
+                    "hint": hint,
+                },
             )
 
         cooldown = _session_mod.install_guard.get_active_cooldown(self.serial)
@@ -641,7 +649,8 @@ class _PermMixin:
                 {"package_name": self.pkg, "serial": self.serial},
             )
 
-        with _perm_lease.locked_lease_file() as store_path:
+        serial, user_id, pkg = self._lease_scope()
+        with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
             live = self._read_live_perm_state()
             dangerous_catalog: set[str] = set()
             scan_fn = getattr(self.adb, "list_dangerous_permissions", None)
@@ -675,7 +684,7 @@ class _PermMixin:
                 else _empty_revoke_actions()
             )
 
-            final_live = self._read_live_perm_state()
+            final_live = self._read_live_perm_state_with_retry(retries=1)
             kept_normal_set = set(actions.get("requires_morph") or [])
             if dangerous_catalog:
                 residual_dangerous = [
@@ -695,18 +704,18 @@ class _PermMixin:
             residual_appops = list(final_live["appops_allowed"])
             environment_clean = not residual_dangerous and not residual_appops
 
-            store = _perm_lease.load_store(store_path)
-            serial, user_id, pkg = self._lease_scope()
-            cleared_lease_ids = _perm_lease.clear_active_in_scope(
-                store,
-                serial=serial,
-                user_id=user_id,
-                package_name=pkg,
-                now=_perm_lease.current_timestamp(),
-            )
-            if cleared_lease_ids:
-                _perm_lease.prune_historical_leases(store)
-                _perm_lease.save_store_atomic(store, store_path)
+            with _perm_lease.locked_lease_file(store_path):
+                store = _perm_lease.load_store(store_path)
+                cleared_lease_ids = _perm_lease.clear_active_in_scope(
+                    store,
+                    serial=serial,
+                    user_id=user_id,
+                    package_name=pkg,
+                    now=_perm_lease.current_timestamp(),
+                )
+                if cleared_lease_ids:
+                    _perm_lease.prune_historical_leases(store)
+                    _perm_lease.save_store_atomic(store, store_path)
 
         return {
             "ok": True,
@@ -1503,14 +1512,60 @@ class _PermMixin:
             self.pkg,
         )
 
+    def _read_live_perm_state_with_retry(self, *, retries: int = 1) -> dict[str, Any]:
+        """Read live probe permission state, retrying once on transient post-revoke restarts."""
+        import catdroid.sdk.session as _session_mod
+        from catdroid.core.errors import AdbError
+
+        attempts = max(1, int(retries) + 1)
+        for attempt in range(attempts):
+            try:
+                return self._read_live_perm_state()
+            except (AdbError, _session_mod.ProtocolError):
+                if attempt + 1 >= attempts:
+                    raise
+                close_fn = getattr(getattr(self, "agent", None), "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                time.sleep(0.3)
+        raise AssertionError("unreachable")
+
+    def _commit_lease_status_updates(
+        self,
+        store_path: Path,
+        *,
+        expired_ids: list[str] | tuple[str, ...] = (),
+        released_ids: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        from catdroid.sdk import perm_lease as _perm_lease
+
+        if not expired_ids and not released_ids:
+            return
+        with _perm_lease.locked_lease_file(store_path):
+            fresh_store = _perm_lease.load_store(store_path)
+            leases_map = fresh_store.setdefault("leases", {})
+            for lid in expired_ids:
+                entry = leases_map.get(lid)
+                if isinstance(entry, dict):
+                    entry["status"] = "expired"
+            for lid in released_ids:
+                entry = leases_map.get(lid)
+                if isinstance(entry, dict):
+                    entry["status"] = "released"
+            _perm_lease.prune_historical_leases(fresh_store)
+            _perm_lease.save_store_atomic(fresh_store, store_path)
+
     def _finalize_lease_revocations_locked(
         self,
         *,
-        store: dict[str, Any],
         store_path: Path,
         candidate_perms: list[str],
         remaining_active: list[dict[str, Any]],
-        save_store: bool,
+        expired_ids: list[str] | tuple[str, ...] = (),
+        released_ids: list[str] | tuple[str, ...] = (),
         always_read_live_if_installed: bool = False,
     ) -> dict[str, Any]:
         from catdroid.sdk import perm_lease as _perm_lease
@@ -1535,19 +1590,19 @@ class _PermMixin:
                 device_sdk=live.get("device_sdk_int"),
                 old_pid=live.get("pid"),
             )
-            if save_store:
-                _perm_lease.prune_historical_leases(store)
-                _perm_lease.save_store_atomic(store, store_path)
-            final_live = self._read_live_perm_state()
+            self._commit_lease_status_updates(
+                store_path, expired_ids=expired_ids, released_ids=released_ids
+            )
+            final_live = self._read_live_perm_state_with_retry(retries=1)
             residual_permissions = [
                 p for p in orphaned_perms if _is_perm_active_in_live(p, final_live)
             ]
         else:
-            if save_store:
-                _perm_lease.prune_historical_leases(store)
-                _perm_lease.save_store_atomic(store, store_path)
+            self._commit_lease_status_updates(
+                store_path, expired_ids=expired_ids, released_ids=released_ids
+            )
             if always_read_live_if_installed and installed:
-                final_live = self._read_live_perm_state()
+                final_live = self._read_live_perm_state_with_retry(retries=1)
 
         environment_clean = not residual_permissions
         return {
@@ -1565,7 +1620,6 @@ class _PermMixin:
 
     def _reap_expired_in_locked_store(
         self,
-        store: dict[str, Any],
         store_path: Path,
         *,
         now_ts: float,
@@ -1573,16 +1627,18 @@ class _PermMixin:
         from catdroid.sdk import perm_lease as _perm_lease
 
         serial, user_id, pkg = self._lease_scope()
-        expired = _perm_lease.mark_expired_in_scope(
-            store,
-            serial=serial,
-            user_id=user_id,
-            package_name=pkg,
-            now=now_ts,
-        )
-        remaining_active = _perm_lease.active_leases_for_scope(
-            store, serial=serial, user_id=user_id, package_name=pkg
-        )
+        with _perm_lease.locked_lease_file(store_path):
+            store = _perm_lease.load_store(store_path)
+            expired = _perm_lease.mark_expired_in_scope(
+                store,
+                serial=serial,
+                user_id=user_id,
+                package_name=pkg,
+                now=now_ts,
+            )
+            remaining_active = _perm_lease.active_leases_for_scope(
+                store, serial=serial, user_id=user_id, package_name=pkg
+            )
         if not expired:
             return {
                 "reaped_count": 0,
@@ -1599,17 +1655,17 @@ class _PermMixin:
                 "final_live": None,
             }
 
+        expired_ids = [str(item["lease_id"]) for item in expired]
         candidate_perms = _perm_lease.collected_acquired_for_leases(expired)
         rev_info = self._finalize_lease_revocations_locked(
-            store=store,
             store_path=store_path,
             candidate_perms=candidate_perms,
             remaining_active=remaining_active,
-            save_store=True,
+            expired_ids=expired_ids,
         )
         return {
             "reaped_count": len(expired),
-            "reaped_lease_ids": [str(item["lease_id"]) for item in expired],
+            "reaped_lease_ids": expired_ids,
             "orphaned_permissions": rev_info["orphaned_permissions"],
             "still_held_by_other_leases": rev_info["still_held_by_other_leases"],
             "revoked": rev_info["revoked"],
@@ -1648,10 +1704,10 @@ class _PermMixin:
         if not target_perms:
             raise ValueError("Specify at least one permission or preset to lease")
 
-        with _perm_lease.locked_lease_file() as store_path:
-            store = _perm_lease.load_store(store_path)
+        serial, user_id, pkg = self._lease_scope()
+        with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
             reap_info = self._reap_expired_in_locked_store(
-                store, store_path, now_ts=_perm_lease.current_timestamp()
+                store_path, now_ts=_perm_lease.current_timestamp()
             )
             reaped_ids = list(reap_info["reaped_lease_ids"])
 
@@ -1709,10 +1765,11 @@ class _PermMixin:
                     spawn_install = spawn_res.get("install")
                     live = self._read_live_perm_state()
 
-            serial, user_id, pkg = self._lease_scope()
-            active_leases = _perm_lease.active_leases_for_scope(
-                store, serial=serial, user_id=user_id, package_name=pkg
-            )
+            with _perm_lease.locked_lease_file(store_path):
+                store = _perm_lease.load_store(store_path)
+                active_leases = _perm_lease.active_leases_for_scope(
+                    store, serial=serial, user_id=user_id, package_name=pkg
+                )
             active_held_runtime, active_held_appops = _perm_lease.held_permissions_for_leases(
                 active_leases
             )
@@ -1801,7 +1858,7 @@ class _PermMixin:
                     if rollback_targets
                     else _empty_revoke_actions()
                 )
-                final_live = self._read_live_perm_state()
+                final_live = self._read_live_perm_state_with_retry(retries=1)
                 rollback_residual = [
                     p for p in rollback_targets if _is_perm_active_in_live(p, final_live)
                 ]
@@ -1885,16 +1942,17 @@ class _PermMixin:
                 "ttl_s": validated_ttl,
                 "status": "active",
             }
-            store.setdefault("leases", {})[lease_id] = lease
-            _perm_lease.prune_historical_leases(store)
-            _perm_lease.save_store_atomic(store, store_path)
-
-            active_count = len(
-                _perm_lease.active_leases_for_scope(
-                    store, serial=serial, user_id=user_id, package_name=pkg
+            with _perm_lease.locked_lease_file(store_path):
+                fresh_store = _perm_lease.load_store(store_path)
+                fresh_store.setdefault("leases", {})[lease_id] = lease
+                _perm_lease.prune_historical_leases(fresh_store)
+                _perm_lease.save_store_atomic(fresh_store, store_path)
+                active_count = len(
+                    _perm_lease.active_leases_for_scope(
+                        fresh_store, serial=serial, user_id=user_id, package_name=pkg
+                    )
                 )
-            )
-            final_live = self._read_live_perm_state()
+            final_live = self._read_live_perm_state_with_retry(retries=1)
 
         return {
             "ok": True,
@@ -1949,18 +2007,18 @@ class _PermMixin:
         if not release_all and not clean_lease_id:
             raise ValueError("Specify lease_id or release_all=True")
 
-        with _perm_lease.locked_lease_file() as store_path:
-            store = _perm_lease.load_store(store_path)
-            serial, user_id, pkg = self._lease_scope()
+        serial, user_id, pkg = self._lease_scope()
+        with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
             now_ts = _perm_lease.current_timestamp()
-
-            expired = _perm_lease.mark_expired_in_scope(
-                store, serial=serial, user_id=user_id, package_name=pkg, now=now_ts
-            )
+            with _perm_lease.locked_lease_file(store_path):
+                store = _perm_lease.load_store(store_path)
+                expired = _perm_lease.mark_expired_in_scope(
+                    store, serial=serial, user_id=user_id, package_name=pkg, now=now_ts
+                )
+                active_now = _perm_lease.active_leases_for_scope(
+                    store, serial=serial, user_id=user_id, package_name=pkg
+                )
             reaped_ids = [str(item["lease_id"]) for item in expired]
-            active_now = _perm_lease.active_leases_for_scope(
-                store, serial=serial, user_id=user_id, package_name=pkg
-            )
 
             if not release_all:
                 target = next(
@@ -1970,11 +2028,10 @@ class _PermMixin:
                 if target is None:
                     candidate_from_reaped = _perm_lease.collected_acquired_for_leases(expired)
                     rev_info = self._finalize_lease_revocations_locked(
-                        store=store,
                         store_path=store_path,
                         candidate_perms=candidate_from_reaped,
                         remaining_active=active_now,
-                        save_store=bool(expired),
+                        expired_ids=reaped_ids,
                     )
                     final_live = rev_info["final_live"]
                     return {
@@ -2025,23 +2082,24 @@ class _PermMixin:
                 for item in released_leases:
                     item["status"] = "released"
 
-            remaining_active = _perm_lease.active_leases_for_scope(
-                store, serial=serial, user_id=user_id, package_name=pkg
-            )
+            released_ids = [str(item["lease_id"]) for item in released_leases]
+            released_id_set = set(released_ids)
+            remaining_active = [
+                item for item in active_now if str(item.get("lease_id")) not in released_id_set
+            ]
             candidate_perms = _perm_lease.collected_acquired_for_leases(
                 [*released_leases, *expired]
             )
             rev_info = self._finalize_lease_revocations_locked(
-                store=store,
                 store_path=store_path,
                 candidate_perms=candidate_perms,
                 remaining_active=remaining_active,
-                save_store=bool(released_leases or expired),
+                expired_ids=reaped_ids,
+                released_ids=released_ids,
                 always_read_live_if_installed=True,
             )
 
         final_live = rev_info["final_live"]
-        released_ids = [str(item["lease_id"]) for item in released_leases]
         environment_clean = bool(rev_info["environment_clean"])
         residual_permissions = list(rev_info["residual_permissions"])
         actions = rev_info["actions"]
@@ -2119,52 +2177,58 @@ class _PermMixin:
         if callable(reconcile_default):
             reconcile_default()
 
-        with _perm_lease.locked_lease_file() as store_path:
-            store = _perm_lease.load_store(store_path)
+        serial, user_id, pkg = self._lease_scope()
+        with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
             reap_info = self._reap_expired_in_locked_store(
-                store, store_path, now_ts=_perm_lease.current_timestamp()
+                store_path, now_ts=_perm_lease.current_timestamp()
             )
-            serial, user_id, pkg = self._lease_scope()
-            active_now = _perm_lease.active_leases_for_scope(
-                store, serial=serial, user_id=user_id, package_name=pkg
-            )
-            target = next(
-                (item for item in active_now if item.get("lease_id") == clean_lease_id),
-                None,
-            )
-            if target is None:
-                return {
-                    "ok": True,
-                    "outcome": "not_found",
-                    "serial": self.serial,
-                    "alias": self.alias,
-                    "package_name": self.pkg,
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                    "data": {
-                        "lease": None,
-                        "lease_id": clean_lease_id,
-                        "reaped_leases": list(reap_info["reaped_lease_ids"]),
-                        "active_lease_count": len(active_now),
-                    },
-                    "error": {
-                        "code": "ERR_LEASE_NOT_FOUND",
-                        "message": (
-                            f"Active permission lease {clean_lease_id!r} not found "
-                            f"for {self.pkg} on {self.serial}"
-                        ),
-                        "details": {
-                            "lease_id": clean_lease_id,
-                            "package_name": self.pkg,
-                            "serial": self.serial,
-                        },
-                    },
-                }
+            with _perm_lease.locked_lease_file(store_path):
+                store = _perm_lease.load_store(store_path)
+                active_now = _perm_lease.active_leases_for_scope(
+                    store, serial=serial, user_id=user_id, package_name=pkg
+                )
+                target = next(
+                    (item for item in active_now if item.get("lease_id") == clean_lease_id),
+                    None,
+                )
+                if target is None:
+                    active_count = len(active_now)
+                    updated_lease = None
+                else:
+                    now_ts = _perm_lease.current_timestamp()
+                    target["ttl_s"] = validated_ttl
+                    target["expires_at"] = now_ts + validated_ttl
+                    _perm_lease.save_store_atomic(store, store_path)
+                    updated_lease = _perm_lease.annotate_lease(target, now=now_ts)
+                    active_count = len(active_now)
 
-            now_ts = _perm_lease.current_timestamp()
-            target["ttl_s"] = validated_ttl
-            target["expires_at"] = now_ts + validated_ttl
-            _perm_lease.save_store_atomic(store, store_path)
-            updated_lease = _perm_lease.annotate_lease(target, now=now_ts)
+        if updated_lease is None:
+            return {
+                "ok": True,
+                "outcome": "not_found",
+                "serial": self.serial,
+                "alias": self.alias,
+                "package_name": self.pkg,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "data": {
+                    "lease": None,
+                    "lease_id": clean_lease_id,
+                    "reaped_leases": list(reap_info["reaped_lease_ids"]),
+                    "active_lease_count": active_count,
+                },
+                "error": {
+                    "code": "ERR_LEASE_NOT_FOUND",
+                    "message": (
+                        f"Active permission lease {clean_lease_id!r} not found "
+                        f"for {self.pkg} on {self.serial}"
+                    ),
+                    "details": {
+                        "lease_id": clean_lease_id,
+                        "package_name": self.pkg,
+                        "serial": self.serial,
+                    },
+                },
+            }
 
         return {
             "ok": True,
@@ -2176,11 +2240,11 @@ class _PermMixin:
             "data": {
                 "lease": updated_lease,
                 "lease_id": clean_lease_id,
-                "expires_at": target["expires_at"],
+                "expires_at": updated_lease["expires_at"],
                 "ttl_s": validated_ttl,
                 "remaining_s": updated_lease["remaining_s"],
                 "reaped_leases": list(reap_info["reaped_lease_ids"]),
-                "active_lease_count": len(active_now),
+                "active_lease_count": active_count,
             },
             "error": None,
         }
@@ -2199,39 +2263,42 @@ class _PermMixin:
         if callable(reconcile_default):
             reconcile_default()
 
-        with _perm_lease.locked_lease_file() as store_path:
-            store = _perm_lease.load_store(store_path)
-            now_ts = _perm_lease.current_timestamp()
-            if reap:
+        serial, user_id, pkg = self._lease_scope()
+        if reap:
+            with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
                 reap_info = self._reap_expired_in_locked_store(
-                    store, store_path, now_ts=now_ts
+                    store_path, now_ts=_perm_lease.current_timestamp()
                 )
-            else:
-                reap_info = {
-                    "reaped_count": 0,
-                    "reaped_lease_ids": [],
-                    "revoked": [],
-                    "revoked_via_self_kill": [],
-                    "appops_denied": [],
-                    "residual_permissions": [],
-                    "environment_clean": True,
-                }
-            serial, user_id, pkg = self._lease_scope()
-            now_view = _perm_lease.current_timestamp()
-            if include_expired:
-                raw_leases = _perm_lease.all_leases_for_scope(
-                    store, serial=serial, user_id=user_id, package_name=pkg
-                )
-            else:
-                raw_leases = _perm_lease.active_leases_for_scope(
-                    store, serial=serial, user_id=user_id, package_name=pkg
-                )
-            annotated = [_perm_lease.annotate_lease(item, now=now_view) for item in raw_leases]
-            active_count = len(
-                _perm_lease.active_leases_for_scope(
-                    store, serial=serial, user_id=user_id, package_name=pkg
-                )
+                with _perm_lease.locked_lease_file(store_path):
+                    store = _perm_lease.load_store(store_path)
+        else:
+            reap_info = {
+                "reaped_count": 0,
+                "reaped_lease_ids": [],
+                "revoked": [],
+                "revoked_via_self_kill": [],
+                "appops_denied": [],
+                "residual_permissions": [],
+                "environment_clean": True,
+            }
+            with _perm_lease.locked_lease_file() as store_path:
+                store = _perm_lease.load_store(store_path)
+
+        now_view = _perm_lease.current_timestamp()
+        if include_expired:
+            raw_leases = _perm_lease.all_leases_for_scope(
+                store, serial=serial, user_id=user_id, package_name=pkg
             )
+        else:
+            raw_leases = _perm_lease.active_leases_for_scope(
+                store, serial=serial, user_id=user_id, package_name=pkg
+            )
+        annotated = [_perm_lease.annotate_lease(item, now=now_view) for item in raw_leases]
+        active_count = len(
+            _perm_lease.active_leases_for_scope(
+                store, serial=serial, user_id=user_id, package_name=pkg
+            )
+        )
 
         environment_clean = bool(reap_info["environment_clean"])
         residual_permissions = list(reap_info["residual_permissions"])
@@ -2276,10 +2343,10 @@ class _PermMixin:
         if callable(reconcile_default):
             reconcile_default()
 
-        with _perm_lease.locked_lease_file() as store_path:
-            store = _perm_lease.load_store(store_path)
+        serial, user_id, pkg = self._lease_scope()
+        with _perm_lease.locked_lease_scope(serial, user_id, pkg) as store_path:
             reap_info = self._reap_expired_in_locked_store(
-                store, store_path, now_ts=_perm_lease.current_timestamp()
+                store_path, now_ts=_perm_lease.current_timestamp()
             )
 
         final_live = reap_info.get("final_live")

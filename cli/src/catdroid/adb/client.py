@@ -154,8 +154,14 @@ class AdbClient:
     def remove_forward_for_socket(self, socket_name: str) -> int:
         return self.transport.remove_forward_for_socket(socket_name)
 
-    def wakeup_provider(self, pkg: str) -> dict[str, Any]:
-        return self.transport.wakeup_provider(pkg)
+    def wakeup_provider(
+        self,
+        pkg: str,
+        *,
+        timeout: float = 20.0,
+        retries: int = 1,
+    ) -> dict[str, Any]:
+        return self.transport.wakeup_provider(pkg, timeout=timeout, retries=retries)
 
     def start_trampoline(
         self,
@@ -163,8 +169,9 @@ class AdbClient:
         launch_id: str,
         *,
         component: str | None = None,
+        wait: bool = False,
     ) -> dict[str, Any]:
-        return self.transport.start_trampoline(pkg, launch_id, component=component)
+        return self.transport.start_trampoline(pkg, launch_id, component=component, wait=wait)
 
     def top_activity(self) -> str | None:
         return self.transport.top_activity()
