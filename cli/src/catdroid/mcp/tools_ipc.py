@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from catdroid.mcp._core import _guard, _intent_spec, mcp_server
 
@@ -35,7 +35,7 @@ def catdroid_activity(
     flags: list[str] | None = None,
     extras: dict[str, Any] | None = None,
     clip_uris: list[str] | None = None,
-    mode: str = "trampoline",
+    mode: Literal["trampoline", "direct"] = "trampoline",
     for_result: bool = False,
     persist_grant: bool = False,
     auto_read_uri: bool = False,
@@ -45,6 +45,7 @@ def catdroid_activity(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -60,6 +61,8 @@ def catdroid_activity(
         clip_uris=clip_uris,
     )
     sess_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -94,7 +97,7 @@ def catdroid_activity(
 )
 @_guard
 def catdroid_broadcast(
-    operation: str = "send",
+    operation: Literal["send", "listen"] = "send",
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -115,11 +118,14 @@ def catdroid_broadcast(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
     sess_kwargs: dict[str, Any] = {"timeout_s": max(10.0, duration_ms / 1000.0 + 10.0)}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -182,7 +188,7 @@ def catdroid_broadcast(
 )
 @_guard
 def catdroid_provider(
-    operation: str,
+    operation: Literal["query", "insert", "update", "delete", "call", "read", "write"],
     uri: str = "",
     serial: str | None = None,
     alias: str | None = None,
@@ -206,6 +212,7 @@ def catdroid_provider(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -214,6 +221,8 @@ def catdroid_provider(
     if not target_uri:
         raise ValueError("catdroid_provider requires uri or authority")
     sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -304,7 +313,7 @@ def catdroid_provider(
 )
 @_guard
 def catdroid_service(
-    operation: str,
+    operation: Literal["start", "stop", "bind", "msg", "handle_list", "handle_release"],
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -324,11 +333,14 @@ def catdroid_service(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
     sess_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -394,7 +406,16 @@ def catdroid_service(
 )
 @_guard
 def catdroid_sink_bait(
-    operation: str,
+    operation: Literal[
+        "sink_events",
+        "sink_clear",
+        "sink_pending_intents",
+        "sink_fire_pending_intent",
+        "bait_provider",
+        "bait_activity",
+        "bait_get",
+        "bait_clear",
+    ],
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -418,12 +439,16 @@ def catdroid_sink_bait(
     result_code: int = -1,
     reply_intent: dict[str, Any] | None = None,
     auto_read_uri: bool = True,
-    target: str = "all",
+    target: Literal["all", "provider", "activity"] = "all",
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
-    session = _srv_mod._session(serial, alias, pkg)
+    sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if op == "sink_events":
         return session.sink_events(limit=limit, since_seq=since_seq, component=component)
@@ -453,7 +478,7 @@ def catdroid_sink_bait(
         return session.bait_set_provider(**bait_kwargs)
     if op == "bait_activity":
         return session.bait_set_activity(
-            result_code=max(0, result_code),
+            result_code=result_code,
             auto_read_uri=auto_read_uri,
             intent_spec=reply_intent,
         )

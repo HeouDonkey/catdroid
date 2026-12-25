@@ -48,7 +48,11 @@ catdroid spawn --alias hunt1 --json
 catdroid spawn --alias hunt1 --force-reinstall --json
 # Explicitly test high-SDK (Android 11+ / 15+) behavior restrictions:
 catdroid spawn --alias sdk35 --target-sdk 35 --queries-pkg com.target.app --json
+# Reconcile live probes / clear cooldown without installing:
+catdroid reconcile --json
+catdroid spawn --reconcile --json
 # Pre-build/install reusable long-lived probes (zero vendor hardcoding):
+catdroid spawn --alias universal --perm-preset universal --build-only --out ./universal.apk --json
 catdroid spawn --alias permbox --perm-preset permbox --build-only --out ./permbox.apk --json
 catdroid spawn --alias normal-all --device-normal-perms --build-only --out ./normal-all.apk --json
 # Note: --perm-preset normal-all is equivalent to --device-normal-perms (scans protectionLevel=normal on device).
@@ -365,8 +369,8 @@ returned as JSON, never raised, and large payloads are trimmed with `_truncated:
 
 - `catdroid_devices` — enumerate devices + doctor diagnostics.
 - `catdroid_device` — `install_apk`, `uninstall_apk`, `lock_state`, `unlock`.
-- `catdroid_spawn` — `spawn` (Reuse-First, default `target_sdk=29`, `permbox`/`normal-all`/`build_only`/`force_reinstall`), `reconcile`, and `despawn`.
-- `catdroid_perm` — `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` (hot-first; zero-reinstall TTL/refcounted Permission Leases with `auto_morph=false` default; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
+- `catdroid_spawn` — `spawn` (Reuse-First, default `target_sdk=29`, `universal`/`permbox`/`normal-all`/`build_only`/`force_reinstall`), `reconcile`, and `despawn`.
+- `catdroid_perm` — `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` (hot-first; zero-reinstall TTL/refcounted Permission Leases with `auto_morph=false` default; large perm lists compacted unless `include_permissions=true`; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
 - `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface`.
 - `catdroid_ui` — `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot`.
 - `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`,

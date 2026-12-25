@@ -228,88 +228,217 @@ def devices(
     _run_with_errors(_run, as_json=opts["json"], title="Connected Devices")
 
 
+@app.command("reconcile")
+def reconcile(
+    ctx: typer.Context,
+    persist: bool = typer.Option(
+        True, "--persist/--no-persist", help="Persist reconciled probe state to state.json"
+    ),
+    serial: SerialOpt = None,
+    user: UserOpt = None,
+    timeout: TimeoutOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Sync local probe state with live installed probes and clear recovered auth cooldowns."""
+    opts = _ctx_opts(ctx, serial=serial, json_out=json_out, timeout=timeout, user=user)
+
+    def _run() -> dict[str, Any]:
+        session_kwargs: dict[str, Any] = {"serial": opts["serial"], "timeout_s": opts["timeout"]}
+        if opts.get("user") is not None:
+            session_kwargs["user_id"] = opts["user"]
+        session = CatDroidSession(**session_kwargs)
+        return session.reconcile_probes(persist=persist)
+
+    _run_with_errors(_run, as_json=opts["json"], title="Reconcile Probes")
+
+
 @app.command()
 def spawn(
     ctx: typer.Context,
-    serial: str | None = typer.Option(None, "-s", "--serial"),
+    serial: str | None = typer.Option(
+        None, "-s", "--serial", help="ADB device serial (or CATDROID_SERIAL)", rich_help_panel="Identity & SDK"
+    ),
     alias: str = typer.Option(
         "default",
         "-a",
         "--alias",
-        help="Persona alias for multi-probe coexistence; derives the package name dev.catdroid.agent.<alias> unless --pkg is given",
+        help="Persona alias; derives dev.catdroid.agent.<alias> unless --pkg is given",
+        rich_help_panel="Identity & SDK",
     ),
     pkg: str | None = typer.Option(
-        None, "--pkg", help="Custom Android package name (default: dev.catdroid.agent.<alias>, derived from --alias)"
+        None,
+        "--pkg",
+        help="Custom Android package name (overrides alias-derived package)",
+        rich_help_panel="Identity & SDK",
     ),
-    min_sdk: int = typer.Option(29, "--min-sdk"),
+    user: int | None = typer.Option(
+        None,
+        "--user",
+        help="Android user id (e.g. work profile) to install into",
+        rich_help_panel="Identity & SDK",
+    ),
+    min_sdk: int = typer.Option(
+        29, "--min-sdk", help="Manifest minSdkVersion", rich_help_panel="Identity & SDK"
+    ),
     target_sdk: int = typer.Option(
         29,
         "--target-sdk",
-        help="Target SDK version (default 29 for full package visibility without <queries>; pass 35/37 to test high-SDK restrictions)",
+        help="Target SDK (default 29 for full visibility without <queries>; pass 35/37 for high-SDK limits)",
+        rich_help_panel="Identity & SDK",
     ),
-    version_code: int = typer.Option(1, "--version-code"),
-    version_name: str = typer.Option("0.1.0", "--version-name"),
-    label: str = typer.Option("CatDroid", "--label"),
-    debuggable: bool = typer.Option(False, "--debuggable"),
-    shared_user_id: str | None = typer.Option(None, "--shared-user-id"),
-    perm: list[str] = typer.Option([], "--perm", help="Add <uses-permission> (supports shorthand like CAMERA; repeatable)"),
-    perm_preset: list[str] = typer.Option([], "--perm-preset", help="Add composable permission preset (e.g. network,contacts; repeatable)"),
-    custom_perm: list[str] = typer.Option([], "--custom-perm", help="Add <permission name[:level]> (repeatable)"),
-    grant: bool = typer.Option(False, "--grant/--no-grant", help="Auto-grant declared runtime and AppOps permissions after install"),
-    auto_confirm: bool = typer.Option(True, "--auto-confirm/--no-auto-confirm", help="Auto-tap safe OEM/Play Protect confirmation dialogs during install"),
-    reinstall_on_conflict: bool = typer.Option(True, "--reinstall-on-conflict/--no-reinstall-on-conflict", help="Uninstall conflicting existing package and retry on signature/downgrade mismatch"),
-    queries_pkg: list[str] = typer.Option([], "--queries-pkg", help="Add <queries><package> visibility (does NOT grant permissions; repeatable)"),
-    queries_action: list[str] = typer.Option([], "--queries-action", help="Add <queries><intent><action> visibility (does NOT grant permissions)"),
-    queries_authority: list[str] = typer.Option([], "--queries-authority", help="Add <queries><provider> visibility (does NOT grant permissions)"),
-    meta: list[str] = typer.Option([], "--meta", help="Add <meta-data name=value> (repeatable)"),
-    activity_filter: list[str] = typer.Option([], "--activity-filter", help="Inject <intent-filter> into ProbeActivity"),
-    receiver_filter: list[str] = typer.Option([], "--receiver-filter", help="Inject <intent-filter> into ProbeReceiver"),
-    service_filter: list[str] = typer.Option([], "--service-filter", help="Inject <intent-filter> into ProbeService"),
-    authority: str | None = typer.Option(None, "--authority", help="Override ProbeProvider authority"),
+    version_code: int = typer.Option(
+        1, "--version-code", help="Manifest versionCode", rich_help_panel="Identity & SDK"
+    ),
+    version_name: str = typer.Option(
+        "0.1.0", "--version-name", help="Manifest versionName", rich_help_panel="Identity & SDK"
+    ),
+    label: str = typer.Option(
+        "CatDroid", "--label", help="Application display label", rich_help_panel="Identity & SDK"
+    ),
+    debuggable: bool = typer.Option(
+        False, "--debuggable", help="Mark android:debuggable=true", rich_help_panel="Identity & SDK"
+    ),
+    shared_user_id: str | None = typer.Option(
+        None, "--shared-user-id", help="Manifest android:sharedUserId", rich_help_panel="Identity & SDK"
+    ),
+    perm: list[str] = typer.Option(
+        [],
+        "--perm",
+        help="Add <uses-permission> (shorthand like CAMERA supported; repeatable)",
+        rich_help_panel="Permissions",
+    ),
+    perm_preset: list[str] = typer.Option(
+        [],
+        "--perm-preset",
+        help="Preset(s): universal, normal-all, permbox, network, contacts, etc. (repeatable)",
+        rich_help_panel="Permissions",
+    ),
+    custom_perm: list[str] = typer.Option(
+        [],
+        "--custom-perm",
+        help="Add <permission name[:level]> (repeatable)",
+        rich_help_panel="Permissions",
+    ),
+    device_normal_perms: bool = typer.Option(
+        False,
+        "--device-normal-perms",
+        help="Scan device generically and declare all protectionLevel=normal permissions",
+        rich_help_panel="Permissions",
+    ),
+    grant: bool = typer.Option(
+        False,
+        "--grant/--no-grant",
+        help="Auto-grant declared runtime and AppOps permissions after install",
+        rich_help_panel="Permissions",
+    ),
+    queries_pkg: list[str] = typer.Option(
+        [],
+        "--queries-pkg",
+        help="Add <queries><package> visibility (never grants permissions; repeatable)",
+        rich_help_panel="Visibility & Manifest",
+    ),
+    queries_action: list[str] = typer.Option(
+        [],
+        "--queries-action",
+        help="Add <queries><intent><action> visibility (never grants permissions)",
+        rich_help_panel="Visibility & Manifest",
+    ),
+    queries_authority: list[str] = typer.Option(
+        [],
+        "--queries-authority",
+        help="Add <queries><provider> visibility (never grants permissions)",
+        rich_help_panel="Visibility & Manifest",
+    ),
+    meta: list[str] = typer.Option(
+        [], "--meta", help="Add <meta-data name=value> (repeatable)", rich_help_panel="Visibility & Manifest"
+    ),
+    activity_filter: list[str] = typer.Option(
+        [], "--activity-filter", help="Inject <intent-filter> into ProbeActivity", rich_help_panel="Visibility & Manifest"
+    ),
+    receiver_filter: list[str] = typer.Option(
+        [], "--receiver-filter", help="Inject <intent-filter> into ProbeReceiver", rich_help_panel="Visibility & Manifest"
+    ),
+    service_filter: list[str] = typer.Option(
+        [], "--service-filter", help="Inject <intent-filter> into ProbeService", rich_help_panel="Visibility & Manifest"
+    ),
+    authority: str | None = typer.Option(
+        None, "--authority", help="Override ProbeProvider authority", rich_help_panel="Visibility & Manifest"
+    ),
     probe_task_affinity: str | None = typer.Option(
-        None, "--probe-task-affinity", help="Override ProbeActivity taskAffinity (\"\" for none)"
+        None,
+        "--probe-task-affinity",
+        help="Override ProbeActivity taskAffinity (\"\" for none)",
+        rich_help_panel="Visibility & Manifest",
     ),
     probe_launch_mode: str | None = typer.Option(
         None,
         "--probe-launch-mode",
         help="ProbeActivity launchMode: standard | singleTop | singleTask | singleInstance",
+        rich_help_panel="Visibility & Manifest",
     ),
-    sink_read_perm: str | None = typer.Option(None, "--sink-read-perm", help="ProbeProvider android:readPermission"),
-    sink_write_perm: str | None = typer.Option(None, "--sink-write-perm", help="ProbeProvider android:writePermission"),
-    fresh_key: bool = typer.Option(False, "--fresh-key", help="Sign with an ephemeral fresh RSA keypair"),
+    sink_read_perm: str | None = typer.Option(
+        None, "--sink-read-perm", help="ProbeProvider android:readPermission", rich_help_panel="Visibility & Manifest"
+    ),
+    sink_write_perm: str | None = typer.Option(
+        None, "--sink-write-perm", help="ProbeProvider android:writePermission", rich_help_panel="Visibility & Manifest"
+    ),
+    reconcile_only: bool = typer.Option(
+        False,
+        "--reconcile",
+        help="Sync state.json with live installed probes and clear recovered cooldown (no install)",
+        rich_help_panel="Install & Output",
+    ),
+    auto_confirm: bool = typer.Option(
+        True,
+        "--auto-confirm/--no-auto-confirm",
+        help="Auto-tap safe installer confirmation dialogs during install",
+        rich_help_panel="Install & Output",
+    ),
+    reinstall_on_conflict: bool = typer.Option(
+        True,
+        "--reinstall-on-conflict/--no-reinstall-on-conflict",
+        help="Uninstall conflicting package and retry on signature/downgrade mismatch",
+        rich_help_panel="Install & Output",
+    ),
+    fresh_key: bool = typer.Option(
+        False, "--fresh-key", help="Sign with an ephemeral fresh RSA keypair", rich_help_panel="Install & Output"
+    ),
     force_reinstall: bool = typer.Option(
         False,
         "--force-reinstall",
         help="Bypass Reuse-First matching and force rebuild + adb install",
-    ),
-    device_normal_perms: bool = typer.Option(
-        False,
-        "--device-normal-perms",
-        help="Scan the device generically and declare all protectionLevel=normal permissions",
+        rich_help_panel="Install & Output",
     ),
     build_only: bool = typer.Option(
         False,
         "--build-only",
         help="Build and sign the probe APK to disk without running adb install",
+        rich_help_panel="Install & Output",
     ),
     out: Path | None = typer.Option(
-        None,
-        "--out",
-        help="Output APK file path when using --build-only",
+        None, "--out", help="Output APK file path when using --build-only", rich_help_panel="Install & Output"
     ),
     install_timeout: float = typer.Option(
         35.0,
         "--install-timeout",
-        help="Seconds to wait for adb install (auto-confirm handles safe installer prompts automatically)",
+        help="Seconds to wait for adb install",
+        rich_help_panel="Install & Output",
     ),
     unlock_pin_file: str | None = typer.Option(
         None,
         "--unlock-pin-file",
-        help="Read the lockscreen PIN from this file ('-' = stdin) to unlock the device before install (never logged)",
+        help="Read lockscreen PIN from file ('-' = stdin) to unlock before install (never logged)",
+        rich_help_panel="Install & Output",
     ),
-    bypass_low_target_sdk: bool | None = typer.Option(None, "--bypass-low-target-sdk/--no-bypass-low-target-sdk"),
-    user: int | None = typer.Option(None, "--user", help="Android user id (e.g. work profile) to install into"),
-    json_out: bool = typer.Option(False, "--json"),
+    bypass_low_target_sdk: bool | None = typer.Option(
+        None,
+        "--bypass-low-target-sdk/--no-bypass-low-target-sdk",
+        help="Force or disable --bypass-low-target-sdk-block on adb install",
+        rich_help_panel="Install & Output",
+    ),
+    json_out: bool = typer.Option(
+        False, "--json", help="Emit structured JSON output", rich_help_panel="Install & Output"
+    ),
 ) -> None:
     """Synthesize a custom-manifest CatDroid probe APK in pure Python, sign v2, install, and verify ping."""
     from catdroid.spawn import (
@@ -322,17 +451,19 @@ def spawn(
     resolved_pkg = pkg if pkg else derive_package_for_alias(alias)
 
     def _run() -> dict[str, Any]:
-        static_presets, dynamic_presets = split_dynamic_presets(perm_preset)
-        want_universal = "universal" in dynamic_presets
-        want_device_normal = bool(
-            device_normal_perms or "normal-all" in dynamic_presets or want_universal
-        )
         session_kwargs: dict[str, Any] = {
             "serial": opts["serial"], "pkg": resolved_pkg, "timeout_s": opts["timeout"]
         }
         if opts.get("user") is not None:
             session_kwargs["user_id"] = opts["user"]
         session = CatDroidSession(**session_kwargs)
+        if reconcile_only:
+            return session.reconcile_probes()
+        static_presets, dynamic_presets = split_dynamic_presets(perm_preset)
+        want_universal = "universal" in dynamic_presets
+        want_device_normal = bool(
+            device_normal_perms or "normal-all" in dynamic_presets or want_universal
+        )
         extra_perms = list(perm)
         if want_device_normal:
             extra_perms = [

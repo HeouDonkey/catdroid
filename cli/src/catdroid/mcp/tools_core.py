@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Literal
 
-from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
+from catdroid.mcp._core import (
+    _DEFAULT_PKG,
+    _compact_mapping_permissions,
+    _compact_probe_record,
+    _guard,
+    _track_session,
+    mcp_server,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Devices / doctor
@@ -15,21 +22,52 @@ from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
 def _compact_spawn_response(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return payload
-    apk = payload.get("apk")
-    if not isinstance(apk, dict):
+    out = dict(payload)
+    apk = out.get("apk")
+    if isinstance(apk, dict):
+        apk_out = _compact_mapping_permissions(apk, ("permissions",))
+        spec = apk_out.get("manifest_spec")
+        if isinstance(spec, dict):
+            # AXML writes label and versionName even when empty. An explicit empty
+            # taskAffinity clears the affinity that the activity would otherwise inherit.
+            preserve_empty = {
+                "label",
+                "version_name",
+                "probe_activity_task_affinity",
+                "task_affinity",
+            }
+            compact_spec = {
+                key: value
+                for key, value in spec.items()
+                if value not in (None, [], {}) and (value != "" or key in preserve_empty)
+            }
+            apk_out["manifest_spec"] = _compact_mapping_permissions(
+                compact_spec, ("permissions",)
+            )
+        out["apk"] = apk_out
+    for rec_key in ("state", "removed_state"):
+        if isinstance(out.get(rec_key), dict):
+            out[rec_key] = _compact_probe_record(out[rec_key])
+    if isinstance(out.get("data"), dict):
+        out["data"] = _compact_mapping_permissions(out["data"], ("permissions",))
+    return out
+
+
+def _compact_perm_response(
+    payload: dict[str, Any],
+    *,
+    include_permissions: bool,
+    keys: tuple[str, ...],
+) -> dict[str, Any]:
+    if include_permissions or not isinstance(payload, dict):
         return payload
-    spec = apk.get("manifest_spec")
-    if not isinstance(spec, dict):
+    data = payload.get("data")
+    if not isinstance(data, dict):
         return payload
-    # AXML writes label and versionName even when empty. An explicit empty
-    # taskAffinity clears the affinity that the activity would otherwise inherit.
-    preserve_empty = {"label", "version_name", "probe_activity_task_affinity", "task_affinity"}
-    compact_spec = {
-        key: value
-        for key, value in spec.items()
-        if value not in (None, [], {}) and (value != "" or key in preserve_empty)
-    }
-    return {**payload, "apk": {**apk, "manifest_spec": compact_spec}}
+    compact_data = _compact_mapping_permissions(data, keys)
+    if compact_data == data:
+        return payload
+    return {**payload, "data": compact_data}
 
 
 @mcp_server.tool(
@@ -96,7 +134,7 @@ def catdroid_devices(
 )
 @_guard
 def catdroid_device(
-    action: str,
+    action: Literal["install_apk", "uninstall_apk", "unlock", "lock_state"],
     serial: str | None = None,
     user_id: int | None = None,
     apk_path: str | None = None,
@@ -120,7 +158,7 @@ def catdroid_device(
         if not apk_path:
             raise ValueError("apk_path is required when action='install_apk'")
         explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
-        session = _srv_mod.CatDroidSession(**session_kwargs)
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         install_kwargs: dict[str, Any] = {
             "package_name": explicit_pkg,
             "bypass_low_target_sdk": bypass_low_target_sdk,
@@ -137,17 +175,17 @@ def catdroid_device(
         target_pkg = (pkg or "").strip()
         if not target_pkg:
             raise ValueError("pkg is required when action='uninstall_apk'")
-        session = _srv_mod.CatDroidSession(**session_kwargs)
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         return session.uninstall_apk(target_pkg)
 
     if op == "lock_state":
-        session = _srv_mod.CatDroidSession(**session_kwargs)
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         return session.lock_state()
 
     if op == "unlock":
         if not unlock_pin_file:
             raise ValueError("unlock_pin_file is required when action='unlock'")
-        session = _srv_mod.CatDroidSession(**session_kwargs)
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         return session.unlock_device(pin_file=unlock_pin_file)
 
     raise ValueError(
@@ -168,8 +206,10 @@ def catdroid_device(
         "<queries>; pass target_sdk=35/37 explicitly when testing high-SDK limits). Before building "
         "or calling adb install, spawn reconciles live installed probes and reuses any compatible "
         "probe (returning reused=true, reused_reason) unless force_reinstall=true or fresh_key=true. "
-        "Pre-built reusable options: perm_presets=['permbox'] (common AOSP normal/dangerous/special "
-        "perms) or perm_presets=['normal-all'] / include_device_normal_perms=true (generic scan of "
+        "Pre-built reusable options: perm_presets=['universal'] (device normal + dangerous "
+        "+ AOSP special perms, excluding dangerous health.* by default for fast self-revoke), "
+        "perm_presets=['permbox'] (common AOSP normal/dangerous/special perms), or "
+        "perm_presets=['normal-all'] / include_device_normal_perms=true (generic scan of "
         "protectionLevel=normal permissions on this device). build_only=true writes the signed APK "
         "to output_path without calling adb install. If ERR_INSTALL_REQUIRES_AUTH trips the device "
         "cooldown (CATDROID_INSTALL_AUTH_COOLDOWN_S, default 600s), new installs fail fast with "
@@ -181,7 +221,7 @@ def catdroid_device(
 )
 @_guard
 def catdroid_spawn(
-    action: str = "spawn",
+    action: Literal["spawn", "reconcile", "despawn"] = "spawn",
     serial: str | None = None,
     alias: str = "default",
     pkg: str | None = None,
@@ -214,6 +254,7 @@ def catdroid_spawn(
     include_device_normal_perms: bool = False,
     build_only: bool = False,
     output_path: str | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
     from catdroid.spawn import (
@@ -230,7 +271,10 @@ def catdroid_spawn(
         want_device_normal = bool(
             include_device_normal_perms or "normal-all" in dynamic_presets or want_universal
         )
-        session = _srv_mod.CatDroidSession(serial=serial, pkg=resolved_pkg)
+        session_kwargs: dict[str, Any] = {"serial": serial, "pkg": resolved_pkg}
+        if user_id is not None:
+            session_kwargs["user_id"] = user_id
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         extra_perms = list(permissions or [])
         if want_device_normal:
             extra_perms = [
@@ -292,14 +336,20 @@ def catdroid_spawn(
         return _compact_spawn_response(session.spawn(spec, **spawn_kwargs))
 
     if op == "reconcile":
-        session = _srv_mod.CatDroidSession(serial=serial)
+        session_kwargs = {"serial": serial}
+        if user_id is not None:
+            session_kwargs["user_id"] = user_id
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         return session.reconcile_probes()
 
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.
         explicit_pkg = pkg if pkg and pkg != _DEFAULT_PKG else None
-        session = _srv_mod.CatDroidSession(serial=serial, pkg=explicit_pkg, alias=alias)
-        return session.despawn(alias=alias, pkg=explicit_pkg)
+        session_kwargs = {"serial": serial, "pkg": explicit_pkg, "alias": alias}
+        if user_id is not None:
+            session_kwargs["user_id"] = user_id
+        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
+        return _compact_spawn_response(session.despawn(alias=alias, pkg=explicit_pkg))
 
     raise ValueError("catdroid_spawn action must be 'spawn', 'reconcile', or 'despawn'")
 
@@ -328,12 +378,29 @@ def catdroid_spawn(
         "release_all=true), 'lease_renew' extends TTL, 'lease_list' lists leases (reaping expired "
         "ones when reap=true), and 'lease_reap' reaps expired leases and revokes orphaned "
         "permissions. Silent auto-morph reinstalls are blocked during ERR_INSTALL_REQUIRES_AUTH "
-        "cooldown or when CATDROID_NO_AUTO_MORPH=1, returning available probes to reuse instead."
+        "cooldown or when CATDROID_NO_AUTO_MORPH=1, returning available probes to reuse instead. "
+        "Large permission lists (>25 items) are compacted to *_count by default; pass "
+        "include_permissions=true to return full arrays."
     ),
 )
 @_guard
 def catdroid_perm(
-    action: str = "status",
+    action: Literal[
+        "presets",
+        "scan_normal",
+        "scan_dangerous",
+        "reset",
+        "status",
+        "grant",
+        "revoke",
+        "set",
+        "request",
+        "lease_acquire",
+        "lease_release",
+        "lease_renew",
+        "lease_list",
+        "lease_reap",
+    ] = "status",
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -354,6 +421,8 @@ def catdroid_perm(
     reap: bool = True,
     include_expired: bool = False,
     release_all: bool = False,
+    user_id: int | None = None,
+    include_permissions: bool = False,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -361,40 +430,60 @@ def catdroid_perm(
     if op == "presets":
         return _srv_mod.CatDroidSession.perm_presets()
 
-    session = _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s)
+    sess_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
+    compact_keys = ("declared", "granted", "denied", "kept_normal_permissions")
     if op == "scan_normal":
         return session.list_normal_permissions()
     if op == "scan_dangerous":
         return session.list_dangerous_permissions()
     if op == "reset":
-        return session.perm_reset()
+        return _compact_perm_response(
+            session.perm_reset(), include_permissions=include_permissions, keys=compact_keys
+        )
     if op == "status":
-        return session.perm_status()
+        return _compact_perm_response(
+            session.perm_status(), include_permissions=include_permissions, keys=compact_keys
+        )
     if op == "grant":
-        return session.perm_grant(
-            perms=permissions,
-            presets=presets,
-            auto_morph=True if auto_morph is None else auto_morph,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
+        return _compact_perm_response(
+            session.perm_grant(
+                perms=permissions,
+                presets=presets,
+                auto_morph=True if auto_morph is None else auto_morph,
+                auto_confirm=auto_confirm,
+                install_timeout=install_timeout,
+            ),
+            include_permissions=include_permissions,
+            keys=compact_keys,
         )
     if op == "revoke":
-        return session.perm_revoke(
-            perms=permissions,
-            presets=presets,
-            revoke_all=revoke_all,
-            auto_morph=True if auto_morph is None else auto_morph,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
+        return _compact_perm_response(
+            session.perm_revoke(
+                perms=permissions,
+                presets=presets,
+                revoke_all=revoke_all,
+                auto_morph=True if auto_morph is None else auto_morph,
+                auto_confirm=auto_confirm,
+                install_timeout=install_timeout,
+            ),
+            include_permissions=include_permissions,
+            keys=compact_keys,
         )
     if op == "set":
-        return session.perm_set(
-            perms=permissions,
-            presets=presets,
-            grant=grant,
-            auto_morph=True if auto_morph is None else auto_morph,
-            auto_confirm=auto_confirm,
-            install_timeout=install_timeout,
+        return _compact_perm_response(
+            session.perm_set(
+                perms=permissions,
+                presets=presets,
+                grant=grant,
+                auto_morph=True if auto_morph is None else auto_morph,
+                auto_confirm=auto_confirm,
+                install_timeout=install_timeout,
+            ),
+            include_permissions=include_permissions,
+            keys=compact_keys,
         )
     if op == "request":
         return session.perm_request(
@@ -408,22 +497,30 @@ def catdroid_perm(
             observe_pkg=observe_pkg,
         )
     if op == "lease_acquire":
-        return session.perm_lease_acquire(
-            perms=permissions,
-            presets=presets,
-            ttl_s=ttl_s,
-            owner=owner,
-            reason=reason,
-            auto_confirm=auto_confirm,
-            auto_morph=False if auto_morph is None else auto_morph,
-            install_timeout=install_timeout,
+        return _compact_perm_response(
+            session.perm_lease_acquire(
+                perms=permissions,
+                presets=presets,
+                ttl_s=ttl_s,
+                owner=owner,
+                reason=reason,
+                auto_confirm=auto_confirm,
+                auto_morph=False if auto_morph is None else auto_morph,
+                install_timeout=install_timeout,
+            ),
+            include_permissions=include_permissions,
+            keys=compact_keys,
         )
     if op == "lease_release":
         if not release_all and not (lease_id or "").strip():
             raise ValueError(
                 "lease_id is required when action='lease_release' unless release_all=True"
             )
-        return session.perm_lease_release(lease_id, release_all=release_all)
+        return _compact_perm_response(
+            session.perm_lease_release(lease_id, release_all=release_all),
+            include_permissions=include_permissions,
+            keys=compact_keys,
+        )
     if op == "lease_renew":
         if not (lease_id or "").strip():
             raise ValueError("lease_id is required when action='lease_renew'")
@@ -431,7 +528,9 @@ def catdroid_perm(
     if op == "lease_list":
         return session.perm_lease_list(include_expired=include_expired, reap=reap)
     if op == "lease_reap":
-        return session.perm_lease_reap()
+        return _compact_perm_response(
+            session.perm_lease_reap(), include_permissions=include_permissions, keys=compact_keys
+        )
     raise ValueError(
         "catdroid_perm action must be 'presets', 'scan_normal', 'scan_dangerous', 'reset', "
         "'status', 'grant', 'revoke', 'set', 'request', 'lease_acquire', 'lease_release', "
@@ -451,12 +550,13 @@ def catdroid_perm(
         "facts; mode='vis_packages' | 'vis_package' | 'vis_resolve' inspect what the sandbox can "
         "see and resolve; mode='fs' probes paths/permissions/content; mode='surface' merges "
         "host dumpsys metadata, the sandbox visibility diff, and (with_manifest=true) the decoded "
-        "APK manifest (defined permissions, path permissions, deeplinks) for one package."
+        "APK manifest (defined permissions, path permissions, deeplinks) for one package. "
+        "mode='env' compacts large (>25) permission arrays to *_count unless include_permissions=true."
     ),
 )
 @_guard
 def catdroid_recon(
-    mode: str,
+    mode: Literal["env", "vis_packages", "vis_package", "vis_resolve", "fs", "surface"],
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -467,7 +567,7 @@ def catdroid_recon(
     paths: list[str] | None = None,
     read_bytes: int = 0,
     list_dir: bool = False,
-    resolve_kind: str = "activity",
+    resolve_kind: Literal["activity", "service", "receiver", "provider"] = "activity",
     action: str = "",
     data_uri: str = "",
     mime_type: str = "",
@@ -477,6 +577,8 @@ def catdroid_recon(
     with_manifest: bool = True,
     observe: bool = False,
     observe_pkg: str | None = None,
+    user_id: int | None = None,
+    include_permissions: bool = False,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -494,10 +596,17 @@ def catdroid_recon(
             "vis_resolve, fs, surface"
         )
 
-    session = _srv_mod._session(serial, alias, pkg)
+    sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
     if kind == "env":
-        return session.env(observe=observe, observe_pkg=observe_pkg)
+        return _compact_perm_response(
+            session.env(observe=observe, observe_pkg=observe_pkg),
+            include_permissions=include_permissions,
+            keys=("requested_permissions", "granted_permissions"),
+        )
     if kind == "vis_packages":
         return session.vis_packages(
             filter_str=filter_str,

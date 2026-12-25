@@ -106,8 +106,13 @@ export CATDROID_SERIAL=<your-device-serial>   # optional if only one device is a
 # 1. Verify toolchain & connected device readiness
 uv run catdroid doctor --json
 
-# 2. Synthesize, sign, install, and ping a zero-permission probe persona
+# 2. Synthesize, sign, install, and ping a zero-permission probe persona (target_sdk=29 default)
 uv run catdroid spawn --alias hunt1 --json
+
+# Optional: install one reusable universal probe once and toggle perms via zero-reinstall leases
+# uv run catdroid spawn --alias universal --perm-preset universal --json
+# uv run catdroid perm lease acquire CAMERA --ttl 120 --alias universal --json
+# uv run catdroid perm reset --alias universal --json
 
 # 3. Map target attack surface (dumpsys + parsed manifest + sandbox visibility diff)
 uv run catdroid surface com.target.app --json
@@ -165,14 +170,15 @@ Every command returns a consistent JSON envelope when `--json` is passed. When a
 ```python
 from catdroid import CatDroidSession, ManifestSpec
 
-session = CatDroidSession(alias="hunt1", pkg="dev.catdroid.demo")
-spec = ManifestSpec(package_name="dev.catdroid.demo", target_sdk=35)
-try:
-    session.spawn(spec, alias="hunt1", install_timeout=60.0)
-    print(session.env()["data"]["selinux_context"])
-    print(session.surface("com.target.app")["data"]["resolver_components"])
-finally:
-    session.despawn(alias="hunt1", pkg="dev.catdroid.demo")
+with CatDroidSession(alias="hunt1", pkg="dev.catdroid.demo") as session:
+    spec = ManifestSpec(package_name="dev.catdroid.demo", target_sdk=29)
+    try:
+        session.spawn(spec, alias="hunt1", install_timeout=60.0)
+        print(session.env()["data"]["selinux_context"])
+        print(session.surface("com.target.app")["data"]["resolver_components"])
+        # Optional on a universal probe: with session.perm_lease(["CAMERA"], ttl_s=60): ...
+    finally:
+        session.despawn(alias="hunt1", pkg="dev.catdroid.demo")
 ```
 
 Run the full walkthrough: `python examples/sdk_quickstart.py [serial] [target_package]`.
@@ -214,6 +220,6 @@ Read **[`docs/MCP.md`](docs/MCP.md)** for all **16 orthogonal tools** (`catdroid
 
 ## Safety & License
 
-- **Authorized security testing only.** CatDroid installs a real probe APK on the target device; use only devices you own or have explicit permission to test, prefer `targetSdk >= 30`, isolate investigations with `--alias`, and always run `catdroid despawn` afterward.
+- **Authorized security testing only.** CatDroid installs a real probe APK on the target device; use only devices you own or have explicit permission to test, keep probes scoped (default `targetSdk=29` Reuse-First for unrestricted package visibility without `<queries>`, or pass `targetSdk=35`/`37` explicitly when testing high-SDK limits), isolate investigations with `--alias`, and always run `catdroid despawn` afterward.
 - Guarded UI confirmation (`catdroid ui confirm` / `--auto-confirm`) only taps safe installer/permission prompts and immediately aborts (`ERR_INSTALL_REQUIRES_AUTH`) if credential/account prompts appear.
 - Licensed under the [MIT License](LICENSE).

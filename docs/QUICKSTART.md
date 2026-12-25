@@ -31,8 +31,15 @@ catdroid unlock --unlock-pin-file ./pin.txt --json   # wake + unlock PIN (file o
 Synthesize a morphed third-party probe APK in pure Python, sign it with APK v2, install it, and verify the wakeup ping:
 
 ```bash
-# Default zero-permission probe persona (package: dev.catdroid.agent.hunt1)
+# Default zero-permission probe persona (target_sdk=29 for full package visibility; package: dev.catdroid.agent.hunt1)
 catdroid spawn --alias hunt1 --json
+
+# Single-install reusable universal probe (device normal + dangerous + AOSP special, no -g)
+catdroid spawn --alias universal --perm-preset universal --json
+
+# Sync local state.json with live installed probes and clear recovered install-auth cooldown
+catdroid reconcile --json
+catdroid spawn --reconcile --json
 
 # Probe with presets, auto-granted runtime permissions, and lockscreen unlock if needed
 catdroid spawn --alias hunt2 --perm-preset network,contacts --grant --json
@@ -40,21 +47,32 @@ catdroid spawn --alias hunt2 --unlock-pin-file ./pin.txt --json
 ```
 
 Useful manifest morphing flags for `catdroid spawn`:
-- `--perm <PERMISSION>` / `--perm-preset <names>` / `--grant`: request & grant permissions (`perm presets` lists all 15 presets + AppOps).
+- `--perm <PERMISSION>` / `--perm-preset <names>` / `--grant`: request & grant permissions (`perm presets` lists all 17 static presets + AppOps; dynamic presets `normal-all` and `universal` scan the connected device).
+- `--target-sdk`: defaults to `29` (full Android 10–17 package visibility without `<queries>`); pass `35`/`37` explicitly only when testing high-SDK limits.
 - `--queries-pkg <pkg>` / `--queries-action <act>` / `--queries-authority <auth>`: declare Android 11+ `<queries>` package visibility (**visibility only — never grants access permissions**).
 - `--probe-task-affinity`, `--probe-launch-mode`, `--sink-read-perm`, `--sink-write-perm`: customize probe component & bait attributes.
 - `--auto-confirm`: tap safe installer/permission dialogs via UI automation (`ERR_INSTALL_REQUIRES_AUTH` if credentials appear).
 - `--fresh-key`: generate a new signing key to test signature-mismatch scenarios.
 
-Inspect or adjust permissions dynamically after `spawn`:
+Inspect, reset, or lease permissions dynamically after `spawn` (zero reinstall on `universal`):
 
 ```bash
 catdroid perm presets --json
+catdroid perm scan-normal --json                                       # scan protectionLevel=normal perms
+catdroid perm scan-dangerous --json                                    # scan protectionLevel=dangerous perms
 catdroid perm status --alias hunt1 --json
-catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --alias hunt1 --json   # reports OS auto_added_permissions
-catdroid perm request READ_CONTACTS --alias hunt1 --json              # real Activity.requestPermissions() flow
+catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --alias hunt1 --json    # reports OS auto_added_permissions
+catdroid perm request READ_CONTACTS --alias hunt1 --json               # real Activity.requestPermissions() flow
 catdroid perm revoke --all --alias hunt1 --json
 catdroid perm set --preset zero --alias hunt1 --json
+catdroid perm reset --alias universal --json                           # zero-reinstall reset + clear active leases
+
+# TTL-backed, refcounted zero-reinstall Permission Leases (auto_morph disabled by default)
+catdroid perm lease acquire CAMERA --ttl 120 --owner hunt1 --reason "audit" --alias universal --json
+catdroid perm lease list --alias universal --json                      # reaps expired leases by default
+catdroid perm lease renew <lease_id> --ttl 180 --alias universal --json
+catdroid perm lease reap --alias universal --json                      # reap expired leases & revoke orphans
+catdroid perm lease release <lease_id> --alias universal --json        # or --all
 ```
 
 Always clean up when finished and verify zero residual probe state:
@@ -73,7 +91,7 @@ adb forward --list                            # expect empty
 catdroid env --json                           # probe uid, pid, SELinux context, permissions, sandbox dirs
 catdroid vis packages --filter com.target --json
 catdroid vis package com.target.app --json
-catdroid vis resolve --action android.intent.action.VIEW --data myapp://home --json
+catdroid vis resolve --action android.intent.action.VIEW --data-uri myapp://home --json
 catdroid vis deeplinks com.target.app --limit 25 --json
 catdroid surface com.target.app --json        # merges dumpsys + AXML manifest + sandbox visibility diff
 ```
@@ -88,7 +106,7 @@ Use `--observe`, `--observe-pkg <pkg>`, `--observe-delay-ms <ms>`, and `--observ
 
 ```bash
 catdroid activity start --component com.target/.SecretActivity --for-result --persist-grant --auto-read-uri --json
-catdroid activity start --action android.intent.action.VIEW --data "myapp://open?id=1" --observe --observe-pkg com.target.app --observe-delay-ms 400 --json
+catdroid activity start --action android.intent.action.VIEW --data-uri "myapp://open?id=1" --observe --observe-pkg com.target.app --observe-delay-ms 400 --json
 ```
 
 ### Broadcasts
@@ -104,9 +122,9 @@ catdroid broadcast listen --action com.target.ACTION --duration-ms 8000 --json
 catdroid provider audit content://com.target.provider --check-write --json
 catdroid provider query content://com.target.provider/secret --observe --observe-pkg com.target.app --observe-delay-ms 300 --observe-filter MyTag --json
 catdroid provider call content://com.target.provider/item/1 --method getSecret --json   # positional or --uri
-catdroid provider insert content://com.target.provider/items --value "k=s:v" --json
-catdroid provider update content://com.target.provider/items --where "id=1" --value "k=s:v2" --json
-catdroid provider delete content://com.target.provider/items --where "id=1" --json
+catdroid provider insert content://com.target.provider/items --values "k=s:v" --json
+catdroid provider update content://com.target.provider/items --selection "id=1" --values "k=s:v2" --json
+catdroid provider delete content://com.target.provider/items --selection "id=1" --json
 catdroid provider read content://com.target.provider/file/1 --json
 catdroid provider write content://com.target.provider/file/1 --text "test" --json
 ```
@@ -192,7 +210,7 @@ public static JSONObject run(dev.catdroid.agent.api.ProbeContext ctx)
 catdroid ui confirm --kind auto --json         # tap safe install/permission popups
 catdroid ui dump --clickable-only --json       # dump foreground UI tree
 catdroid ui tap --text Allow --wait 5 --json   # selector or coordinate tap
-catdroid ui wait --text-contains Success --wait 8 --json
+catdroid ui wait --text-contains Success --timeout 8 --json
 catdroid ui swipe --direction up --json
 catdroid ui key BACK --json
 catdroid ui text "hello" --json

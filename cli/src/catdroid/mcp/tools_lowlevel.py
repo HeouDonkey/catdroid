@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from catdroid.mcp._core import _guard, mcp_server
 from catdroid.protocol import parse_invoke_arg
@@ -27,7 +27,7 @@ from catdroid.protocol import parse_invoke_arg
 )
 @_guard
 def catdroid_binder(
-    operation: str,
+    operation: Literal["list", "ping", "inspect", "invoke", "transact"],
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -52,11 +52,14 @@ def catdroid_binder(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
     sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -135,8 +138,8 @@ def catdroid_socket(
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
-    namespace: str = "",
-    sock_type: str = "stream",
+    namespace: Literal["", "abstract", "filesystem", "reserved"] = "",
+    sock_type: Literal["stream", "dgram", "seqpacket"] = "stream",
     send_text: str | None = None,
     send_b64: str | None = None,
     shutdown_output: bool = False,
@@ -146,10 +149,13 @@ def catdroid_socket(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:
@@ -186,7 +192,7 @@ def catdroid_socket(
 )
 @_guard
 def catdroid_dex_run(
-    operation: str = "run",
+    operation: Literal["run", "status", "reset"] = "run",
     serial: str | None = None,
     alias: str | None = None,
     pkg: str | None = None,
@@ -216,10 +222,13 @@ def catdroid_dex_run(
     observe_pkg: str | None = None,
     observe_delay_ms: int = 0,
     observe_filters: list[str] | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
     sess_kwargs: dict[str, Any] = {}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
     if observe_delay_ms > 0:
         sess_kwargs["observe_delay_ms"] = observe_delay_ms
     if observe_filters:

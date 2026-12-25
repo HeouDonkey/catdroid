@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from catdroid.mcp._core import _guard, mcp_server
 
@@ -20,7 +20,7 @@ from catdroid.mcp._core import _guard, mcp_server
 )
 @_guard
 def catdroid_demo(
-    action: str,
+    action: Literal["schema", "validate", "run"],
     scenario: str | dict[str, Any] | None = None,
     serial: str | None = None,
     alias: str | None = None,

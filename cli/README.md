@@ -9,7 +9,11 @@ CatDroid synthesizes and signs a throwaway zero-permission probe APK in pure Pyt
 ```bash
 pip install catdroid   # or: uvx catdroid mcp
 catdroid doctor --json
-catdroid spawn --alias hunt1 --json
+catdroid spawn --alias hunt1 --json                          # Reuse-First, target_sdk=29 default
+catdroid spawn --alias universal --perm-preset universal --json
+catdroid perm lease acquire CAMERA --ttl 120 --alias universal --json
+catdroid perm reset --alias universal --json
+catdroid reconcile --json
 catdroid surface com.target.app --json
 catdroid binder inspect --service activity --filter Monkey --json
 catdroid sweep com.target.app --limit 30 --json

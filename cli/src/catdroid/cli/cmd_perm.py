@@ -283,7 +283,9 @@ def perm_lease_acquire(
     preset: list[str] = typer.Option(
         [], "--preset", help="Composable permission preset to lease (repeatable, comma-separated)"
     ),
-    ttl: float = typer.Option(120.0, "--ttl", help="Lease TTL in seconds (1.0..3600.0)"),
+    ttl: float = typer.Option(
+        120.0, "--ttl", min=1.0, max=3600.0, help="Lease TTL in seconds (1.0..3600.0)"
+    ),
     owner: str | None = typer.Option(None, "--owner", help="Optional caller/task owner label"),
     reason: str | None = typer.Option(None, "--reason", help="Optional reason for acquiring the lease"),
     auto_confirm: bool = typer.Option(
@@ -362,7 +364,13 @@ def perm_lease_release(
 def perm_lease_renew(
     ctx: typer.Context,
     lease_id: str = typer.Argument(..., help="Active lease ID to renew"),
-    ttl: float = typer.Option(120.0, "--ttl", help="New lease TTL in seconds from now (1.0..3600.0)"),
+    ttl: float = typer.Option(
+        120.0,
+        "--ttl",
+        min=1.0,
+        max=3600.0,
+        help="New lease TTL in seconds from now (1.0..3600.0)",
+    ),
     serial: str | None = typer.Option(None, "-s", "--serial"),
     pkg: str | None = typer.Option(None, "-p", "--pkg"),
     alias: str | None = typer.Option(None, "-a", "--alias"),

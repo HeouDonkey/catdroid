@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from catdroid.mcp._core import _guard, mcp_server
 
@@ -24,9 +24,9 @@ from catdroid.mcp._core import _guard, mcp_server
 )
 @_guard
 def catdroid_ui(
-    action: str,
+    action: Literal["confirm", "dump", "tap", "wait", "swipe", "key", "text", "screenshot"],
     serial: str | None = None,
-    kind: str = "auto",
+    kind: Literal["auto", "install", "permission"] = "auto",
     timeout_s: float = 8.0,
     max_taps: int = 10,
     text: str | None = None,
@@ -40,7 +40,7 @@ def catdroid_ui(
     y: int | None = None,
     x2: int | None = None,
     y2: int | None = None,
-    direction: str | None = None,
+    direction: Literal["up", "down", "left", "right"] | None = None,
     key: str | None = None,
     duration_ms: int = 300,
     wait_timeout_s: float = 0.0,

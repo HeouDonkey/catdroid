@@ -49,9 +49,9 @@ All tools return CatDroid's canonical envelope (`ok`, `outcome`, `duration_ms`, 
 | --- | --- | --- |
 | `catdroid_devices` | — | List online devices (honors `CATDROID_SERIAL`; pass `serial` or `all_devices=True` to expand) and attached probes |
 | `catdroid_device` | `install_apk`, `uninstall_apk`, `lock_state`, `unlock` | Manage local APK install/removal and inspect/unlock screen state (`unlock_pin_file`) |
-| `catdroid_spawn` | `spawn`, `reconcile`, `despawn` | Reuse-First probe lifecycle: defaults to `target_sdk=29` (full visibility without `<queries>`), reuses compatible live probes (`reused: true`), supports `permbox` / `normal-all` / `build_only` / `force_reinstall`, reconciles state after manual install, and honors `ERR_INSTALL_AUTH_COOLDOWN` |
-| `catdroid_perm` | `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` | Inspect presets (incl. `permbox`), scan device `normal`/`dangerous` perms, reset dangerous/AppOps without reinstall, toggle/request perms (hot-first; Android 13+ self-kill fallback), and manage TTL-backed refcounted Permission Leases (`auto_morph=false` default) |
-| `catdroid_recon` | `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs_stat`, `fs_read`, `surface`, `spike_hidden_api` | Sandbox identity, visibility checks, sandbox filesystem probes, attack-surface mapping, and hidden-API checks |
+| `catdroid_spawn` | `spawn`, `reconcile`, `despawn` | Reuse-First probe lifecycle: defaults to `target_sdk=29` (full visibility without `<queries>`), reuses compatible live probes (`reused: true`), supports `universal` / `permbox` / `normal-all` / `build_only` / `force_reinstall`, reconciles state after manual install, and honors `ERR_INSTALL_AUTH_COOLDOWN` |
+| `catdroid_perm` | `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` | Inspect presets (incl. `permbox`), scan device `normal`/`dangerous` perms, reset dangerous/AppOps without reinstall, toggle/request perms (hot-first; Android 13+ self-kill fallback), and manage TTL-backed refcounted Permission Leases (`auto_morph=false` default; large perm lists compacted unless `include_permissions=true`) |
+| `catdroid_recon` | `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface` | Sandbox identity (`env` compacts large perm lists unless `include_permissions=true`), visibility checks, sandbox filesystem probes, and attack-surface mapping |
 | `catdroid_ui` | `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot` | Host-side ADB UI inspection, permission/installer dialog confirmation, SAF picker driving, and screenshots |
 
 ### Component IPC, Sinks & Baits
@@ -62,7 +62,7 @@ All tools return CatDroid's canonical envelope (`ok`, `outcome`, `duration_ms`, 
 | `catdroid_broadcast` | `send`, `listen` | Send normal/ordered broadcasts or capture broadcasts from dynamic receivers |
 | `catdroid_provider` | `query`, `insert`, `update`, `delete`, `call`, `read`, `write` | Exercise exported ContentProviders (`missing_permission` vs `not_found`, auto `extras["uri"]`) |
 | `catdroid_service` | `start`, `stop`, `bind`, `msg`, `handle_list`, `handle_release` | Start, stop, and bind services or exchange `Messenger` messages via persistent handle IDs |
-| `catdroid_sink_bait` | `sink_events`, `sink_clear`, `sink_pending_intents`, `sink_fire_pi`, `bait_set_provider`, `bait_set_activity`, `bait_show`, `bait_clear` | Capture leaked Intents/`PendingIntent`s across process restarts and configure custom bait responders |
+| `catdroid_sink_bait` | `sink_events`, `sink_clear`, `sink_pending_intents`, `sink_fire_pending_intent`, `bait_provider`, `bait_activity`, `bait_get`, `bait_clear` | Capture leaked Intents/`PendingIntent`s across process restarts and configure custom bait responders |
 
 ### Low-Level Surfaces, Campaigns & Demo Automation
 
@@ -81,8 +81,10 @@ All tools return CatDroid's canonical envelope (`ok`, `outcome`, `duration_ms`, 
 Agents can read these lightweight MCP resources before calling device tools:
 
 - `catdroid://devices` — online devices and installed CatDroid probe packages.
-- `catdroid://presets` — built-in composable permission & AppOps presets.
-- `catdroid://probes` — currently active spawned probe personas and handles.
+- `catdroid://presets` — built-in composable permission & AppOps presets (plus `dynamic_presets`: `normal-all`, `universal`).
+- `catdroid://probes` — currently active spawned probe personas and handles (large `permissions` arrays compacted to `permissions_count`).
+
+All 14 session-scoped tools accept optional `user_id` (to target work profiles / secondary Android users), and primary discriminator parameters (`action`, `mode`, `operation`, `resolve_kind`, `kind`, `namespace`, `sock_type`, `diff_mode`) publish strict JSON Schema `enum` values.
 
 ---
 
@@ -90,7 +92,7 @@ Agents can read these lightweight MCP resources before calling device tools:
 
 1. **Pin a target device** when multiple phones are attached (`CATDROID_SERIAL` or explicit `serial`).
 2. **Prefer Reuse-First & avoid unnecessary `catdroid_spawn` calls**: `catdroid_spawn` defaults to `target_sdk=29`, which grants full Android 10–17 package visibility without `<queries>` (eliminating most rebuilds). Pass `target_sdk=35`/`37` only when specifically testing high-SDK restrictions. Compatible installed probes are reused automatically (`reused: true`, `reused_reason`); pass `force_reinstall=true` only when a fresh APK install is actually required.
-3. **Single-install universal probe & zero-reinstall toggling**: install a reusable multi-permission probe once without `-g` — via `build_universal_probe(alias="universal", target_sdk=29)` (SDK) or `catdroid spawn --alias universal --perm-preset universal` (CLI; also `perm_presets=["permbox"]` or `perm_presets=["normal-all"]` / `include_device_normal_perms=true`, optionally with `build_only=true, output_path="..."` for manual install). `build_universal_probe` defaults to `include_health=False` to exclude the 200+ `android.permission.health.*` permissions, avoiding AOSP `PermissionControllerServiceImpl.onOneTimePermissionSessionTimeout()`'s `O(G^2)` slowdown over large permission groups during self-revoke (opt in with `include_health=True` or `extra_permissions`). Toggle dangerous/AppOps permissions in place via `catdroid_perm`, and call `catdroid_perm(action="reset")` (`catdroid perm reset`) to zero-reinstall reset all granted dangerous and special AppOps permissions (also clearing active leases for the probe).
+3. **Single-install universal probe & zero-reinstall toggling**: install a reusable multi-permission probe once without `-g` — via `build_universal_probe(alias="universal", target_sdk=29)` (SDK), `catdroid_spawn(alias="universal", perm_presets=["universal"])` (MCP), or `catdroid spawn --alias universal --perm-preset universal` (CLI; also `perm_presets=["permbox"]` or `perm_presets=["normal-all"]` / `include_device_normal_perms=true`, optionally with `build_only=true, output_path="..."` for manual install). `build_universal_probe` defaults to `include_health=False` to exclude the 200+ dangerous `android.permission.health.*` permissions, avoiding AOSP `PermissionControllerServiceImpl.onOneTimePermissionSessionTimeout()`'s `O(G^2)` slowdown over large permission groups during self-revoke (opt in with `include_health=True` or `extra_permissions`). Toggle dangerous/AppOps permissions in place via `catdroid_perm` (large unchanged permission lists >25 items are compacted to `*_count` unless `include_permissions=true`), and call `catdroid_perm(action="reset")` (`catdroid perm reset`) to zero-reinstall reset all granted dangerous and special AppOps permissions (also clearing active leases for the probe).
 4. **Use TTL-backed Permission Leases for temporary grants**: prefer `catdroid_perm(action="lease_acquire" | "lease_list" | "lease_renew" | "lease_reap" | "lease_release")` (CLI `catdroid perm lease ...`, Python `with session.perm_lease(...):`) over manual grant/revoke pairs:
    - Leases are scoped by `(serial, user_id, package_name)` with TTL `1.0..3600.0`s (default `120.0`s) and persisted atomically with file locking (`CATDROID_PERM_LEASE_FILE` or `~/.config/catdroid/perm_leases.json`).
    - Overlapping leases are **refcounted**: releasing lease A keeps shared permissions active until every active lease holding them is released or expires; preexisting permissions outside active leases are never revoked.

@@ -8,6 +8,7 @@ Every tool module resolves the SDK-facing names (``_session``, ``CatDroidSession
 from __future__ import annotations
 
 import functools
+import threading
 from typing import Any, Callable
 
 try:  # mcp >= 2.0 renamed FastMCP to MCPServer (mcp.server.mcpserver)
@@ -25,12 +26,13 @@ mcp_server = _MCPServer(
     "catdroid",
     instructions=(
         "CatDroid probes Android IPC/Binder/sockets/DEX from a real third-party app sandbox "
-        "(zero-permission by default, with composable runtime/Manifest permissions via "
-        "catdroid_spawn/catdroid_perm) plus host-side ADB observation and UI automation. "
+        "(zero-permission by default; reusable target_sdk=29 universal/permbox/normal-all probes "
+        "and TTL-backed zero-reinstall Permission Leases via catdroid_spawn/catdroid_perm) plus "
+        "host-side ADB observation and UI automation. "
         "16 orthogonal tools map 1:1 onto subsystems: "
         "catdroid_devices, catdroid_device (install_apk/uninstall_apk/unlock/lock_state), "
-        "catdroid_spawn (spawn/despawn), catdroid_perm, catdroid_recon, "
-        "catdroid_ui (confirm/dump/tap/wait/swipe/key/text/screenshot), "
+        "catdroid_spawn (spawn/despawn/reconcile), catdroid_perm (incl. lease_* & reset), "
+        "catdroid_recon, catdroid_ui (confirm/dump/tap/wait/swipe/key/text/screenshot), "
         "catdroid_activity/broadcast/provider/service/binder/socket/sink_bait, catdroid_dex_run, "
         "catdroid_campaign (sweep/diff/deeplinks/provider_audit/batch/report), and "
         "catdroid_demo (schema/validate/run). Read-only MCP resources expose catdroid://devices, "
@@ -43,19 +45,91 @@ mcp_server = _MCPServer(
 
 _HANDLED_ERRORS = (AdbError, ProtocolError, DexCompileError, ValueError, KeyError)
 _DEFAULT_PKG = "dev.catdroid.agent"
+_COMPACT_PERM_THRESHOLD = 25
+_ACTIVE_SESSIONS = threading.local()
+
+
+def _track_session(session: Any) -> Any:
+    """Register a session created inside a ``_guard`` call so its socket closes on exit."""
+    stack = getattr(_ACTIVE_SESSIONS, "stack", None)
+    if stack:
+        stack[-1].append(session)
+    return session
+
+
+def _compact_perm_list(
+    mapping: dict[str, Any],
+    key: str,
+    *,
+    threshold: int = _COMPACT_PERM_THRESHOLD,
+) -> bool:
+    val = mapping.get(key)
+    if isinstance(val, list) and len(val) > threshold:
+        mapping.pop(key)
+        mapping[f"{key}_count"] = len(val)
+        return True
+    return False
+
+
+def _compact_mapping_permissions(
+    mapping: Any,
+    keys: tuple[str, ...] = ("permissions",),
+    *,
+    threshold: int = _COMPACT_PERM_THRESHOLD,
+) -> Any:
+    if not isinstance(mapping, dict):
+        return mapping
+    out = dict(mapping)
+    compacted = False
+    for key in keys:
+        if _compact_perm_list(out, key, threshold=threshold):
+            compacted = True
+    if compacted:
+        out["permissions_compacted"] = True
+    return out
+
+
+def _compact_probe_record(
+    record: Any,
+    *,
+    threshold: int = _COMPACT_PERM_THRESHOLD,
+) -> Any:
+    if not isinstance(record, dict):
+        return record
+    out = _compact_mapping_permissions(record, ("permissions",), threshold=threshold)
+    if isinstance(out.get("manifest_spec"), dict):
+        out["manifest_spec"] = _compact_mapping_permissions(
+            out["manifest_spec"], ("permissions",), threshold=threshold
+        )
+    return out
 
 
 def _guard(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Convert any tool failure into canonical error JSON and bound the result size."""
+    """Convert any tool failure into canonical error JSON, close tracked sessions, and bound size."""
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        stack = getattr(_ACTIVE_SESSIONS, "stack", None)
+        if stack is None:
+            stack = []
+            _ACTIVE_SESSIONS.stack = stack
+        bucket: list[Any] = []
+        stack.append(bucket)
         try:
             payload = fn(*args, **kwargs)
         except _HANDLED_ERRORS as exc:
             payload = format_tool_error(exc)
         except Exception as exc:  # noqa: BLE001 - MCP servers must never die on one tool call
             payload = format_tool_error(exc)
+        finally:
+            stack.pop()
+            for sess in bucket:
+                close_fn = getattr(sess, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001 - never mask tool result during cleanup
+                        pass
         return truncate_for_llm(payload)
 
     return wrapper
@@ -90,7 +164,7 @@ def _session(
         kwargs["observe_delay_ms"] = int(observe_delay_ms)
     if observe_filters:
         kwargs["observe_filters"] = list(observe_filters)
-    return _srv_mod.CatDroidSession(**kwargs)
+    return _track_session(_srv_mod.CatDroidSession(**kwargs))
 
 
 def _intent_spec(

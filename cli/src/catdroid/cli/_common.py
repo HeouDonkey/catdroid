@@ -76,6 +76,38 @@ def _emit_json(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+_HUMAN_COMPACT_PERM_KEYS = frozenset(
+    {
+        "declared",
+        "granted",
+        "denied",
+        "kept_normal_permissions",
+        "requested_permissions",
+        "granted_permissions",
+        "permissions",
+    }
+)
+_HUMAN_COMPACT_THRESHOLD = 25
+
+
+def _compact_human_data(value: Any, *, threshold: int = _HUMAN_COMPACT_THRESHOLD) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if (
+                k in _HUMAN_COMPACT_PERM_KEYS
+                and isinstance(v, list)
+                and len(v) > threshold
+            ):
+                out[k] = f"<{len(v)} items; pass --json for full list>"
+            else:
+                out[k] = _compact_human_data(v, threshold=threshold)
+        return out
+    if isinstance(value, list):
+        return [_compact_human_data(item, threshold=threshold) for item in value]
+    return value
+
+
 def _handle_result(payload: dict[str, Any], *, as_json: bool, title: str = "Result") -> None:
     ok = bool(payload.get("ok", True))
     if as_json:
@@ -89,11 +121,16 @@ def _handle_result(payload: dict[str, Any], *, as_json: bool, title: str = "Resu
         raise typer.Exit(code=1)
 
     console.print(f"[bold cyan]{title}[/bold cyan]  outcome=[green]{outcome}[/green]")
+    err = payload.get("error")
+    if isinstance(err, dict) and err:
+        err_console.print(
+            f"[yellow]{err.get('code', outcome)}[/yellow]: {err.get('message', err)}"
+        )
     data = payload.get("data") if "data" in payload else payload
-    console.print_json(data=data)
+    console.print_json(data=_compact_human_data(data))
     if payload.get("observation"):
         console.print("[bold yellow]Observation[/bold yellow]")
-        console.print_json(data=payload["observation"])
+        console.print_json(data=_compact_human_data(payload["observation"]))
 
 
 def _run_with_errors(fn: Any, *, as_json: bool, title: str) -> None:

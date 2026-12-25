@@ -39,37 +39,41 @@ def main(argv: list[str]) -> int:
     serial = argv[1] if len(argv) > 1 else None
     target_pkg = argv[2] if len(argv) > 2 else "com.android.settings"
 
-    session = CatDroidSession(serial=serial, alias=PROBE_ALIAS, pkg=PROBE_PKG)
     spec = ManifestSpec(
         package_name=PROBE_PKG,
         label="CatDroid Quickstart",
-        target_sdk=35,
+        target_sdk=29,
         min_sdk=29,
         # Zero <uses-permission>: the probe must stay a plain third-party app.
         permissions=[],
     )
 
-    try:
-        spawn = session.spawn(spec, alias=PROBE_ALIAS, install_timeout=60.0)
-        print(f"spawned {PROBE_PKG} on {session.serial}: ok={spawn['ok']}")
-        if not spawn.get("ok"):
-            print(json.dumps(spawn, indent=2, default=str)[:4000])
-            return 1
+    with CatDroidSession(serial=serial, alias=PROBE_ALIAS, pkg=PROBE_PKG) as session:
+        try:
+            spawn = session.spawn(spec, alias=PROBE_ALIAS, install_timeout=60.0)
+            print(f"spawned {PROBE_PKG} on {session.serial}: ok={spawn['ok']}")
+            if not spawn.get("ok"):
+                print(json.dumps(spawn, indent=2, default=str)[:4000])
+                return 1
 
-        show("env (sandbox identity)", session.env(), ("uid", "pid", "selinux_context", "target_sdk"))
-        show(
-            "vis.packages (sandbox visibility)",
-            session.vis_packages(filter_str=target_pkg, limit=10),
-            ("packages", "total_visible", "matched", "returned"),
-        )
-        show(
-            "surface (dumpsys + visibility diff)",
-            session.surface(target_pkg),
-            ("exists_on_device", "package_name", "metadata", "resolver_components", "sandbox_comparison"),
-        )
+            show("env (sandbox identity)", session.env(), ("uid", "pid", "selinux_context", "target_sdk"))
+            show(
+                "vis.packages (sandbox visibility)",
+                session.vis_packages(filter_str=target_pkg, limit=10),
+                ("packages", "total_visible", "matched", "returned"),
+            )
+            show(
+                "surface (dumpsys + visibility diff)",
+                session.surface(target_pkg),
+                ("exists_on_device", "package_name", "metadata", "resolver_components", "sandbox_comparison"),
+            )
 
-        dex = session.dex_run_java(
-            code="""
+            # Tip: on a universal probe (`session.build_universal_probe()`), wrap temporary
+            # elevated checks in `with session.perm_lease(["CAMERA"], ttl_s=60): ...`
+            # for zero-reinstall TTL-backed auto-revoke on exit or exception.
+
+            dex = session.dex_run_java(
+                code="""
 package quickstart;
 
 import android.os.Process;
@@ -85,19 +89,19 @@ public final class SiteProbe {
     }
 }
 """,
-            class_name="quickstart.SiteProbe",
-            args={"note": "sdk quickstart"},
-        )
-        show("dex.run (in-memory Java)", dex, ("value", "stdout", "logs"))
-        if dex.get("compile"):
-            print(f"dex size={dex['compile'].get('size_bytes')} cached={dex['compile'].get('cached')}")
+                class_name="quickstart.SiteProbe",
+                args={"note": "sdk quickstart"},
+            )
+            show("dex.run (in-memory Java)", dex, ("value", "stdout", "logs"))
+            if dex.get("compile"):
+                print(f"dex size={dex['compile'].get('size_bytes')} cached={dex['compile'].get('cached')}")
 
-    finally:
-        try:
-            gone = session.despawn(alias=PROBE_ALIAS, pkg=PROBE_PKG)
-            print(f"\ndespawned: ok={gone.get('ok')} outcome={gone.get('outcome')}")
-        except Exception as exc:  # noqa: BLE001 - cleanup must be best effort
-            print(f"\ncleanup failed (remove manually): {exc}", file=sys.stderr)
+        finally:
+            try:
+                gone = session.despawn(alias=PROBE_ALIAS, pkg=PROBE_PKG)
+                print(f"\ndespawned: ok={gone.get('ok')} outcome={gone.get('outcome')}")
+            except Exception as exc:  # noqa: BLE001 - cleanup must be best effort
+                print(f"\ncleanup failed (remove manually): {exc}", file=sys.stderr)
 
     print("\nNext: catdroid despawn --alias %s --json  (no-op if already removed)" % PROBE_ALIAS)
     return 0

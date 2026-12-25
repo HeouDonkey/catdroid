@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Literal
 
-from catdroid.mcp._core import _HANDLED_ERRORS, _guard, mcp_server
+from catdroid.mcp._core import _HANDLED_ERRORS, _compact_probe_record, _guard, mcp_server
 from catdroid.mcp.budget import truncate_for_llm
 from catdroid.protocol import format_tool_error
 
@@ -64,7 +64,7 @@ def _collect(label: str, fn: Any) -> dict[str, Any]:
 )
 @_guard
 def catdroid_campaign(
-    action: str,
+    action: Literal["sweep", "diff", "deeplinks", "provider_audit", "batch", "report"],
     target_pkg: str = "",
     serial: str | None = None,
     alias: str | None = None,
@@ -86,7 +86,7 @@ def catdroid_campaign(
     right_pkg: str | None = None,
     left_user: int | None = None,
     right_user: int | None = None,
-    diff_mode: str = "surface",
+    diff_mode: Literal["surface", "sweep", "op"] = "surface",
     diff_op: str = "",
     diff_params: dict[str, Any] | None = None,
     ops: list[dict[str, Any]] | None = None,
@@ -97,7 +97,8 @@ def catdroid_campaign(
     observe: bool = False,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    if action == "sweep":
+    op = (action or "").strip().lower()
+    if op == "sweep":
         if not target_pkg:
             raise ValueError("sweep requires target_pkg")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
@@ -111,7 +112,7 @@ def catdroid_campaign(
             observe=observe,
         )
 
-    if action == "diff":
+    if op == "diff":
         if not target_pkg:
             raise ValueError("diff requires target_pkg")
         left = _make_session(
@@ -141,7 +142,7 @@ def catdroid_campaign(
             include_protected=include_protected,
         )
 
-    if action == "deeplinks":
+    if op == "deeplinks":
         if not target_pkg:
             raise ValueError("deeplinks requires target_pkg")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
@@ -152,7 +153,7 @@ def catdroid_campaign(
             observe=observe,
         )
 
-    if action == "provider_audit":
+    if op == "provider_audit":
         if not authority_or_uri:
             raise ValueError("provider_audit requires authority_or_uri")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
@@ -163,7 +164,7 @@ def catdroid_campaign(
             observe=observe,
         )
 
-    if action == "batch":
+    if op == "batch":
         if not isinstance(ops, list) or not 1 <= len(ops) <= _BATCH_LIMIT:
             raise ValueError("batch requires 1..25 ops")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
@@ -199,7 +200,7 @@ def catdroid_campaign(
             "results": results,
         }
 
-    if action == "report":
+    if op == "report":
         if not out_dir:
             raise ValueError("report requires out_dir")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
@@ -265,9 +266,16 @@ def resource_presets() -> str:
     import catdroid.mcp.server as _srv_mod
 
     try:
-        return json.dumps(
-            truncate_for_llm(_srv_mod.CatDroidSession.perm_presets()), ensure_ascii=False
-        )
+        payload = _srv_mod.CatDroidSession.perm_presets()
+        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            payload = {
+                **payload,
+                "data": {
+                    **payload["data"],
+                    "dynamic_presets": ["normal-all", "universal"],
+                },
+            }
+        return json.dumps(truncate_for_llm(payload), ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001
         return json.dumps(format_tool_error(exc), ensure_ascii=False)
 
@@ -284,10 +292,21 @@ def resource_probes() -> str:
 
     try:
         raw = _state._load_raw()
+        raw_devices = raw.get("devices", {})
+        compact_devices: dict[str, Any] = {}
+        if isinstance(raw_devices, dict):
+            for dev_serial, aliases in raw_devices.items():
+                if isinstance(aliases, dict):
+                    compact_devices[dev_serial] = {
+                        alias_key: _compact_probe_record(rec)
+                        for alias_key, rec in aliases.items()
+                    }
+                else:
+                    compact_devices[dev_serial] = aliases
         payload = {
             "ok": True,
             "state_file": str(_state.state_file_path()),
-            "devices": raw.get("devices", {}),
+            "devices": compact_devices,
         }
         return json.dumps(truncate_for_llm(payload), ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001
