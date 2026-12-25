@@ -199,6 +199,10 @@ public final class CommandRouter {
                     return fromOutcome(id, startNs, PermissionHandler.prepare(runtime, params));
                 case "perm.await":
                     return fromOutcome(id, startNs, PermissionHandler.await(runtime, params));
+                case "perm.revoke_self":
+                    return fromOutcome(id, startNs, PermissionHandler.revokeSelf(runtime, params));
+                case "perm.exit":
+                    return fromOutcome(id, startNs, PermissionHandler.exitProcess(runtime, params));
 
                 case "broadcast.send":
                     return fromOutcome(id, startNs, BroadcastHandler.send(runtime, params));

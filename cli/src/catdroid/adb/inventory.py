@@ -19,6 +19,10 @@ from catdroid.core.errors import AdbError
 from catdroid.spawn.reuse import probe_install_signature
 
 _PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}")
+_DUMPSYS_USER_RE = re.compile(r"^\s*User\s+(\d+):")
+_DUMPSYS_RUNTIME_PERM_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.$]+):\s*granted=(true|false)(?:,\s*flags=\[\s*([^\]]*)\])?"
+)
 _DEFAULT_PROBE_PKG = "dev.catdroid.agent"
 _RESTRICTIVE_PROTECTION_FLAGS = frozenset(
     {
@@ -55,6 +59,20 @@ def is_normal_protection_level(level: str) -> bool:
     return not any(tok in _RESTRICTIVE_PROTECTION_FLAGS for tok in tokens[1:])
 
 
+def is_dangerous_protection_level(level: str) -> bool:
+    """Return True iff ``level`` represents a ``dangerous`` runtime permission with no restrictive flags."""
+    raw = (level or "").strip().lower()
+    if not raw:
+        return False
+    tokens = [tok.strip() for tok in raw.split("|") if tok.strip()]
+    if not tokens:
+        return False
+    base = tokens[0]
+    if base not in {"dangerous", "1", "0x1"}:
+        return False
+    return not any(tok in _RESTRICTIVE_PROTECTION_FLAGS for tok in tokens[1:])
+
+
 def parse_pm_list_permissions(raw: str) -> list[dict[str, Any]]:
     """Parse ``adb shell pm list permissions -f`` output into structured entries."""
     by_name: dict[str, dict[str, Any]] = {}
@@ -76,11 +94,14 @@ def parse_pm_list_permissions(raw: str) -> list[dict[str, Any]]:
             level = stripped.removeprefix("protectionLevel:").strip()
             current["protection_level"] = level
             current["is_normal"] = is_normal_protection_level(level)
+            current["is_dangerous"] = is_dangerous_protection_level(level)
 
     out: list[dict[str, Any]] = []
     for name in sorted(by_name):
         entry = by_name[name]
-        entry.setdefault("is_normal", is_normal_protection_level(str(entry.get("protection_level") or "")))
+        lvl = str(entry.get("protection_level") or "")
+        entry.setdefault("is_normal", is_normal_protection_level(lvl))
+        entry.setdefault("is_dangerous", is_dangerous_protection_level(lvl))
         out.append(entry)
     return out
 
@@ -112,13 +133,81 @@ def parse_dumpsys_permissions(raw: str) -> list[dict[str, Any]]:
                 level = m_prot.group(1).strip()
                 current["protection_level"] = level
                 current["is_normal"] = is_normal_protection_level(level)
+                current["is_dangerous"] = is_dangerous_protection_level(level)
 
     out: list[dict[str, Any]] = []
     for name in sorted(by_name):
         entry = by_name[name]
-        entry.setdefault("is_normal", is_normal_protection_level(str(entry.get("protection_level") or "")))
+        lvl = str(entry.get("protection_level") or "")
+        entry.setdefault("is_normal", is_normal_protection_level(lvl))
+        entry.setdefault("is_dangerous", is_dangerous_protection_level(lvl))
         out.append(entry)
     return out
+
+
+def parse_dumpsys_runtime_permissions(
+    raw: str,
+    *,
+    user_id: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Parse per-user ``runtime permissions:`` flags inside ``dumpsys package <pkg>``."""
+    in_package_block = False
+    current_user: int | None = None
+    in_runtime_perms = False
+    by_user: dict[int, dict[str, dict[str, Any]]] = {}
+    users_with_section: list[int] = []
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if line.startswith(("Queries:", "Dexopt state:", "Key Set Manager:", "Domain verification status:")):
+            if in_package_block:
+                break
+            continue
+        if line.startswith("Package [") or line.startswith("  Package ["):
+            in_package_block = True
+            current_user = None
+            in_runtime_perms = False
+            continue
+        if not in_package_block:
+            continue
+
+        m_user = _DUMPSYS_USER_RE.match(line)
+        if m_user:
+            current_user = int(m_user.group(1))
+            in_runtime_perms = False
+            continue
+
+        if current_user is None:
+            continue
+
+        if stripped == "runtime permissions:":
+            in_runtime_perms = True
+            by_user.setdefault(current_user, {})
+            if current_user not in users_with_section:
+                users_with_section.append(current_user)
+            continue
+
+        if not in_runtime_perms:
+            continue
+
+        m_perm = _DUMPSYS_RUNTIME_PERM_RE.match(line)
+        if not m_perm:
+            in_runtime_perms = False
+            continue
+
+        perm_name = m_perm.group(1).strip()
+        granted = m_perm.group(2) == "true"
+        flags_raw = (m_perm.group(3) or "").strip()
+        flags = [tok.strip() for tok in flags_raw.split("|") if tok.strip()] if flags_raw else []
+        by_user[current_user][perm_name] = {"granted": granted, "flags": flags}
+
+    if user_id is not None:
+        return dict(by_user.get(user_id, {}))
+    if 0 in by_user:
+        return dict(by_user[0])
+    if users_with_section:
+        return dict(by_user.get(users_with_section[0], {}))
+    return {}
 
 
 def _derive_alias_from_pkg(pkg: str, taken: set[str]) -> str:
@@ -227,23 +316,34 @@ class DeviceInventory:
         proc = self.transport.run(["shell", "pm", "path", *self.transport._user_args(), pkg], timeout=8.0)
         return proc.returncode == 0 and "package:" in proc.stdout
 
-    def list_device_permissions(self, *, normal_only: bool = False) -> list[dict[str, Any]]:
-        """Enumerate permissions declared on the target device (generic, zero vendor hardcoding)."""
+    def list_device_permissions(
+        self,
+        *,
+        normal_only: bool = False,
+        dangerous_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Enumerate permissions declared on the target device (``dumpsys`` first for grouped perms)."""
         entries: list[dict[str, Any]] = []
-        proc = self.transport.run(["shell", "pm", "list", "permissions", "-f"], timeout=15.0)
-        if proc.returncode == 0 and proc.stdout.strip():
-            entries = parse_pm_list_permissions(proc.stdout)
+        dump = self.transport.run(["shell", "dumpsys", "package", "permissions"], timeout=20.0)
+        if dump.returncode == 0 and dump.stdout.strip():
+            entries = parse_dumpsys_permissions(dump.stdout)
         if not entries:
-            dump = self.transport.run(["shell", "dumpsys", "package", "permissions"], timeout=20.0)
-            if dump.returncode == 0 and dump.stdout.strip():
-                entries = parse_dumpsys_permissions(dump.stdout)
+            proc = self.transport.run(["shell", "pm", "list", "permissions", "-f"], timeout=15.0)
+            if proc.returncode == 0 and proc.stdout.strip():
+                entries = parse_pm_list_permissions(proc.stdout)
         if normal_only:
             return [e for e in entries if e.get("is_normal")]
+        if dangerous_only:
+            return [e for e in entries if e.get("is_dangerous")]
         return entries
 
     def list_normal_permissions(self) -> list[str]:
         """Return sorted ``protectionLevel=normal`` permission names discovered on this device."""
         return [str(e["name"]) for e in self.list_device_permissions(normal_only=True) if e.get("name")]
+
+    def list_dangerous_permissions(self) -> list[str]:
+        """Return sorted ``protectionLevel=dangerous`` permission names discovered on this device."""
+        return [str(e["name"]) for e in self.list_device_permissions(dangerous_only=True) if e.get("name")]
 
     def inspect_installed_probe(self, pkg: str) -> dict[str, Any]:
         """Inspect an installed probe package via ``dumpsys package`` and build a live metadata dict."""
@@ -286,6 +386,17 @@ class DeviceInventory:
             or "bootstrap" in authorities
             or "dev.catdroid.agent.BootstrapProvider" in raw
         )
+        raw_perms = list(parsed.get("requested_permissions") or [])
+        runtime_perms = parse_dumpsys_runtime_permissions(raw, user_id=self.transport.user_id)
+        # Android 13+ implicitly injects ungranted POST_NOTIFICATIONS into requested permissions
+        # for every package with targetSdk <= 32 even when AndroidManifest.xml declares zero perms.
+        if (
+            isinstance(meta.get("target_sdk"), int)
+            and meta["target_sdk"] <= 32
+            and raw_perms == ["android.permission.POST_NOTIFICATIONS"]
+            and not bool((runtime_perms.get("android.permission.POST_NOTIFICATIONS") or {}).get("granted"))
+        ):
+            raw_perms = []
         live: dict[str, Any] = {
             "package_name": pkg,
             "exists_on_device": bool(parsed.get("exists_on_device")),
@@ -297,7 +408,7 @@ class DeviceInventory:
             "debuggable": meta.get("debuggable"),
             "last_update_time": meta.get("last_update_time"),
             "first_install_time": meta.get("first_install_time"),
-            "permissions": list(parsed.get("requested_permissions") or []),
+            "permissions": raw_perms,
             "defined_permissions": list(parsed.get("defined_permissions") or []),
             "authorities": authorities,
             "resolver_components": dict(parsed.get("resolver_components") or {}),
@@ -516,6 +627,10 @@ class DeviceInventory:
         if proc.returncode != 0:
             raise AdbError("ERR_DUMPSYS_FAILED", proc.stderr.strip() or f"dumpsys package {pkg} failed")
         return proc.stdout
+
+    def get_runtime_permissions(self, pkg: str) -> dict[str, dict[str, Any]]:
+        raw = self.dumpsys_package(pkg)
+        return parse_dumpsys_runtime_permissions(raw, user_id=self.transport.user_id)
 
 
 def list_devices(

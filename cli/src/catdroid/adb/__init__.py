@@ -5,8 +5,10 @@ from catdroid.adb.client import AdbClient, AdbError, DeviceRecord, list_devices,
 from catdroid.adb.installer import ApkInstaller
 from catdroid.adb.inventory import (
     DeviceInventory,
+    is_dangerous_protection_level,
     is_normal_protection_level,
     parse_dumpsys_permissions,
+    parse_dumpsys_runtime_permissions,
     parse_pm_list_permissions,
 )
 from catdroid.adb.lockscreen import LockscreenController
@@ -52,6 +54,7 @@ __all__ = [
     "find_confirm_target",
     "find_ui_nodes",
     "install_guard",
+    "is_dangerous_protection_level",
     "is_lockscreen_auth_reason",
     "is_normal_protection_level",
     "list_devices",
@@ -61,6 +64,7 @@ __all__ = [
     "parse_bounds",
     "parse_dumpsys_package",
     "parse_dumpsys_permissions",
+    "parse_dumpsys_runtime_permissions",
     "parse_pm_list_permissions",
     "parse_ui_nodes",
     "try_auto_confirm_once",

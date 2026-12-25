@@ -439,13 +439,90 @@ class _LifecycleMixin:
     ) -> dict[str, Any]:
         """Scan all ``protectionLevel=normal`` permissions on the device and build/install a reusable probe."""
         import catdroid.sdk.session as _session_mod
+        from catdroid.spawn import filter_scanned_normal_permissions
 
         resolved_pkg = pkg if pkg else _session_mod.derive_package_for_alias(alias)
-        device_normal = self.adb.list_normal_permissions()
+        device_normal = filter_scanned_normal_permissions(self.adb.list_normal_permissions())
         static_presets, _ = _session_mod.split_dynamic_presets(extra_presets)
         combined_perms = _session_mod.resolve_permissions(
             [*device_normal, *(extra_permissions or [])],
             static_presets,
+        )
+        spec = _session_mod.ManifestSpec(
+            package_name=resolved_pkg,
+            min_sdk=min_sdk,
+            target_sdk=target_sdk,
+            permissions=combined_perms,
+        )
+        return self.spawn(
+            spec,
+            alias=alias,
+            fresh_key=fresh_key,
+            grant_permissions=False,
+            auto_confirm=auto_confirm,
+            reinstall_on_conflict=True,
+            install_timeout=install_timeout,
+            unlock_pin_file=unlock_pin_file,
+            force_reinstall=force_reinstall,
+            package_pinned=pkg is not None,
+            build_only=build_only,
+            output_path=output_path,
+        )
+
+    def list_dangerous_permissions(self) -> dict[str, Any]:
+        """Scan the target device generically for all ``protectionLevel=dangerous`` permissions."""
+        t0 = time.monotonic()
+        perms = self.adb.list_dangerous_permissions()
+        return {
+            "ok": True,
+            "outcome": "allowed",
+            "serial": self.serial,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "data": {
+                "count": len(perms),
+                "permissions": perms,
+            },
+            "error": None,
+        }
+
+    def build_universal_probe(
+        self,
+        *,
+        alias: str = "universal",
+        pkg: str | None = None,
+        target_sdk: int = 29,
+        min_sdk: int = 29,
+        include_health: bool = False,
+        extra_permissions: list[str] | None = None,
+        extra_presets: list[str] | None = None,
+        build_only: bool = False,
+        output_path: str | Path | None = None,
+        force_reinstall: bool = False,
+        fresh_key: bool = False,
+        auto_confirm: bool = True,
+        install_timeout: float = 35.0,
+        unlock_pin_file: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Scan device normal + dangerous + AOSP special perms into one targetSdk=29 reusable probe (no -g)."""
+        import catdroid.sdk.session as _session_mod
+        from catdroid.spawn import (
+            filter_scanned_dangerous_permissions,
+            filter_scanned_normal_permissions,
+        )
+
+        resolved_pkg = pkg if pkg else _session_mod.derive_package_for_alias(alias)
+        device_normal = filter_scanned_normal_permissions(self.adb.list_normal_permissions())
+        # AOSP PermissionControllerServiceImpl.onOneTimePermissionSessionTimeout() is O(G^2) over
+        # large permission groups; excluding the 200+ android.permission.health.* perms by default
+        # keeps self-revoke fast (opt in with include_health=True or extra_permissions).
+        device_dangerous = filter_scanned_dangerous_permissions(
+            self.adb.list_dangerous_permissions(),
+            include_health=include_health,
+        )
+        static_presets, _ = _session_mod.split_dynamic_presets(extra_presets)
+        combined_perms = _session_mod.resolve_permissions(
+            [*device_normal, *device_dangerous, *(extra_permissions or [])],
+            ["special", *static_presets],
         )
         spec = _session_mod.ManifestSpec(
             package_name=resolved_pkg,

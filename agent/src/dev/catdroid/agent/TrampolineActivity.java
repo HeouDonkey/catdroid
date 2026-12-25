@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.util.Log;
 
@@ -48,6 +49,7 @@ public final class TrampolineActivity extends Activity {
     private PendingLaunch launch;
     private boolean[] permGrantedBefore;
     private boolean[] permRationaleBefore;
+    private long permRequestStartedMs;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -127,6 +129,7 @@ public final class TrampolineActivity extends Activity {
                     permGrantedBefore[i] = checkSelfPermission(reqPerms[i]) == PackageManager.PERMISSION_GRANTED;
                     permRationaleBefore[i] = shouldShowRequestPermissionRationale(reqPerms[i]);
                 }
+                permRequestStartedMs = SystemClock.elapsedRealtime();
                 requestPermissions(reqPerms, PERM_REQ_CODE);
             } catch (Throwable t) {
                 completeFailure("target_exception", t);
@@ -358,6 +361,7 @@ public final class TrampolineActivity extends Activity {
             out.put("granted", grantedArr);
             out.put("denied", deniedArr);
             out.put("results", resultsObj);
+            out.put("elapsed_ms", Math.max(0L, SystemClock.elapsedRealtime() - permRequestStartedMs));
         } catch (Throwable t) {
             try {
                 out.put("outcome", "target_exception");

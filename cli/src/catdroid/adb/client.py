@@ -172,6 +172,9 @@ class AdbClient:
     def pidof(self, pkg: str) -> int | None:
         return self.transport.pidof(pkg)
 
+    def force_stop(self, pkg: str) -> bool:
+        return self.transport.force_stop(pkg)
+
     def device_logcat_marker(self) -> tuple[str, set[str]]:
         return self.transport.device_logcat_marker()
 
@@ -208,17 +211,31 @@ class AdbClient:
     ) -> list[dict[str, Any]]:
         return self.inventory.reconcile_probes(persist=persist, state_path=state_path)
 
-    def list_device_permissions(self, *, normal_only: bool = False) -> list[dict[str, Any]]:
-        return self.inventory.list_device_permissions(normal_only=normal_only)
+    def list_device_permissions(
+        self,
+        *,
+        normal_only: bool = False,
+        dangerous_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.inventory.list_device_permissions(
+            normal_only=normal_only,
+            dangerous_only=dangerous_only,
+        )
 
     def list_normal_permissions(self) -> list[str]:
         return self.inventory.list_normal_permissions()
+
+    def list_dangerous_permissions(self) -> list[str]:
+        return self.inventory.list_dangerous_permissions()
 
     def pull_package_manifest_axml(self, pkg: str) -> bytes | None:
         return self.inventory.pull_package_manifest_axml(pkg)
 
     def dumpsys_package(self, pkg: str) -> str:
         return self.inventory.dumpsys_package(pkg)
+
+    def get_runtime_permissions(self, pkg: str) -> dict[str, dict[str, Any]]:
+        return self.inventory.get_runtime_permissions(pkg)
 
     # ------------------------------------------------------------------
     # Lockscreen delegation

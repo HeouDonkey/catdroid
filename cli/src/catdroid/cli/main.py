@@ -312,14 +312,21 @@ def spawn(
     json_out: bool = typer.Option(False, "--json"),
 ) -> None:
     """Synthesize a custom-manifest CatDroid probe APK in pure Python, sign v2, install, and verify ping."""
-    from catdroid.spawn import split_dynamic_presets
+    from catdroid.spawn import (
+        filter_scanned_dangerous_permissions,
+        filter_scanned_normal_permissions,
+        split_dynamic_presets,
+    )
 
     opts = _ctx_opts(ctx, serial=serial, json_out=json_out, user=user)
     resolved_pkg = pkg if pkg else derive_package_for_alias(alias)
 
     def _run() -> dict[str, Any]:
         static_presets, dynamic_presets = split_dynamic_presets(perm_preset)
-        want_device_normal = bool(device_normal_perms or "normal-all" in dynamic_presets)
+        want_universal = "universal" in dynamic_presets
+        want_device_normal = bool(
+            device_normal_perms or "normal-all" in dynamic_presets or want_universal
+        )
         session_kwargs: dict[str, Any] = {
             "serial": opts["serial"], "pkg": resolved_pkg, "timeout_s": opts["timeout"]
         }
@@ -328,7 +335,16 @@ def spawn(
         session = CatDroidSession(**session_kwargs)
         extra_perms = list(perm)
         if want_device_normal:
-            extra_perms = [*session.adb.list_normal_permissions(), *extra_perms]
+            extra_perms = [
+                *filter_scanned_normal_permissions(session.adb.list_normal_permissions()),
+                *extra_perms,
+            ]
+        if want_universal:
+            extra_perms = [
+                *filter_scanned_dangerous_permissions(session.adb.list_dangerous_permissions()),
+                *extra_perms,
+            ]
+            static_presets = ["special", *static_presets]
         resolved_perms = resolve_permissions(extra_perms, static_presets)
         spec = ManifestSpec(
             package_name=resolved_pkg,

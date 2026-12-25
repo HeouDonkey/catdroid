@@ -140,7 +140,32 @@ PERMISSION_PRESETS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-DYNAMIC_PERMISSION_PRESETS: frozenset[str] = frozenset({"normal-all"})
+DYNAMIC_PERMISSION_PRESETS: frozenset[str] = frozenset({"normal-all", "universal"})
+
+# OEM pseudo-normal permissions that abort third-party adb install via signature verification
+# (e.g. HyperOS PKMSImpl EnterpriseVerifier rejecting non-enterprise-signed APKs). Excluded only
+# from automatic device scans (normal-all / universal); explicit --perm passes through verbatim.
+AUTO_SCAN_EXCLUDED_NORMAL_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API",
+    }
+)
+
+
+def filter_scanned_normal_permissions(perms: Iterable[str]) -> list[str]:
+    """Drop known install-blocking OEM pseudo-normal permissions from auto-scanned lists."""
+    return [p for p in perms if p not in AUTO_SCAN_EXCLUDED_NORMAL_PERMISSIONS]
+
+
+def filter_scanned_dangerous_permissions(
+    perms: Iterable[str],
+    *,
+    include_health: bool = False,
+) -> list[str]:
+    """Filter auto-scanned dangerous permissions (excludes 200+ health.* by default)."""
+    if include_health:
+        return list(perms)
+    return [p for p in perms if not p.startswith("android.permission.health.")]
 
 
 def split_dynamic_presets(presets: Iterable[str] | None) -> tuple[list[str], list[str]]:

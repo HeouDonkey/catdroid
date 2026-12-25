@@ -7,7 +7,9 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Process;
+import android.provider.Settings;
 
 import dev.catdroid.agent.AgentRuntime;
 import dev.catdroid.agent.util.JsonUtil;
@@ -90,6 +92,26 @@ public final class EnvHandler {
         }
         data.put("requested_permissions", reqPerms);
         data.put("granted_permissions", grantedPerms);
+
+        JSONObject specialEff = new JSONObject();
+        try {
+            specialEff.put("android.permission.SYSTEM_ALERT_WINDOW", Settings.canDrawOverlays(ctx));
+        } catch (Throwable ignored) {
+        }
+        try {
+            specialEff.put("android.permission.WRITE_SETTINGS", Settings.System.canWrite(ctx));
+        } catch (Throwable ignored) {
+        }
+        try {
+            specialEff.put("android.permission.MANAGE_EXTERNAL_STORAGE",
+                    Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager());
+        } catch (Throwable ignored) {
+        }
+        try {
+            specialEff.put("android.permission.REQUEST_INSTALL_PACKAGES", pm.canRequestPackageInstalls());
+        } catch (Throwable ignored) {
+        }
+        data.put("special_permissions_effective", specialEff);
 
         JSONArray authorities = new JSONArray();
         if (pkgInfo.providers != null) {

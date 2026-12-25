@@ -880,19 +880,20 @@ def test_generic_permission_scanners_permbox_and_normal_all_build_only(
     assert all(p.startswith("android.permission.") for p in presets["permbox"])
     assert split_dynamic_presets(["network,normal-all", "permbox"]) == (["network", "permbox"], ["normal-all"])
 
-    # Device fallback from pm list permissions to dumpsys package permissions + build_only normal-all APK
+    # Device primary source is dumpsys package permissions (complete on Android 10-17)
+    # with fallback to pm list permissions -f when dumpsys fails or is empty.
     synth_perms = [f"android.permission.TEST_NORM_{i:03d}" for i in range(125)]
-    synth_pm = "\n".join(
-        f"+ permission:{p}\n  package:android\n  protectionLevel:normal" for p in synth_perms
+    synth_dumpsys = "Permissions:\n" + "\n".join(
+        f"  Permission [{p}] (1):\n    sourcePackage=android\n    prot=normal" for p in synth_perms
     )
     client = AdbClient(serial="SER_SCAN", adb_path="/usr/bin/adb")
     install_called = {"n": 0}
 
     def _run_scan(args: list[str], *, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
-        if args[:4] == ["shell", "pm", "list", "permissions"]:
-            return subprocess.CompletedProcess(args, 0, synth_pm, "")
         if args[:4] == ["shell", "dumpsys", "package", "permissions"]:
-            return subprocess.CompletedProcess(args, 0, dumpsys_out, "")
+            return subprocess.CompletedProcess(args, 0, synth_dumpsys, "")
+        if args[:4] == ["shell", "pm", "list", "permissions"]:
+            return subprocess.CompletedProcess(args, 0, pm_out, "")
         if args and args[0] == "install":
             install_called["n"] += 1
         return subprocess.CompletedProcess(args, 0, "", "")
@@ -901,15 +902,18 @@ def test_generic_permission_scanners_permbox_and_normal_all_build_only(
     scanned = client.list_normal_permissions()
     assert len(scanned) == 125
 
-    # Verify fallback when pm list permissions fails
+    # Verify fallback when dumpsys package permissions fails
     monkeypatch.setattr(
         client.transport,
         "run",
         lambda args, timeout=20.0: subprocess.CompletedProcess(args, 1, "", "err")
-        if args[:4] == ["shell", "pm", "list", "permissions"]
-        else subprocess.CompletedProcess(args, 0, dumpsys_out, ""),
+        if args[:4] == ["shell", "dumpsys", "package", "permissions"]
+        else subprocess.CompletedProcess(args, 0, pm_out, ""),
     )
-    assert client.list_normal_permissions() == ["android.permission.VIBRATE"]
+    assert client.list_normal_permissions() == [
+        "android.permission.INTERNET",
+        "com.example.OEM_NORMAL",
+    ]
 
     # Build-only normal-all APK via SDK & CLI (zero adb install)
     monkeypatch.setattr(client.transport, "run", _run_scan)
@@ -957,3 +961,144 @@ def test_generic_permission_scanners_permbox_and_normal_all_build_only(
     assert cli_data["built_only"] is True
     assert cli_apk.is_file()
     assert install_called["n"] == 0
+
+
+def test_universal_and_normal_all_exclude_install_blocking_and_health_across_sdk_cli_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """HyperOS ACCESS_ENTERPRISE_API and 200+ health.* perms must be excluded consistently."""
+    client = AdbClient(serial="SER_UNIV_FILTER")
+    monkeypatch.setattr(
+        client.inventory,
+        "list_normal_permissions",
+        lambda: [
+            "android.permission.INTERNET",
+            "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API",
+            "com.xiaomi.security.permission.ACCESS_XSOF",
+        ],
+    )
+    monkeypatch.setattr(
+        client.inventory,
+        "list_dangerous_permissions",
+        lambda: [
+            "android.permission.CAMERA",
+            "android.permission.health.READ_STEPS",
+            "android.permission.health.WRITE_HEART_RATE",
+        ],
+    )
+
+    sess = CatDroidSession.__new__(CatDroidSession)
+    sess.adb = client
+    sess.serial = "SER_UNIV_FILTER"
+    sess.alias = "universal"
+    sess.user_id = None
+    sess.pkg = "dev.catdroid.agent.universal"
+    sess.timeout_s = 5.0
+    sess.agent = None  # type: ignore[assignment]
+
+    # 1. SDK build_universal_probe
+    sdk_res = sess.build_universal_probe(build_only=True, output_path=tmp_path / "sdk_univ.apk")
+    sdk_perms = set(sdk_res["apk"]["permissions"])
+    assert "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API" not in sdk_perms
+    assert not any(p.startswith("android.permission.health.") for p in sdk_perms)
+    assert {"android.permission.INTERNET", "android.permission.CAMERA", "com.xiaomi.security.permission.ACCESS_XSOF"} <= sdk_perms
+
+    # 2. SDK build_normal_all_probe
+    norm_res = sess.build_normal_all_probe(build_only=True, output_path=tmp_path / "sdk_norm.apk")
+    norm_perms = set(norm_res["apk"]["permissions"])
+    assert "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API" not in norm_perms
+    assert "com.xiaomi.security.permission.ACCESS_XSOF" in norm_perms
+
+    # 3. CLI --perm-preset universal matches SDK (and explicit --perm still passes through)
+    monkeypatch.setattr("catdroid.cli.main.CatDroidSession", lambda **kw: sess)
+    r_cli = CliRunner().invoke(
+        cli_main.app,
+        ["spawn", "--alias", "universal", "--perm-preset", "universal", "--build-only", "--out", str(tmp_path / "cli_univ.apk"), "--json"],
+    )
+    assert r_cli.exit_code == 0, r_cli.output
+    cli_perms = set(json.loads(r_cli.output)["apk"]["permissions"])
+    assert "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API" not in cli_perms
+    assert not any(p.startswith("android.permission.health.") for p in cli_perms)
+    assert "android.permission.CAMERA" in cli_perms
+
+    r_explicit = CliRunner().invoke(
+        cli_main.app,
+        [
+            "spawn", "--alias", "explicit_ent", "--perm-preset", "normal-all",
+            "--perm", "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API",
+            "--build-only", "--out", str(tmp_path / "explicit.apk"), "--json",
+        ],
+    )
+    assert r_explicit.exit_code == 0, r_explicit.output
+    assert "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API" in json.loads(r_explicit.output)["apk"]["permissions"]
+
+    # 4. MCP catdroid_spawn(perm_presets=["universal"]) matches SDK
+    monkeypatch.setattr(mcp_srv, "CatDroidSession", lambda **kw: sess)
+    mcp_res = mcp_srv.catdroid_spawn(
+        action="spawn",
+        alias="universal",
+        perm_presets=["universal"],
+        build_only=True,
+        output_path=str(tmp_path / "mcp_univ.apk"),
+    )
+    assert mcp_res["ok"] is True
+    mcp_perms = set(mcp_res["apk"]["permissions"])
+    assert "com.miui.enterprise.permission.ACCESS_ENTERPRISE_API" not in mcp_perms
+    assert not any(p.startswith("android.permission.health.") for p in mcp_perms)
+    assert "android.permission.CAMERA" in mcp_perms
+
+
+def test_inspect_installed_probe_ignores_implicit_ungranted_post_notifications_on_sdk29(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Android 13+ implicitly injects ungranted POST_NOTIFICATIONS on targetSdk<=32 zero-perm APKs."""
+    client = AdbClient(serial="SER_IMPLICIT_PN")
+
+    dumpsys_ungranted_29 = (
+        _dumpsys_for(
+            "dev.catdroid.agent.provq1",
+            target_sdk=29,
+            permissions=["android.permission.POST_NOTIFICATIONS"],
+        )
+        + "      runtime permissions:\n"
+        + "        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ USER_SENSITIVE_WHEN_DENIED]\n"
+    )
+    monkeypatch.setattr(client.inventory, "dumpsys_package", lambda pkg: dumpsys_ungranted_29)
+    live = client.inspect_installed_probe("dev.catdroid.agent.provq1")
+    assert live["permissions"] == []
+    # Reconciled candidate must now be reusable for zero-perm targetSdk=29 requests!
+    reconciled_cand = {**live, "alias": "provq1", "installed": True, "synced_from_device": True}
+    matches = evaluate_probe_reuse(ManifestSpec(package_name="dev.catdroid.agent.newzero", target_sdk=29), [reconciled_cand])
+    assert len(matches) == 1
+    assert matches[0][0]["package_name"] == "dev.catdroid.agent.provq1"
+
+    # Granted POST_NOTIFICATIONS must NOT be stripped!
+    dumpsys_granted_29 = (
+        _dumpsys_for(
+            "dev.catdroid.agent.pn_granted",
+            target_sdk=29,
+            permissions=["android.permission.POST_NOTIFICATIONS"],
+        )
+        + "      runtime permissions:\n"
+        + "        android.permission.POST_NOTIFICATIONS: granted=true, flags=[ USER_SET]\n"
+    )
+    monkeypatch.setattr(client.inventory, "dumpsys_package", lambda pkg: dumpsys_granted_29)
+    assert client.inspect_installed_probe("dev.catdroid.agent.pn_granted")["permissions"] == [
+        "android.permission.POST_NOTIFICATIONS"
+    ]
+
+    # targetSdk=35 never gets implicit POST_NOTIFICATIONS, so it must NOT be stripped!
+    dumpsys_35 = (
+        _dumpsys_for(
+            "dev.catdroid.agent.pn35",
+            target_sdk=35,
+            permissions=["android.permission.POST_NOTIFICATIONS"],
+        )
+        + "      runtime permissions:\n"
+        + "        android.permission.POST_NOTIFICATIONS: granted=false, flags=[ USER_SENSITIVE_WHEN_DENIED]\n"
+    )
+    monkeypatch.setattr(client.inventory, "dumpsys_package", lambda pkg: dumpsys_35)
+    assert client.inspect_installed_probe("dev.catdroid.agent.pn35")["permissions"] == [
+        "android.permission.POST_NOTIFICATIONS"
+    ]

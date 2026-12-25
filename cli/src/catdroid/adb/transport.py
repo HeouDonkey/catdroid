@@ -306,6 +306,11 @@ class AdbTransport:
                 return int(tok[0])
         return None
 
+    def force_stop(self, pkg: str) -> bool:
+        """Stop ``pkg`` via ``am force-stop`` (used as a fallback after ``revokeSelfPermissionsOnKill``)."""
+        proc = self.run(["shell", "am", "force-stop", *self._user_args(), pkg], timeout=8.0)
+        return proc.returncode == 0
+
     def device_logcat_marker(self) -> tuple[str, set[str]]:
         proc = self.shell('date +"%m-%d %H:%M:%S.%3N"', timeout=5.0)
         ts = proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "01-01 00:00:00.000"
