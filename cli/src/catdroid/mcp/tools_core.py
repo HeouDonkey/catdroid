@@ -12,6 +12,26 @@ from catdroid.mcp._core import _DEFAULT_PKG, _guard, mcp_server
 # ---------------------------------------------------------------------------
 
 
+def _compact_spawn_response(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return payload
+    apk = payload.get("apk")
+    if not isinstance(apk, dict):
+        return payload
+    spec = apk.get("manifest_spec")
+    if not isinstance(spec, dict):
+        return payload
+    # AXML writes label and versionName even when empty. An explicit empty
+    # taskAffinity clears the affinity that the activity would otherwise inherit.
+    preserve_empty = {"label", "version_name", "probe_activity_task_affinity", "task_affinity"}
+    compact_spec = {
+        key: value
+        for key, value in spec.items()
+        if value not in (None, [], {}) and (value != "" or key in preserve_empty)
+    }
+    return {**payload, "apk": {**apk, "manifest_spec": compact_spec}}
+
+
 @mcp_server.tool(
     name="catdroid_devices",
     description=(
@@ -196,17 +216,33 @@ def catdroid_spawn(
     output_path: str | None = None,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
-    from catdroid.spawn import split_dynamic_presets
+    from catdroid.spawn import (
+        filter_scanned_dangerous_permissions,
+        filter_scanned_normal_permissions,
+        split_dynamic_presets,
+    )
 
     op = (action or "").strip().lower()
     if op == "spawn":
         resolved_pkg = pkg if pkg else _srv_mod.derive_package_for_alias(alias)
         static_presets, dynamic_presets = split_dynamic_presets(perm_presets)
-        want_device_normal = bool(include_device_normal_perms or "normal-all" in dynamic_presets)
+        want_universal = "universal" in dynamic_presets
+        want_device_normal = bool(
+            include_device_normal_perms or "normal-all" in dynamic_presets or want_universal
+        )
         session = _srv_mod.CatDroidSession(serial=serial, pkg=resolved_pkg)
         extra_perms = list(permissions or [])
         if want_device_normal:
-            extra_perms = [*session.adb.list_normal_permissions(), *extra_perms]
+            extra_perms = [
+                *filter_scanned_normal_permissions(session.adb.list_normal_permissions()),
+                *extra_perms,
+            ]
+        if want_universal:
+            extra_perms = [
+                *filter_scanned_dangerous_permissions(session.adb.list_dangerous_permissions()),
+                *extra_perms,
+            ]
+            static_presets = ["special", *static_presets]
         resolved_perms = _srv_mod.resolve_permissions(extra_perms, static_presets)
         spec = _srv_mod.ManifestSpec(
             package_name=resolved_pkg,
@@ -253,7 +289,7 @@ def catdroid_spawn(
             spawn_kwargs["build_only"] = True
         if output_path is not None:
             spawn_kwargs["output_path"] = output_path
-        return session.spawn(spec, **spawn_kwargs)
+        return _compact_spawn_response(session.spawn(spec, **spawn_kwargs))
 
     if op == "reconcile":
         session = _srv_mod.CatDroidSession(serial=serial)
@@ -276,15 +312,23 @@ def catdroid_spawn(
 @mcp_server.tool(
     name="catdroid_perm",
     description=(
-        "Dynamically inspect, combine, grant, revoke, and request permissions on the probe "
-        "(hot pm grant/revoke/appops first). action='presets' lists built-in composable presets "
-        "(including 'permbox'); 'scan_normal' generically scans the device for all "
-        "protectionLevel=normal permissions; 'status' shows live declared/granted/denied/AppOps "
-        "state; 'grant' grants permissions/presets (auto-morphing Manifest only when allowed); "
-        "'revoke' revokes runtime/AppOps or strips install-time permissions; 'set' converges onto "
-        "an exact combination; 'request' triggers real Activity.requestPermissions(). "
-        "Silent auto-morph reinstalls are blocked during ERR_INSTALL_REQUIRES_AUTH cooldown "
-        "or when CATDROID_NO_AUTO_MORPH=1, returning available probes to reuse instead."
+        "Dynamically inspect, combine, grant, revoke, request, reset, and lease permissions on the "
+        "probe (hot pm grant/revoke/appops first). action='presets' lists built-in composable "
+        "presets (including 'permbox'); 'scan_normal' / 'scan_dangerous' generically scan the "
+        "device for protectionLevel=normal / dangerous permissions; 'status' shows live "
+        "declared/granted/denied/AppOps state; 'reset' performs a zero-reinstall reset of all "
+        "granted dangerous and special AppOps permissions (and clears active leases for the probe); "
+        "'grant' grants permissions/presets (auto-morphing Manifest only when allowed); 'revoke' "
+        "revokes runtime/AppOps (falling back to Android 13+ self-kill revoke when shell is "
+        "denied) or strips install-time permissions; 'set' converges onto an exact combination; "
+        "'request' triggers real Activity.requestPermissions(). Zero-reinstall Permission Leases "
+        "(TTL-backed, refcounted across overlapping leases, preexisting permissions protected, "
+        "auto-revoked on release/expiry without reinstalling, auto_morph=false by default): "
+        "'lease_acquire' acquires a lease, 'lease_release' releases lease_id (or "
+        "release_all=true), 'lease_renew' extends TTL, 'lease_list' lists leases (reaping expired "
+        "ones when reap=true), and 'lease_reap' reaps expired leases and revokes orphaned "
+        "permissions. Silent auto-morph reinstalls are blocked during ERR_INSTALL_REQUIRES_AUTH "
+        "cooldown or when CATDROID_NO_AUTO_MORPH=1, returning available probes to reuse instead."
     ),
 )
 @_guard
@@ -297,12 +341,19 @@ def catdroid_perm(
     presets: list[str] | None = None,
     revoke_all: bool = False,
     grant: bool = True,
-    auto_morph: bool = True,
+    auto_morph: bool | None = None,
     auto_confirm: bool = True,
     install_timeout: float = 35.0,
     timeout_s: float = 15.0,
     observe: bool = False,
     observe_pkg: str | None = None,
+    lease_id: str | None = None,
+    ttl_s: float = 120.0,
+    owner: str | None = None,
+    reason: str | None = None,
+    reap: bool = True,
+    include_expired: bool = False,
+    release_all: bool = False,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
 
@@ -313,13 +364,17 @@ def catdroid_perm(
     session = _srv_mod._session(serial, alias, pkg, timeout_s=timeout_s)
     if op == "scan_normal":
         return session.list_normal_permissions()
+    if op == "scan_dangerous":
+        return session.list_dangerous_permissions()
+    if op == "reset":
+        return session.perm_reset()
     if op == "status":
         return session.perm_status()
     if op == "grant":
         return session.perm_grant(
             perms=permissions,
             presets=presets,
-            auto_morph=auto_morph,
+            auto_morph=True if auto_morph is None else auto_morph,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
@@ -328,7 +383,7 @@ def catdroid_perm(
             perms=permissions,
             presets=presets,
             revoke_all=revoke_all,
-            auto_morph=auto_morph,
+            auto_morph=True if auto_morph is None else auto_morph,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
@@ -337,7 +392,7 @@ def catdroid_perm(
             perms=permissions,
             presets=presets,
             grant=grant,
-            auto_morph=auto_morph,
+            auto_morph=True if auto_morph is None else auto_morph,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
         )
@@ -345,15 +400,42 @@ def catdroid_perm(
         return session.perm_request(
             perms=permissions,
             presets=presets,
-            auto_morph=auto_morph,
+            auto_morph=True if auto_morph is None else auto_morph,
             auto_confirm=auto_confirm,
             timeout_s=timeout_s,
             install_timeout=install_timeout,
             observe=observe,
             observe_pkg=observe_pkg,
         )
+    if op == "lease_acquire":
+        return session.perm_lease_acquire(
+            perms=permissions,
+            presets=presets,
+            ttl_s=ttl_s,
+            owner=owner,
+            reason=reason,
+            auto_confirm=auto_confirm,
+            auto_morph=False if auto_morph is None else auto_morph,
+            install_timeout=install_timeout,
+        )
+    if op == "lease_release":
+        if not release_all and not (lease_id or "").strip():
+            raise ValueError(
+                "lease_id is required when action='lease_release' unless release_all=True"
+            )
+        return session.perm_lease_release(lease_id, release_all=release_all)
+    if op == "lease_renew":
+        if not (lease_id or "").strip():
+            raise ValueError("lease_id is required when action='lease_renew'")
+        return session.perm_lease_renew(lease_id, ttl_s=ttl_s)
+    if op == "lease_list":
+        return session.perm_lease_list(include_expired=include_expired, reap=reap)
+    if op == "lease_reap":
+        return session.perm_lease_reap()
     raise ValueError(
-        "catdroid_perm action must be 'presets', 'scan_normal', 'status', 'grant', 'revoke', 'set', or 'request'"
+        "catdroid_perm action must be 'presets', 'scan_normal', 'scan_dangerous', 'reset', "
+        "'status', 'grant', 'revoke', 'set', 'request', 'lease_acquire', 'lease_release', "
+        "'lease_renew', 'lease_list', or 'lease_reap'"
     )
 
 

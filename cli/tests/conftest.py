@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -124,6 +125,13 @@ class FakeAdbTransport:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_catdroid_pin_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prevent unit tests from reading host-local ~/.config/catdroid/pins files."""
+    monkeypatch.delenv("CATDROID_UNLOCK_PIN_FILE", raising=False)
+    monkeypatch.setenv("CATDROID_PIN_DIR", str(tmp_path / "empty_pins"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_catdroid_install_guard(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> Any:
@@ -137,6 +145,20 @@ def _isolate_catdroid_install_guard(
     install_guard.clear_all_cooldowns()
     yield
     install_guard.clear_all_cooldowns()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_catdroid_perm_leases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Any:
+    """Isolate persisted permission lease state per test."""
+    from catdroid.sdk import perm_lease
+
+    lease_dir = tmp_path_factory.mktemp("catdroid_leases")
+    monkeypatch.setenv("CATDROID_PERM_LEASE_FILE", str(lease_dir / "perm_leases.json"))
+    perm_lease.clear_all_leases()
+    yield
+    perm_lease.clear_all_leases()
 
 
 @pytest.fixture

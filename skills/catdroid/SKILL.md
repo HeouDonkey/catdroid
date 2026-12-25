@@ -80,11 +80,21 @@ to sync `state.json` and clear the cooldown automatically.
 ```bash
 catdroid perm presets --json                              # built-in presets (incl. normal-aosp, permbox) + AppOps
 catdroid perm scan-normal --json                          # scan device generically for protectionLevel=normal perms
+catdroid perm scan-dangerous --json                       # scan device generically for protectionLevel=dangerous perms
 catdroid perm status --alias hunt1 --json                 # declared/granted/denied/appops
+catdroid perm reset --alias universal --json              # zero-reinstall reset of dangerous/AppOps + clear active leases
 catdroid perm grant CAMERA SYSTEM_ALERT_WINDOW --json     # hot pm grant/appops first; auto-morphs only if allowed
-catdroid perm revoke READ_CONTACTS --json                 # hot revoke (or morph if install-time and allowed)
+catdroid perm revoke READ_CONTACTS --json                 # hot revoke (L1 pm revoke -> L2 Android 13+ self-kill revoke)
 catdroid perm set --preset zero --no-auto-morph --json    # converge without silent reinstall
 catdroid perm request READ_CONTACTS --json                # real TrampolineActivity runtime prompt
+
+# Temporary TTL-backed zero-reinstall Permission Leases (auto_morph disabled by default):
+catdroid perm lease acquire CAMERA SYSTEM_ALERT_WINDOW --ttl 120 --owner hunt1 --reason "camera test" --alias universal --json
+catdroid perm lease list --alias universal --json         # reaps expired leases by default (--no-reap / --include-expired)
+catdroid perm lease renew <lease_id> --ttl 180 --alias universal --json
+catdroid perm lease reap --alias universal --json         # reap expired leases and revoke orphaned permissions
+catdroid perm lease release <lease_id> --alias universal --json   # or --all to release every active lease on this probe
+
 catdroid ui confirm --kind auto --json                    # wake + auto-tap visible confirm UI
 catdroid ui dump --clickable-only --json                  # normalize current foreground UI hierarchy
 catdroid ui tap --text Allow --wait 5 --json              # tap element by text/desc/id/class or x/y
@@ -92,12 +102,34 @@ catdroid ui wait --activity DocumentsActivity --json      # wait for activity/el
 ```
 
 Notes:
+- **Single-install universal probe**: `build_universal_probe(alias="universal", target_sdk=29)`
+  (or `catdroid spawn --alias universal --perm-preset universal`) installs once without `-g` and
+  bundles device `normal` + `dangerous` + AOSP special permissions. `build_universal_probe`
+  defaults to `include_health=False` to skip the 200+ `android.permission.health.*` permissions,
+  avoiding AOSP `PermissionControllerServiceImpl.onOneTimePermissionSessionTimeout()`'s `O(G^2)`
+  slowdown over large permission groups during self-revoke (opt in with `include_health=True` or
+  `extra_permissions`).
 - Shorthands (`CAMERA`) expand to `android.permission.CAMERA`; dotted names stay verbatim.
 - `perm` always prefers hot `pm grant` / `pm revoke` / `appops` changes. Silent `auto_morph`
   reinstalls are blocked automatically during an active `ERR_INSTALL_REQUIRES_AUTH` cooldown
   (`ERR_INSTALL_AUTH_COOLDOWN`) or when `CATDROID_NO_AUTO_MORPH=1` (`ERR_AUTO_MORPH_DISABLED`),
   returning `missing_permissions`, `installed_probes`, and `matching_probes`.
-- Restricted OEM ROMs may deny `adb shell` `pm grant`/`revoke` (`shell_denied`): `spawn --grant` / `perm grant` automatically fall back to `perm request` UI confirmation when `--auto-confirm` is enabled, and `perm revoke` / `perm set` cleanly uninstall+reinstall only when auto-morph is permitted.
+- Restricted devices may deny `adb shell` `pm grant`/`revoke` (`shell_denied`): `spawn --grant` /
+  `perm grant` automatically fall back to `perm request` UI confirmation when `--auto-confirm` is
+  enabled; `perm revoke` / `perm reset` / lease release fall back from L1 `pm revoke` to L2
+  Android 13+ `revokeSelfPermissionsOnKill` (zero reinstall) and only reinstall if auto-morph is
+  explicitly permitted.
+- **`perm reset`**: revokes all granted dangerous and special AppOps permissions without
+  reinstalling, keeps normal install-time permissions, clears active leases for the probe, and
+  reports `environment_clean`.
+- **Permission Leases** (`catdroid perm lease ...`, MCP `catdroid_perm(action="lease_*")`, Python
+  `with session.perm_lease(["CAMERA"], ttl_s=60) as lease:`): scoped by
+  `(serial, user_id, package_name)` with TTL `1.0..3600.0`s (default `120.0`s), persisted
+  atomically with file locking (`CATDROID_PERM_LEASE_FILE`). Overlapping leases are refcounted
+  (releasing one keeps shared permissions live until all holding leases are released/expired),
+  preexisting permissions outside active leases are never revoked, partial-grant failures roll
+  back newly granted permissions and return `outcome="denied"`, and `auto_morph` defaults to
+  `False` (raising `ERR_PERMISSION_NOT_DECLARED` rather than reinstalling silently).
 - `SYSTEM_ALERT_WINDOW` and other special permissions are toggled via `appops set` and reported under `appops_allowed` (even when `checkSelfPermission` stays `denied`).
 - On `targetSdk >= 36` / Android 17, requesting `INTERNET` causes the system to also synthesize `ACCESS_LOCAL_NETWORK` into `declared`; `perm set --preset zero` strips both cleanly.
 
@@ -334,7 +366,7 @@ returned as JSON, never raised, and large payloads are trimmed with `_truncated:
 - `catdroid_devices` — enumerate devices + doctor diagnostics.
 - `catdroid_device` — `install_apk`, `uninstall_apk`, `lock_state`, `unlock`.
 - `catdroid_spawn` — `spawn` (Reuse-First, default `target_sdk=29`, `permbox`/`normal-all`/`build_only`/`force_reinstall`), `reconcile`, and `despawn`.
-- `catdroid_perm` — `presets`, `scan_normal`, `status`, `grant`, `revoke`, `set`, `request` (hot-first; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
+- `catdroid_perm` — `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` (hot-first; zero-reinstall TTL/refcounted Permission Leases with `auto_morph=false` default; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
 - `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface`.
 - `catdroid_ui` — `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot`.
 - `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`,

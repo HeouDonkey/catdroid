@@ -9,8 +9,12 @@ import typer
 from catdroid.cli._common import ObserveDelayOpt, ObserveFilterOpt
 
 perm_app = typer.Typer(
-    help="Dynamically inspect, combine, grant, revoke, and request permissions."
+    help="Dynamically inspect, combine, grant, revoke, request, reset, and lease permissions."
 )
+lease_app = typer.Typer(
+    help="Acquire, renew, inspect, reap, and release TTL-backed zero-reinstall permission leases."
+)
+perm_app.add_typer(lease_app, name="lease")
 
 
 @perm_app.command("presets")
@@ -177,6 +181,50 @@ def perm_scan_normal(
     )
 
 
+@perm_app.command("scan-dangerous")
+def perm_scan_dangerous(
+    ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Scan the device generically for all protectionLevel=dangerous permissions."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+    _run_with_errors(
+        lambda: _session_from(opts).list_dangerous_permissions(),
+        as_json=opts["json"],
+        title="Device Dangerous Permissions",
+    )
+
+
+@perm_app.command("reset")
+def perm_reset(
+    ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Zero-reinstall reset of all granted dangerous and special AppOps permissions."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+    _run_with_errors(
+        lambda: _session_from(opts).perm_reset(),
+        as_json=opts["json"],
+        title="Permission Reset",
+    )
+
+
 @perm_app.command("request")
 def perm_request(
     ctx: typer.Context,
@@ -224,3 +272,164 @@ def perm_request(
         )
 
     _run_with_errors(_run, as_json=opts["json"], title="Permission Request")
+
+
+@lease_app.command("acquire")
+def perm_lease_acquire(
+    ctx: typer.Context,
+    perms: list[str] | None = typer.Argument(
+        None, help="Permissions or shorthands to lease (e.g. CAMERA, SYSTEM_ALERT_WINDOW)"
+    ),
+    preset: list[str] = typer.Option(
+        [], "--preset", help="Composable permission preset to lease (repeatable, comma-separated)"
+    ),
+    ttl: float = typer.Option(120.0, "--ttl", help="Lease TTL in seconds (1.0..3600.0)"),
+    owner: str | None = typer.Option(None, "--owner", help="Optional caller/task owner label"),
+    reason: str | None = typer.Option(None, "--reason", help="Optional reason for acquiring the lease"),
+    auto_confirm: bool = typer.Option(
+        True,
+        "--auto-confirm/--no-auto-confirm",
+        help="Auto-tap safe runtime permission prompts if pm grant is denied",
+    ),
+    auto_morph: bool = typer.Option(
+        False,
+        "--auto-morph/--no-auto-morph",
+        help="Allow Manifest morph/reinstall if permissions are undeclared (disabled by default)",
+    ),
+    install_timeout: float = typer.Option(
+        35.0, "--install-timeout", help="Install timeout when --auto-morph is enabled"
+    ),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Acquire a TTL-backed zero-reinstall permission lease on the installed probe."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).perm_lease_acquire(
+            perms=list(perms or []),
+            presets=list(preset),
+            ttl_s=ttl,
+            owner=owner,
+            reason=reason,
+            auto_confirm=auto_confirm,
+            auto_morph=auto_morph,
+            install_timeout=install_timeout,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Permission Lease Acquire")
+
+
+@lease_app.command("release")
+def perm_lease_release(
+    ctx: typer.Context,
+    lease_id: str | None = typer.Argument(None, help="Lease ID to release"),
+    release_all: bool = typer.Option(
+        False, "--all", help="Release all active leases for this probe"
+    ),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Release one active lease (or all leases with --all) and revoke orphaned permissions."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        if not release_all and not (lease_id or "").strip():
+            raise ValueError("Specify a lease_id or pass --all")
+        return _session_from(opts).perm_lease_release(
+            lease_id,
+            release_all=release_all,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Permission Lease Release")
+
+
+@lease_app.command("renew")
+def perm_lease_renew(
+    ctx: typer.Context,
+    lease_id: str = typer.Argument(..., help="Active lease ID to renew"),
+    ttl: float = typer.Option(120.0, "--ttl", help="New lease TTL in seconds from now (1.0..3600.0)"),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Extend the expiration TTL of an active permission lease."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).perm_lease_renew(lease_id, ttl_s=ttl)
+
+    _run_with_errors(_run, as_json=opts["json"], title="Permission Lease Renew")
+
+
+@lease_app.command("list")
+def perm_lease_list(
+    ctx: typer.Context,
+    include_expired: bool = typer.Option(
+        False, "--include-expired", help="Include expired and released lease records"
+    ),
+    reap: bool = typer.Option(
+        True, "--reap/--no-reap", help="Reap expired leases before listing"
+    ),
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """List permission leases for the target probe (reaping expired leases by default)."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+
+    def _run() -> dict[str, Any]:
+        return _session_from(opts).perm_lease_list(
+            include_expired=include_expired,
+            reap=reap,
+        )
+
+    _run_with_errors(_run, as_json=opts["json"], title="Permission Leases")
+
+
+@lease_app.command("reap")
+def perm_lease_reap(
+    ctx: typer.Context,
+    serial: str | None = typer.Option(None, "-s", "--serial"),
+    pkg: str | None = typer.Option(None, "-p", "--pkg"),
+    alias: str | None = typer.Option(None, "-a", "--alias"),
+    timeout: float | None = typer.Option(None, "--timeout"),
+    json_out: bool = typer.Option(False, "--json"),
+) -> None:
+    """Reap expired leases and revoke any orphaned permissions without reinstalling."""
+    from catdroid.cli.main import _ctx_opts, _run_with_errors, _session_from
+
+    opts = _ctx_opts(
+        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
+    )
+    _run_with_errors(
+        lambda: _session_from(opts).perm_lease_reap(),
+        as_json=opts["json"],
+        title="Permission Lease Reap",
+    )
