@@ -206,6 +206,12 @@ def catdroid_device(
         "<queries>; pass target_sdk=35/37 explicitly when testing high-SDK limits). Before building "
         "or calling adb install, spawn reconciles live installed probes and reuses any compatible "
         "probe (returning reused=true, reused_reason) unless force_reinstall=true or fresh_key=true. "
+        "Supports custom process_name (<application android:process>, e.g. 'com.example.target' or "
+        "':worker'). When pkg is not pinned and Reuse-First finds no match, reuse_slot (default "
+        "'auto'; also accepts 'never' or a specific non-protected slot alias/package) automatically "
+        "rebuilds AXML targeting an installed mutable slot (dev.catdroid.agent.slot* or probes "
+        "created with mutable_slot=true) and upgrades it in-place via adb install -r without "
+        "overwriting baseline probes (default/universal/normal-all/permbox). "
         "Pre-built reusable options: perm_presets=['universal'] (device normal + dangerous "
         "+ AOSP special perms, excluding dangerous health.* by default for fast self-revoke), "
         "perm_presets=['permbox'] (common AOSP normal/dangerous/special perms), or "
@@ -243,6 +249,7 @@ def catdroid_spawn(
     probe_launch_mode: str | None = None,
     sink_read_permission: str | None = None,
     sink_write_permission: str | None = None,
+    process_name: str | None = None,
     debuggable: bool = False,
     fresh_key: bool = False,
     grant_permissions: bool = False,
@@ -251,6 +258,8 @@ def catdroid_spawn(
     bypass_low_target_sdk: bool | None = None,
     install_timeout: float = 35.0,
     force_reinstall: bool = False,
+    mutable_slot: bool = False,
+    reuse_slot: str | None = None,
     include_device_normal_perms: bool = False,
     build_only: bool = False,
     output_path: str | None = None,
@@ -293,6 +302,7 @@ def catdroid_spawn(
             min_sdk=min_sdk,
             target_sdk=target_sdk,
             debuggable=debuggable,
+            process_name=process_name,
             permissions=resolved_perms,
             custom_permissions=[_srv_mod.parse_custom_permission_spec(p) for p in custom_permissions or []],
             queries_packages=list(queries_packages or []),
@@ -327,6 +337,10 @@ def catdroid_spawn(
             spawn_kwargs["unlock_pin_file"] = unlock_pin_file
         if force_reinstall:
             spawn_kwargs["force_reinstall"] = True
+        if mutable_slot:
+            spawn_kwargs["mutable_slot"] = True
+        if reuse_slot is not None:
+            spawn_kwargs["reuse_slot"] = reuse_slot
         if pkg is not None:
             spawn_kwargs["package_pinned"] = True
         if build_only:

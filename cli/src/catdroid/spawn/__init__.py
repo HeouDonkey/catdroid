@@ -26,7 +26,16 @@ from catdroid.spawn.permissions import (
     resolve_permissions,
     split_dynamic_presets,
 )
-from catdroid.spawn.reuse import evaluate_probe_reuse, probe_install_signature
+from catdroid.spawn.reuse import (
+    PROTECTED_PROBE_ALIASES,
+    PROTECTED_PROBE_PACKAGES,
+    evaluate_probe_reuse,
+    is_mutable_slot_alias,
+    is_mutable_slot_package,
+    is_protected_probe,
+    probe_install_signature,
+    select_mutable_slot,
+)
 
 __all__ = [
     "AUTO_SCAN_EXCLUDED_NORMAL_PERMISSIONS",
@@ -38,6 +47,8 @@ __all__ = [
     "MetaDataSpec",
     "ParsedElement",
     "PERMISSION_PRESETS",
+    "PROTECTED_PROBE_ALIASES",
+    "PROTECTED_PROBE_PACKAGES",
     "SPECIAL_PERMISSION_APPOPS",
     "appop_for_permission",
     "build_probe_apk",
@@ -45,6 +56,9 @@ __all__ = [
     "evaluate_probe_reuse",
     "filter_scanned_dangerous_permissions",
     "filter_scanned_normal_permissions",
+    "is_mutable_slot_alias",
+    "is_mutable_slot_package",
+    "is_protected_probe",
     "list_permission_presets",
     "normalize_permission_name",
     "parse_axml",
@@ -55,5 +69,6 @@ __all__ = [
     "parse_meta_data_spec",
     "probe_install_signature",
     "resolve_permissions",
+    "select_mutable_slot",
     "split_dynamic_presets",
 ]

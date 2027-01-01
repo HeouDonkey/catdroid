@@ -164,6 +164,8 @@ def record_spawn(
             "resolver_components",
             "reused_alias",
             "reused_from_alias",
+            "process_name",
+            "mutable_slot",
         ):
             if opt_key in meta and meta[opt_key] is not None:
                 record[opt_key] = meta[opt_key]
@@ -244,7 +246,7 @@ def sync_probe_record(
         if existing is None:
             drifted = True
         else:
-            for field in ("target_sdk", "version_code", "last_update_time"):
+            for field in ("target_sdk", "version_code", "last_update_time", "process_name"):
                 live_val = live_meta.get(field)
                 prev_val = existing.get(field)
                 if live_val is not None and prev_val is not None and live_val != prev_val:
@@ -270,6 +272,12 @@ def sync_probe_record(
             record["version_code"] = live_meta["version_code"]
         if live_meta.get("last_update_time") is not None:
             record["last_update_time"] = live_meta["last_update_time"]
+        if live_meta.get("process_name") is not None:
+            record["process_name"] = live_meta["process_name"]
+        if live_meta.get("mutable_slot") is not None:
+            record["mutable_slot"] = bool(live_meta["mutable_slot"])
+        elif existing is not None and existing.get("mutable_slot") is not None:
+            record["mutable_slot"] = bool(existing["mutable_slot"])
         if live_meta.get("exists_on_device"):
             record["permissions"] = live_perms_list
             if live_meta.get("authorities"):
@@ -293,7 +301,7 @@ def sync_probe_record(
         else:
             spec_min = int(record.get("min_sdk") or 29)
             spec_target = int(record.get("target_sdk") or 29)
-            record["manifest_spec"] = {
+            spec_payload: dict[str, Any] = {
                 "package_name": pkg,
                 "min_sdk": spec_min,
                 "target_sdk": spec_target,
@@ -302,6 +310,9 @@ def sync_probe_record(
                 "debuggable": bool(live_meta.get("debuggable", False)),
                 "permissions": list(record.get("permissions") or []),
             }
+            if record.get("process_name"):
+                spec_payload["process_name"] = record["process_name"]
+            record["manifest_spec"] = spec_payload
             record["synced_from_device"] = True
 
         dev[key] = record

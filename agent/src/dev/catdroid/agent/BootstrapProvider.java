@@ -49,6 +49,7 @@ public final class BootstrapProvider extends ContentProvider {
         result.putBoolean("ok", true);
         result.putString("method", method != null ? method : "");
         result.putString("package", runtime.getPackageName());
+        result.putString("process_name", runtime.getProcessName());
         result.putInt("pid", Process.myPid());
         result.putInt("uid", Process.myUid());
         result.putString("epoch", runtime.getEpoch());

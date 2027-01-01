@@ -18,7 +18,7 @@ from catdroid.adb import install_guard
 from catdroid.adb.surface import parse_dumpsys_package
 from catdroid.adb.transport import AdbTransport, _resolve_adb, parse_adb_devices_output
 from catdroid.core.errors import AdbError
-from catdroid.spawn.reuse import probe_install_signature
+from catdroid.spawn.reuse import is_mutable_slot_package, probe_install_signature
 
 _PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^}]*):([0-9a-fA-F]+)\}")
 _DUMPSYS_USER_RE = re.compile(r"^\s*User\s+(\d+):")
@@ -432,6 +432,8 @@ class DeviceInventory:
             "authorities": authorities,
             "resolver_components": dict(parsed.get("resolver_components") or {}),
         }
+        if is_mutable_slot_package(pkg):
+            live["mutable_slot"] = True
         live["install_signature"] = probe_install_signature(live)
         return live
 
@@ -679,7 +681,14 @@ def list_devices(
     adb = _resolve_adb(adb_path)
     env_serial = (os.environ.get("CATDROID_SERIAL") or "").strip() or None
     effective_serial = serial if serial else (None if all_devices else env_serial)
-    proc = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=10)
+    proc = subprocess.run(
+        [adb, "devices", "-l"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
     if proc.returncode != 0:
         raise AdbError("ERR_ADB_FAILED", proc.stderr.strip() or "adb devices failed")
 

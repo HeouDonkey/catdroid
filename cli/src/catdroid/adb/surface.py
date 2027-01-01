@@ -332,6 +332,7 @@ def merge_manifest_surface(surface: dict[str, Any], manifest_data: bytes | None)
             "version_name",
             "min_sdk",
             "target_sdk",
+            "process_name",
             "debuggable",
             "allow_backup",
             "shared_user_id",

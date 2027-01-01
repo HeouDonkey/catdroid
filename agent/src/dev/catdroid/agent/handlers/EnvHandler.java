@@ -52,8 +52,8 @@ public final class EnvHandler {
         data.put("seccomp", parseStatusValue(statusText, "Seccomp:"));
         data.put("cap_eff", parseStatusValue(statusText, "CapEff:"));
 
-        String cmdline = JsonUtil.cleanProcString(JsonUtil.readSmallFile("/proc/self/cmdline", 1024));
-        data.put("process_name", cmdline != null ? cmdline : pkg);
+        String procName = runtime.getProcessName();
+        data.put("process_name", procName != null && !procName.isEmpty() ? procName : pkg);
 
         String selinux = JsonUtil.cleanProcString(JsonUtil.readSmallFile("/proc/self/attr/current", 1024));
         data.put("selinux_context", selinux != null ? selinux : "unavailable");

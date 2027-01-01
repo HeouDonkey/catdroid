@@ -33,6 +33,8 @@ def build_probe_apk(spec: ManifestSpec, fresh_key: bool = False) -> tuple[bytes,
         "min_sdk": spec.min_sdk,
         "target_sdk": spec.target_sdk,
         "debuggable": spec.debuggable,
+        "process_name": spec.process_name,
+        "effective_process_name": spec.effective_process_name,
         "permissions": list(spec.permissions),
         "manifest_spec": spec.model_dump(),
         "authorities": {

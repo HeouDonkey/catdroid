@@ -301,6 +301,13 @@ def spawn(
     shared_user_id: str | None = typer.Option(
         None, "--shared-user-id", help="Manifest android:sharedUserId", rich_help_panel="Identity & SDK"
     ),
+    process_name: str | None = typer.Option(
+        None,
+        "--process",
+        "--process-name",
+        help="Custom <application android:process> (e.g. com.example.target or :worker)",
+        rich_help_panel="Identity & SDK",
+    ),
     perm: list[str] = typer.Option(
         [],
         "--perm",
@@ -409,6 +416,18 @@ def spawn(
         help="Bypass Reuse-First matching and force rebuild + adb install",
         rich_help_panel="Install & Output",
     ),
+    mutable_slot: bool = typer.Option(
+        False,
+        "--mutable-slot",
+        help="Mark this spawned probe as a reusable mutable slot for future in-place adb install -r morphs",
+        rich_help_panel="Install & Output",
+    ),
+    reuse_slot: str = typer.Option(
+        "auto",
+        "--reuse-slot",
+        help="In-place mutable slot reuse policy when --pkg is not pinned: auto | never | <slot-alias-or-pkg>",
+        rich_help_panel="Install & Output",
+    ),
     build_only: bool = typer.Option(
         False,
         "--build-only",
@@ -486,6 +505,7 @@ def spawn(
             label=label,
             debuggable=debuggable,
             shared_user_id=shared_user_id,
+            process_name=process_name,
             permissions=resolved_perms,
             custom_permissions=[parse_custom_permission_spec(p) for p in custom_perm],
             queries_packages=list(queries_pkg),
@@ -514,6 +534,10 @@ def spawn(
             spawn_kwargs["unlock_pin_file"] = unlock_pin_file
         if force_reinstall:
             spawn_kwargs["force_reinstall"] = True
+        if mutable_slot:
+            spawn_kwargs["mutable_slot"] = True
+        if reuse_slot != "auto":
+            spawn_kwargs["reuse_slot"] = reuse_slot
         if pkg is not None:
             spawn_kwargs["package_pinned"] = True
         if build_only:

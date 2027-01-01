@@ -111,7 +111,14 @@ class ApkInstaller:
                 raise
 
         cmd = [self.transport.adb, "-s", self.transport.serial, *args]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         start = time.monotonic()
         deadline = start + max(1.0, install_timeout)
         last_tap: tuple[str, str, int, int, float] | None = None
@@ -266,6 +273,8 @@ class ApkInstaller:
                 [aapt2, "dump", "badging", str(apk_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10.0,
             )
         except subprocess.SubprocessError:
@@ -310,6 +319,7 @@ class ApkInstaller:
                     {"apk_path": str(apk_path)},
                 )
 
+        bypassed_new_pkg_cooldown = False
         cooldown = install_guard.get_active_cooldown(self.transport.serial)
         if cooldown is not None:
             pin_candidate = (
@@ -322,7 +332,21 @@ class ApkInstaller:
                 )
             )
             can_retry_lockscreen = bool(cooldown.get("lockscreen_detected")) and pin_candidate is not None
-            if not can_retry_lockscreen and not self._try_clear_cooldown_on_manual_install(cooldown):
+            is_replace_existing = False
+            if (
+                not can_retry_lockscreen
+                and cooldown.get("was_installed") is False
+                and not cooldown.get("lockscreen_detected")
+                and isinstance(package_name, str)
+                and package_name
+            ):
+                try:
+                    is_replace_existing = bool(self.inventory.is_package_installed(package_name))
+                except Exception:
+                    is_replace_existing = False
+            if is_replace_existing:
+                bypassed_new_pkg_cooldown = True
+            elif not can_retry_lockscreen and not self._try_clear_cooldown_on_manual_install(cooldown):
                 refreshed = install_guard.get_active_cooldown(self.transport.serial)
                 if refreshed is not None:
                     try:
@@ -440,7 +464,10 @@ class ApkInstaller:
             }
             if unlock_res is not None:
                 res_out["unlock"] = unlock_res
-            install_guard.clear_cooldown(self.transport.serial)
+            if not bypassed_new_pkg_cooldown or (
+                cooldown is not None and cooldown.get("package_name") == package_name
+            ):
+                install_guard.clear_cooldown(self.transport.serial)
             return res_out
         finally:
             self._current_install_pkg = prev_install_pkg

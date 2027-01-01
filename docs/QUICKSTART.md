@@ -44,11 +44,17 @@ catdroid spawn --reconcile --json
 # Probe with presets, auto-granted runtime permissions, and lockscreen unlock if needed
 catdroid spawn --alias hunt2 --perm-preset network,contacts --grant --json
 catdroid spawn --alias hunt2 --unlock-pin-file ./pin.txt --json
+
+# Reserve a reusable mutable slot once, then morph in-place via `adb install -r` (e.g. custom android:process)
+catdroid spawn --alias slot --mutable-slot --json
+catdroid spawn --alias proc_test --process com.example.target --json
 ```
 
 Useful manifest morphing flags for `catdroid spawn`:
 - `--perm <PERMISSION>` / `--perm-preset <names>` / `--grant`: request & grant permissions (`perm presets` lists all 17 static presets + AppOps; dynamic presets `normal-all` and `universal` scan the connected device).
 - `--target-sdk`: defaults to `29` (full Android 10–17 package visibility without `<queries>`); pass `35`/`37` explicitly only when testing high-SDK limits.
+- `--process` / `--process-name <name>`: set `<application android:process="...">` (global name like `com.example.target` or private `:suffix`).
+- `--mutable-slot` / `--reuse-slot <auto|never|alias_or_pkg>`: mark a dedicated reusable slot or reuse an installed non-protected slot in place via `adb install -r` when `--pkg` is not pinned (never overwrites `default`/`universal`/`normal-all`/`permbox`).
 - `--queries-pkg <pkg>` / `--queries-action <act>` / `--queries-authority <auth>`: declare Android 11+ `<queries>` package visibility (**visibility only — never grants access permissions**).
 - `--probe-task-affinity`, `--probe-launch-mode`, `--sink-read-perm`, `--sink-write-perm`: customize probe component & bait attributes.
 - `--auto-confirm`: tap safe installer/permission dialogs via UI automation (`ERR_INSTALL_REQUIRES_AUTH` if credentials appear).

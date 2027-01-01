@@ -599,6 +599,7 @@ def _deeplink_rows(component: str, flt: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _application(elem: ParsedElement, out: dict[str, Any]) -> None:
     out["application_name"] = elem.get("name")
+    out["process_name"] = elem.get("process")
     out["debuggable"] = _to_bool(elem.get("debuggable"), False)
     out["allow_backup"] = _to_bool(elem.get("allowBackup"), True)
     out["uses_cleartext_traffic"] = _to_bool(elem.get("usesCleartextTraffic"), True)
@@ -636,6 +637,7 @@ def parse_manifest_axml(data: bytes) -> dict[str, Any]:
         "shared_user_id": manifest.get("sharedUserId"),
         "min_sdk": None,
         "target_sdk": None,
+        "process_name": None,
         "debuggable": False,
         "allow_backup": True,
         "uses_permissions": [],

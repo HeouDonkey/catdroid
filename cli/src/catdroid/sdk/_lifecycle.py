@@ -27,6 +27,8 @@ class _LifecycleMixin:
         unlock_pin_file: str | Path | None = None,
         force_reinstall: bool = False,
         package_pinned: bool = False,
+        reuse_slot: str | bool | None = "auto",
+        mutable_slot: bool = False,
         build_only: bool = False,
         output_path: str | Path | None = None,
     ) -> dict[str, Any]:
@@ -70,6 +72,8 @@ class _LifecycleMixin:
                     "built_only": True,
                     "apk_path": str(out_path),
                     "target_sdk": meta.get("target_sdk"),
+                    "process_name": meta.get("process_name"),
+                    "effective_process_name": meta.get("effective_process_name"),
                     "permissions_count": len(meta.get("permissions") or []),
                 },
                 "error": None,
@@ -77,6 +81,7 @@ class _LifecycleMixin:
 
         # Reuse-First: check live reconciled probes on the device before building or installing.
         reconcile_fn = getattr(self.adb, "reconcile_probes", None)
+        candidates: list[dict[str, Any]] | None = None
         if (
             not force_reinstall
             and not fresh_key
@@ -91,6 +96,8 @@ class _LifecycleMixin:
                 spec, candidates, package_pinned=package_pinned
             )
             for cand, reason in matches:
+                if mutable_slot and _session_mod.is_protected_probe(cand, all_candidates=candidates):
+                    continue
                 cand_pkg = str(cand.get("package_name") or "").strip()
                 if not cand_pkg:
                     continue
@@ -107,6 +114,23 @@ class _LifecycleMixin:
                     if callable(close_cand):
                         close_cand()
                     continue
+
+                ping_data = ping_res.get("data") if isinstance(ping_res.get("data"), dict) else {}
+                live_proc = ping_data.get("process_name")
+                if isinstance(live_proc, str) and live_proc.strip():
+                    live_proc = live_proc.strip()
+                    proc_mismatch = False
+                    if spec.process_name is None:
+                        proc_mismatch = live_proc != cand_pkg
+                    elif spec.process_name.startswith(":"):
+                        proc_mismatch = live_proc != f"{cand_pkg}{spec.process_name}"
+                    else:
+                        proc_mismatch = live_proc != spec.process_name
+                    if proc_mismatch:
+                        close_cand = getattr(cand_agent, "close", None)
+                        if callable(close_cand):
+                            close_cand()
+                        continue
 
                 orig_alias = cand.get("alias")
                 is_shared_alias = bool(orig_alias and orig_alias != alias)
@@ -126,9 +150,13 @@ class _LifecycleMixin:
                     "synced_from_device",
                     "defined_permissions",
                     "resolver_components",
+                    "process_name",
+                    "mutable_slot",
                 ):
                     if opt_key in cand and cand[opt_key] is not None:
                         cand_meta[opt_key] = cand[opt_key]
+                if mutable_slot and not _session_mod.is_protected_probe(cand, all_candidates=candidates):
+                    cand_meta["mutable_slot"] = True
                 if is_shared_alias:
                     cand_meta["reused_alias"] = True
                     cand_meta["reused_from_alias"] = orig_alias
@@ -154,6 +182,7 @@ class _LifecycleMixin:
                     "alias": alias,
                     "package_name": cand_pkg,
                     "reused": True,
+                    "replaced_slot": False,
                     "reused_reason": reason,
                     "reused_package": cand_pkg,
                     "reused_from_alias": orig_alias,
@@ -171,9 +200,11 @@ class _LifecycleMixin:
                         "package_name": cand_pkg,
                         "alias": alias,
                         "reused": True,
+                        "replaced_slot": False,
                         "reused_reason": reason,
                         "reused_from_alias": orig_alias,
                         "target_sdk": cand_meta.get("target_sdk"),
+                        "process_name": cand_meta.get("process_name"),
                         "permissions_count": len(cand_meta.get("permissions") or []),
                         "probe_ping": ping_res.get("data"),
                     },
@@ -189,13 +220,96 @@ class _LifecycleMixin:
                 reused_out["duration_ms"] = int((time.monotonic() - t0) * 1000)
                 return reused_out
 
-        apk_bytes, meta = _session_mod.build_probe_apk(spec, fresh_key=fresh_key)
+        # In-place mutable slot reuse: when no specific new package name is pinned (or a slot is
+        # named explicitly), rebuild AXML targeting an already-installed non-protected mutable slot
+        # and upgrade it silently via `adb install -r`.
+        explicit_slot_requested = (
+            isinstance(reuse_slot, str)
+            and reuse_slot.strip().lower()
+            not in {"", "auto", "never", "off", "false", "none", "true", "on"}
+        )
+        if explicit_slot_requested and fresh_key:
+            raise ValueError(
+                "Cannot combine explicit reuse_slot with fresh_key=True "
+                "(in-place adb install -r requires a matching signing key)"
+            )
+
+        effective_spec = spec
+        replaced_slot = False
+        slot_pkg: str | None = None
+        original_req_pkg = getattr(spec, "package_name", None)
+        if (
+            not fresh_key
+            and isinstance(spec, _session_mod.ManifestSpec)
+            and (explicit_slot_requested or (not package_pinned and not force_reinstall))
+        ):
+            if candidates is None and callable(reconcile_fn):
+                try:
+                    candidates = reconcile_fn(persist=True)
+                except Exception:
+                    candidates = []
+            if candidates is not None:
+                active_lease_pkgs: set[str] = set()
+                try:
+                    from catdroid.sdk import perm_lease
+
+                    store = perm_lease.load_store()
+                    now_ts = perm_lease.current_timestamp()
+                    for cand in candidates:
+                        cpkg = str(cand.get("package_name") or "").strip()
+                        if cpkg and perm_lease.active_leases_for_scope(
+                            store,
+                            serial=self.serial,
+                            user_id=user_id,
+                            package_name=cpkg,
+                            now=now_ts,
+                        ):
+                            active_lease_pkgs.add(cpkg)
+                except Exception:
+                    pass
+                slot_cand = _session_mod.select_mutable_slot(
+                    candidates,
+                    requested_alias=alias,
+                    slot=reuse_slot,
+                    active_lease_pkgs=active_lease_pkgs,
+                )
+                if slot_cand is not None:
+                    slot_pkg = str(slot_cand["package_name"])
+                    if package_pinned and slot_pkg != spec.package_name:
+                        raise ValueError(
+                            f"Cannot combine explicit pkg {spec.package_name!r} with a different "
+                            f"reuse_slot {slot_pkg!r}"
+                        )
+                    prev_vc = slot_cand.get("version_code")
+                    slot_vc = (
+                        max(spec.version_code, prev_vc)
+                        if (spec.version_code == 1 and isinstance(prev_vc, int) and prev_vc > 1)
+                        else spec.version_code
+                    )
+                    effective_spec = spec.model_copy(
+                        update={"package_name": slot_pkg, "version_code": slot_vc}
+                    )
+                    replaced_slot = True
+
+        apk_bytes, meta = _session_mod.build_probe_apk(effective_spec, fresh_key=fresh_key)
+        is_marked_mutable = bool(
+            mutable_slot
+            or replaced_slot
+            or _session_mod.is_mutable_slot_package(effective_spec.package_name)
+            or _session_mod.is_mutable_slot_alias(alias)
+        )
+        if is_marked_mutable and not _session_mod.is_protected_probe(
+            {"package_name": effective_spec.package_name, "alias": alias}
+        ):
+            meta["mutable_slot"] = True
+
         install_kwargs: dict[str, Any] = {
-            "package_name": spec.package_name,
-            "target_sdk": spec.target_sdk,
+            "package_name": effective_spec.package_name,
+            "target_sdk": effective_spec.target_sdk,
             "bypass_low_target_sdk": bypass_low_target_sdk,
             "grant_permissions": grant_permissions,
-            "reinstall_on_conflict": reinstall_on_conflict,
+            # Never auto-uninstall an existing mutable slot on conflict; preserve the installed slot.
+            "reinstall_on_conflict": False if replaced_slot else reinstall_on_conflict,
             "auto_confirm": auto_confirm,
             "install_timeout": install_timeout,
         }
@@ -208,16 +322,46 @@ class _LifecycleMixin:
                 _session_mod.install_guard.update_pending_spawn(
                     self.serial,
                     alias=alias,
-                    package_name=spec.package_name,
-                    target_sdk=getattr(spec, "target_sdk", None),
+                    package_name=effective_spec.package_name,
+                    target_sdk=getattr(effective_spec, "target_sdk", None),
                     user_id=user_id,
                 )
             raise
-        self.adb.remove_forward_for_socket(f"catdroid_{spec.package_name}")
+
+        if replaced_slot:
+            try:
+                from catdroid.sdk import perm_lease
+
+                with perm_lease.locked_lease_scope(self.serial, user_id, effective_spec.package_name):
+                    with perm_lease.locked_lease_file():
+                        store = perm_lease.load_store()
+                        cleared = perm_lease.clear_active_in_scope(
+                            store,
+                            serial=self.serial,
+                            user_id=user_id,
+                            package_name=effective_spec.package_name,
+                            now=perm_lease.current_timestamp(),
+                        )
+                        if cleared:
+                            perm_lease.prune_historical_leases(store)
+                            perm_lease.save_store_atomic(store)
+            except Exception:
+                pass
+
+        inspect_fn = getattr(self.adb, "inspect_installed_probe", None)
+        if callable(inspect_fn):
+            try:
+                live_after = inspect_fn(effective_spec.package_name)
+                if isinstance(live_after, dict) and live_after.get("last_update_time") is not None:
+                    meta["last_update_time"] = live_after["last_update_time"]
+            except Exception:
+                pass
+
+        self.adb.remove_forward_for_socket(f"catdroid_{effective_spec.package_name}")
         rec = _session_mod.state.record_spawn(self.serial, alias, meta, user_id=user_id)
 
         self.alias = alias
-        self.pkg = spec.package_name
+        self.pkg = effective_spec.package_name
         close_prev = getattr(getattr(self, "agent", None), "close", None)
         if callable(close_prev):
             close_prev()
@@ -239,28 +383,38 @@ class _LifecycleMixin:
             "outcome": ping_res.get("outcome", "allowed"),
             "serial": self.serial,
             "alias": alias,
-            "package_name": spec.package_name,
+            "package_name": effective_spec.package_name,
             "reused": False,
+            "replaced_slot": replaced_slot,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "apk": meta,
             "install": install_res,
             "state": rec,
             "probe_ping": ping_res.get("data"),
             "data": {
-                "package_name": spec.package_name,
+                "package_name": effective_spec.package_name,
                 "alias": alias,
                 "reused": False,
+                "replaced_slot": replaced_slot,
                 "target_sdk": meta.get("target_sdk"),
+                "process_name": meta.get("process_name"),
+                "effective_process_name": meta.get("effective_process_name"),
+                "mutable_slot": bool(meta.get("mutable_slot", False)),
                 "permissions_count": len(meta.get("permissions") or []),
                 "installed": bool(install_res.get("installed", True)),
                 "probe_ping": ping_res.get("data"),
             },
             "error": None,
         }
-        if grant_permissions and getattr(spec, "permissions", None):
+        if replaced_slot and slot_pkg:
+            out["slot_package"] = slot_pkg
+            out["requested_package"] = original_req_pkg
+            out["data"]["slot_package"] = slot_pkg
+            out["data"]["requested_package"] = original_req_pkg
+        if grant_permissions and getattr(effective_spec, "permissions", None):
             live = self._read_live_perm_state()
             grant_actions = self._apply_runtime_grants(
-                list(spec.permissions),
+                list(effective_spec.permissions),
                 set(live["granted"]),
                 auto_confirm=auto_confirm,
             )

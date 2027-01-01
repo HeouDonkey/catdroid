@@ -78,7 +78,14 @@ class AdbTransport:
         chosen = serial or os.environ.get("CATDROID_SERIAL")
         if chosen:
             return chosen
-        proc = subprocess.run([self.adb, "devices", "-l"], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(
+            [self.adb, "devices", "-l"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
         if proc.returncode != 0:
             raise AdbError("ERR_ADB_FAILED", proc.stderr.strip() or "adb devices failed")
         devs = parse_adb_devices_output(proc.stdout)
@@ -96,7 +103,14 @@ class AdbTransport:
     def run(self, args: list[str], *, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
         cmd = [self.adb, "-s", self.serial, *args]
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired as exc:
             raise AdbError(
                 "ERR_ADB_TIMEOUT",
@@ -160,7 +174,14 @@ class AdbTransport:
         self.run(["shell", "input", "text", shlex.quote(encoded)], timeout=8.0)
 
     def list_forwards(self) -> list[tuple[str, str, str]]:
-        proc = subprocess.run([self.adb, "forward", "--list"], capture_output=True, text=True, timeout=8.0)
+        proc = subprocess.run(
+            [self.adb, "forward", "--list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+        )
         if proc.returncode != 0:
             return []
         entries: list[tuple[str, str, str]] = []
@@ -340,8 +361,14 @@ class AdbTransport:
         seen = set(tail_proc.stdout.splitlines()) if tail_proc.returncode == 0 else set()
         return ts, seen
 
-    def logcat_since(self, marker_ts: str, previous_lines: set[str]) -> list[str]:
-        proc = self.run(["logcat", "-d", "-v", "threadtime", "-T", marker_ts], timeout=8.0)
+    def logcat_since(
+        self,
+        marker_ts: str,
+        previous_lines: set[str],
+        *,
+        max_lines: int = 10000,
+    ) -> list[str]:
+        proc = self.run(["logcat", "-d", "-v", "threadtime", "-T", marker_ts], timeout=12.0)
         if proc.returncode != 0:
             return []
         lines: list[str] = []
@@ -351,4 +378,6 @@ class AdbTransport:
             if line in previous_lines:
                 continue
             lines.append(line)
-        return lines[-250:]
+        if max_lines > 0 and len(lines) > max_lines:
+            return lines[-max_lines:]
+        return lines

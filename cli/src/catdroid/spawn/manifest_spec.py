@@ -11,6 +11,7 @@ from catdroid.spawn.permissions import expand_permission_tokens, normalize_permi
 
 LAUNCH_MODES: tuple[str, ...] = ("standard", "singleTop", "singleTask", "singleInstance")
 _ASCII_PKG_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ASCII_PROC_SUFFIX_SEG_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _MAX_VERSION_CODE = 0x7FFFFFFF
 LAUNCH_MODE_CODES: dict[str, int] = {
     "standard": 0,
@@ -92,6 +93,7 @@ class ManifestSpec(BaseModel):
     label: str = "CatDroid"
     debuggable: bool = False
     shared_user_id: str | None = None
+    process_name: str | None = None
 
     permissions: list[str] = Field(default_factory=list)
     custom_permissions: list[CustomPermissionSpec] = Field(default_factory=list)
@@ -167,6 +169,41 @@ class ManifestSpec(BaseModel):
                 )
         return v
 
+    @field_validator("process_name")
+    @classmethod
+    def _validate_process_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        raw = v.strip()
+        if not raw or len(raw) > 255 or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+            raise ValueError(f"Invalid Android android:process value: {v!r}")
+        if raw.startswith(":"):
+            suffix = raw[1:]
+            if not suffix or ":" in suffix:
+                raise ValueError(f"Invalid private Android process name: {v!r}")
+            for part in suffix.split("."):
+                if not _ASCII_PROC_SUFFIX_SEG_RE.match(part):
+                    raise ValueError(f"Invalid Android process name segment: {part!r}")
+            return raw
+        if raw.count(":") > 1:
+            raise ValueError(f"Invalid Android process name: {v!r}")
+        base, sep, suffix = raw.partition(":")
+        parts = base.split(".")
+        if len(parts) < 2:
+            raise ValueError(
+                f"Invalid global Android process name {v!r}: must contain at least one '.' or start with ':'"
+            )
+        for part in parts:
+            if not _ASCII_PKG_SEG_RE.match(part):
+                raise ValueError(f"Invalid Android process name segment: {part!r}")
+        if sep:
+            if not suffix:
+                raise ValueError(f"Invalid Android process name suffix: {v!r}")
+            for part in suffix.split("."):
+                if not _ASCII_PROC_SUFFIX_SEG_RE.match(part):
+                    raise ValueError(f"Invalid Android process name suffix segment: {part!r}")
+        return raw
+
     @field_validator("version_code")
     @classmethod
     def _validate_version_code(cls, v: int) -> int:
@@ -196,6 +233,14 @@ class ManifestSpec(BaseModel):
     @property
     def effective_sink_authority(self) -> str:
         return self.sink_authority or f"{self.package_name}.catdroid.sink"
+
+    @property
+    def effective_process_name(self) -> str:
+        if not self.process_name:
+            return self.package_name
+        if self.process_name.startswith(":"):
+            return f"{self.package_name}{self.process_name}"
+        return self.process_name
 
 
 def parse_intent_filter_spec(raw: str, *, default_category: bool = False) -> IntentFilterSpec:

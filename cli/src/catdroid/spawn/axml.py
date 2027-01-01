@@ -230,6 +230,8 @@ def build_manifest_tree(spec: ManifestSpec) -> Element:
     ]
     if spec.debuggable:
         app_attrs.append(_android_bool("debuggable", True))
+    if spec.process_name:
+        app_attrs.append(_android_str("process", spec.process_name))
 
     app_children: list[Element] = []
 

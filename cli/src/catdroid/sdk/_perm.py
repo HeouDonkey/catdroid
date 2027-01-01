@@ -319,6 +319,20 @@ class _PermMixin:
         resp_data = res.get("data") if isinstance(res.get("data"), dict) else {}
         if old_pid is None and isinstance(resp_data.get("pid"), int):
             old_pid = resp_data["pid"]
+        target_proc_name = str(resp_data.get("process_name") or "").strip() or self.pkg
+        if target_proc_name == self.pkg:
+            import catdroid.sdk.session as _session_mod
+
+            rec_for_proc = _session_mod.state.get_probe_record(
+                self.serial, pkg=self.pkg, user_id=getattr(self, "user_id", None)
+            )
+            if isinstance(rec_for_proc, dict):
+                raw_proc = rec_for_proc.get("process_name")
+                if not raw_proc and isinstance(rec_for_proc.get("manifest_spec"), dict):
+                    raw_proc = rec_for_proc["manifest_spec"].get("process_name")
+                if isinstance(raw_proc, str) and raw_proc.strip():
+                    rp = raw_proc.strip()
+                    target_proc_name = f"{self.pkg}{rp}" if rp.startswith(":") else rp
         scheduled = [str(p) for p in (resp_data.get("scheduled") or []) if p]
         if not scheduled:
             return {
@@ -393,7 +407,7 @@ class _PermMixin:
                 exited = False
                 while time.monotonic() < deadline:
                     try:
-                        cur_pid = pidof_fn(self.pkg)
+                        cur_pid = pidof_fn(target_proc_name)
                     except Exception:
                         cur_pid = None
                     if cur_pid is None or (old_pid is not None and cur_pid != old_pid):
@@ -408,7 +422,7 @@ class _PermMixin:
                     stop_deadline = time.monotonic() + 1.5
                     while time.monotonic() < stop_deadline:
                         try:
-                            if pidof_fn(self.pkg) is None:
+                            if pidof_fn(target_proc_name) is None:
                                 break
                         except Exception:
                             break

@@ -1,6 +1,8 @@
 package dev.catdroid.agent;
 
+import android.app.Application;
 import android.content.Context;
+import android.os.Build;
 import android.os.Process;
 import android.util.Log;
 
@@ -10,6 +12,7 @@ import dev.catdroid.agent.server.ControlServer;
 import dev.catdroid.agent.sink.SinkStore;
 import dev.catdroid.agent.state.HandleRegistry;
 import dev.catdroid.agent.state.PendingLaunch;
+import dev.catdroid.agent.util.JsonUtil;
 
 import java.lang.ref.WeakReference;
 import java.security.SecureRandom;
@@ -87,6 +90,7 @@ public final class AgentRuntime {
 
     private final Context appContext;
     private final String packageName;
+    private final String processName;
     private final String epoch;
     private final long startTimeMs;
     private final String socketName;
@@ -103,6 +107,7 @@ public final class AgentRuntime {
     private AgentRuntime(Context appContext) {
         this.appContext = appContext;
         this.packageName = appContext.getPackageName();
+        this.processName = resolveProcessName(this.packageName);
         this.epoch = randomEpoch();
         this.startTimeMs = System.currentTimeMillis();
         this.socketName = "catdroid_" + this.packageName;
@@ -115,8 +120,9 @@ public final class AgentRuntime {
         this.sinkStore = new SinkStore(appContext);
         this.controlServer = new ControlServer(this);
         this.controlServer.start();
-        Log.i(TAG, "Started CatDroid runtime pkg=" + packageName + " pid=" + Process.myPid()
-                + " uid=" + Process.myUid() + " epoch=" + epoch + " socket=" + socketName);
+        Log.i(TAG, "Started CatDroid runtime pkg=" + packageName + " proc=" + processName
+                + " pid=" + Process.myPid() + " uid=" + Process.myUid()
+                + " epoch=" + epoch + " socket=" + socketName);
     }
 
     public static AgentRuntime ensureStarted(Context context) {
@@ -150,12 +156,33 @@ public final class AgentRuntime {
         return sb.toString();
     }
 
+    private static String resolveProcessName(String fallbackPkg) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                String proc = Application.getProcessName();
+                if (proc != null && !proc.isEmpty()) {
+                    return proc;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String cmdline = JsonUtil.cleanProcString(JsonUtil.readSmallFile("/proc/self/cmdline", 1024));
+        if (cmdline != null && !cmdline.isEmpty()) {
+            return cmdline;
+        }
+        return fallbackPkg;
+    }
+
     public Context getAppContext() {
         return appContext;
     }
 
     public String getPackageName() {
         return packageName;
+    }
+
+    public String getProcessName() {
+        return processName;
     }
 
     public String getEpoch() {

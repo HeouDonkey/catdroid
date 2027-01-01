@@ -157,6 +157,7 @@ public final class CommandRouter {
                 case "ping": {
                     JSONObject data = new JSONObject();
                     data.put("package", runtime.getPackageName());
+                    data.put("process_name", runtime.getProcessName());
                     data.put("epoch", runtime.getEpoch());
                     data.put("pid", Process.myPid());
                     data.put("uid", Process.myUid());

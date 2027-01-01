@@ -44,6 +44,9 @@ Safety rules that are never optional:
 ```bash
 # Default target_sdk=29 (full package visibility without <queries>); reuses compatible live probes:
 catdroid spawn --alias hunt1 --json
+# Reserve a reusable mutable slot once, then morph in-place via `adb install -r` without new package names:
+catdroid spawn --alias slot --mutable-slot --json
+catdroid spawn --alias proc_test --process com.example.target --json   # sets <application android:process>
 # Force rebuild + install only when truly needed:
 catdroid spawn --alias hunt1 --force-reinstall --json
 # Explicitly test high-SDK (Android 11+ / 15+) behavior restrictions:
@@ -69,15 +72,26 @@ installed probes from `dumpsys package` (healing stale `state.json` aliases such
 and reuses any compatible online probe (`reused: true`, `reused_reason`: e.g.
 `queries_skipped_for_target_sdk_le_29`, `exact_probe_match`, or `existing_probe_covers_spec`).
 Zero-permission requests never reuse a high-permission probe (`permbox`/`normal-all`), custom
-spoofed packages never reuse `dev.catdroid.agent`, and explicit `target_sdk=35`/`37` requests
-never reuse a `target_sdk=29` probe.
+spoofed packages never reuse `dev.catdroid.agent`, custom `process_name` (`--process`) requests
+only reuse probes running with the exact matching process name, and explicit `target_sdk=35`/`37`
+requests never reuse a `target_sdk=29` probe.
 
-If an installer demands interactive authentication/CAPTCHA, `spawn`/`install` aborts with
-`ERR_INSTALL_REQUIRES_AUTH` and trips a per-device circuit breaker (default **600s**, configured
-via `CATDROID_INSTALL_AUTH_COOLDOWN_S`, `0` disables). During cooldown, subsequent installs fail
-fast with `ERR_INSTALL_AUTH_COOLDOWN` listing installed probes to reuse instead. After finishing
-a manual install on the phone, run `catdroid_spawn(action="reconcile")` (or `catdroid devices`)
-to sync `state.json` and clear the cooldown automatically.
+When `--pkg` is not pinned and Reuse-First finds no matching probe, `spawn` (`--reuse-slot auto`,
+the default) can reuse an already-installed **mutable slot** (`dev.catdroid.agent.slot*` or a
+probe created with `--mutable-slot`) by recompiling AXML for that slot's package name and running
+in-place `adb install -r` (`replaced_slot: true`), syncing `state.json` and clearing stale
+permission leases on the slot while strictly protecting baseline probes (`default`, `universal`,
+`normal-all`, `permbox`). Pass `--reuse-slot <alias_or_pkg>` to replace a specific non-protected
+probe in place, or `--reuse-slot never` to force a new package name.
+
+If an installer demands interactive authentication/CAPTCHA on a new package install, `spawn`/`install`
+aborts with `ERR_INSTALL_REQUIRES_AUTH` and trips a per-device circuit breaker (default **600s**,
+configured via `CATDROID_INSTALL_AUTH_COOLDOWN_S`, `0` disables). During a new-package cooldown,
+new-package installs fail fast with `ERR_INSTALL_AUTH_COOLDOWN` listing installed probes to reuse,
+while in-place `adb install -r` upgrades of already-installed mutable slots remain permitted (unless
+an upgrade itself triggers auth). After finishing a manual install on the phone, run
+`catdroid_spawn(action="reconcile")` (or `catdroid devices`) to sync `state.json` and clear the
+cooldown automatically.
 
 ### 1b. Dynamic & composable permissions (`catdroid perm`)
 

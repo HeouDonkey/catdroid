@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from catdroid.spawn.manifest_spec import (
@@ -15,6 +16,37 @@ from catdroid.spawn.manifest_spec import (
 from catdroid.spawn.permissions import normalize_permission_name
 
 DEFAULT_BASE_PKG = "dev.catdroid.agent"
+PROTECTED_PROBE_ALIASES: frozenset[str] = frozenset(
+    {
+        "default",
+        "universal",
+        "normal-all",
+        "normal_all",
+        "permbox",
+    }
+)
+BASELINE_SPAWN_ALIASES: frozenset[str] = frozenset(
+    {
+        "universal",
+        "normal-all",
+        "normal_all",
+        "permbox",
+    }
+)
+PROTECTED_PROBE_PACKAGES: frozenset[str] = frozenset(
+    {
+        DEFAULT_BASE_PKG,
+        f"{DEFAULT_BASE_PKG}.universal",
+        f"{DEFAULT_BASE_PKG}.normal_all",
+        f"{DEFAULT_BASE_PKG}.permbox",
+    }
+)
+_MUTABLE_SLOT_PKG_RE = re.compile(
+    r"^dev\.catdroid\.agent\.(?:slot(?:[_0-9][A-Za-z0-9_]*)?|mutable(?:_[A-Za-z0-9_]+)?)$"
+)
+_MUTABLE_SLOT_ALIAS_RE = re.compile(
+    r"^(?:slot(?:[-_0-9][A-Za-z0-9_-]*)?|mutable(?:[-_][A-Za-z0-9_-]+)?)$"
+)
 # OS-synthesized additive permissions that Android injects into dumpsys requested permissions
 # even when an authoritative targetSdk<=32/36 zero-perm ManifestSpec declares no permissions.
 _OS_IMPLICIT_ADDITIVE_PERMS: frozenset[str] = frozenset(
@@ -27,6 +59,149 @@ _OS_IMPLICIT_ADDITIVE_PERMS: frozenset[str] = frozenset(
 
 def _is_catdroid_namespace_pkg(pkg: str) -> bool:
     return pkg == DEFAULT_BASE_PKG or pkg.startswith(f"{DEFAULT_BASE_PKG}.")
+
+
+def is_mutable_slot_package(pkg: str | None) -> bool:
+    """Return True if ``pkg`` follows the dedicated mutable slot naming convention."""
+    if not pkg:
+        return False
+    return bool(_MUTABLE_SLOT_PKG_RE.match(pkg.strip()))
+
+
+def is_mutable_slot_alias(alias: str | None) -> bool:
+    """Return True if ``alias`` follows the dedicated mutable slot alias convention."""
+    if not alias:
+        return False
+    return bool(_MUTABLE_SLOT_ALIAS_RE.match(alias.strip().lower()))
+
+
+def _norm_process_name(raw_proc: str | None, pkg: str) -> str | None:
+    if not raw_proc:
+        return None
+    proc = str(raw_proc).strip()
+    if not proc or proc == pkg:
+        return None
+    return proc
+
+
+def _effective_process_name(raw_proc: str | None, pkg: str) -> str:
+    proc = _norm_process_name(raw_proc, pkg)
+    if not proc:
+        return pkg
+    if proc.startswith(":"):
+        return f"{pkg}{proc}"
+    return proc
+
+
+def is_protected_probe(
+    cand: dict[str, Any],
+    *,
+    all_candidates: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True when ``cand`` is a protected baseline or non-CatDroid probe that must not be clobbered."""
+    pkg = str(cand.get("package_name") or "").strip()
+    if not pkg or not _is_catdroid_namespace_pkg(pkg):
+        return True
+    if pkg in PROTECTED_PROBE_PACKAGES:
+        return True
+    if cand.get("mutable_slot") is False:
+        return True
+    aliases: set[str] = set()
+    raw_alias = cand.get("alias")
+    if isinstance(raw_alias, str) and raw_alias.strip():
+        aliases.add(raw_alias.strip().lower())
+    for other in all_candidates or ():
+        if isinstance(other, dict) and str(other.get("package_name") or "").strip() == pkg:
+            if other.get("mutable_slot") is False:
+                return True
+            oa = other.get("alias")
+            if isinstance(oa, str) and oa.strip():
+                aliases.add(oa.strip().lower())
+    return any(al in PROTECTED_PROBE_ALIASES for al in aliases)
+
+
+def select_mutable_slot(
+    candidates: list[dict[str, Any]],
+    *,
+    requested_alias: str = "default",
+    slot: str | bool | None = "auto",
+    active_lease_pkgs: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Select an already-installed mutable probe slot eligible for in-place ``adb install -r``."""
+    if slot is False:
+        return None
+    if isinstance(slot, str):
+        low = slot.strip().lower()
+        if low in {"", "never", "off", "false", "none"}:
+            return None
+        is_auto = low in {"auto", "true", "on"}
+        explicit_target = None if is_auto else slot.strip()
+    elif slot is None or slot is True:
+        is_auto = True
+        explicit_target = None
+    else:
+        raise ValueError(f"Unsupported reuse_slot value: {slot!r}")
+
+    by_pkg: dict[str, dict[str, Any]] = {}
+    aliases_by_pkg: dict[str, set[str]] = {}
+    for cand in candidates or []:
+        if not isinstance(cand, dict) or cand.get("installed") is False:
+            continue
+        pkg = str(cand.get("package_name") or "").strip()
+        if not pkg:
+            continue
+        al = str(cand.get("alias") or "").strip()
+        if al:
+            aliases_by_pkg.setdefault(pkg, set()).add(al)
+        if pkg not in by_pkg:
+            by_pkg[pkg] = dict(cand)
+        else:
+            if cand.get("mutable_slot") is True:
+                by_pkg[pkg]["mutable_slot"] = True
+            elif cand.get("mutable_slot") is False:
+                by_pkg[pkg]["mutable_slot"] = False
+
+    if explicit_target is not None:
+        matched: dict[str, Any] | None = None
+        for pkg, cand in by_pkg.items():
+            if pkg == explicit_target or explicit_target in aliases_by_pkg.get(pkg, set()):
+                matched = cand
+                break
+        if matched is None:
+            raise ValueError(
+                f"Requested mutable slot {explicit_target!r} is not installed on this device"
+            )
+        if is_protected_probe(matched, all_candidates=candidates):
+            raise ValueError(
+                f"Refusing to overwrite protected baseline probe {matched['package_name']!r} via slot replace"
+            )
+        return matched
+
+    req_alias_low = (requested_alias or "").strip().lower()
+    if req_alias_low in BASELINE_SPAWN_ALIASES:
+        return None
+
+    leased = active_lease_pkgs or set()
+    eligible: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
+    for pkg, cand in by_pkg.items():
+        if is_protected_probe(cand, all_candidates=candidates):
+            continue
+        is_marked = cand.get("mutable_slot") is True or is_mutable_slot_package(pkg)
+        if not is_marked:
+            continue
+        pkg_aliases = aliases_by_pkg.get(pkg, set())
+        sort_key = (
+            0 if requested_alias in pkg_aliases else 1,
+            0 if pkg not in leased else 1,
+            0 if pkg == f"{DEFAULT_BASE_PKG}.slot" else 1,
+            pkg,
+        )
+        eligible.append((sort_key, cand))
+
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: item[0])
+    return eligible[0][1]
 
 
 def _norm_perm_set(items: Any) -> set[str]:
@@ -48,6 +223,7 @@ def probe_install_signature(live_probe: dict[str, Any]) -> dict[str, Any]:
     return {
         "version_code": live_probe.get("version_code"),
         "target_sdk": live_probe.get("target_sdk"),
+        "process_name": live_probe.get("process_name"),
         "last_update_time": live_probe.get("last_update_time"),
         "permissions_sha256": digest,
     }
@@ -338,6 +514,25 @@ def evaluate_probe_reuse(
                 cand_shared_uid = cand_spec.shared_user_id
         if cand_shared_uid != req.shared_user_id:
             continue
+
+        # 8b. Application android:process compatibility
+        req_proc = _norm_process_name(req.process_name, req_pkg)
+        cand_raw_proc: str | None = None
+        if cand_spec is not None and not synced_from_device:
+            cand_raw_proc = cand_spec.process_name
+        else:
+            raw_p = cand.get("process_name")
+            cand_raw_proc = str(raw_p).strip() if isinstance(raw_p, str) and raw_p.strip() else None
+        cand_proc = _norm_process_name(cand_raw_proc, cand_pkg)
+        if req_proc is None:
+            if cand_proc is not None:
+                continue
+        elif req_proc.startswith(":"):
+            if cand_proc != req_proc:
+                continue
+        else:
+            if _effective_process_name(cand_raw_proc, cand_pkg) != req_proc:
+                continue
 
         if req.version_code != 1:
             cand_vc = cand.get("version_code")
