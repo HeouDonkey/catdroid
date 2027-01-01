@@ -481,7 +481,7 @@ def test_new_package_cooldown_allows_in_place_replace_existing_probe(
     monkeypatch.setattr(inventory, "sdk_int", lambda: 37)
     monkeypatch.setattr(inventory, "is_package_installed", lambda pkg: pkg in installed_set)
     monkeypatch.setattr(inventory, "detect_installed_probes", lambda: [])
-    monkeypatch.setattr(lockscreen, "resolve_unlock_pin_file", lambda: None)
+    monkeypatch.setattr(lockscreen, "resolve_unlock_pin_file", lambda: None, raising=False)
 
     run_calls: list[list[str]] = []
 
