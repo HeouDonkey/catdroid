@@ -119,6 +119,7 @@ class _McpStdioClient:
         self._timeout_s = timeout_s
         self._next_id = 1
         self._proc: subprocess.Popen[str] | None = None
+        self.last_wire_bytes = 0
 
     def __enter__(self) -> _McpStdioClient:
         self._proc = subprocess.Popen(
@@ -194,6 +195,7 @@ class _McpStdioClient:
             )
         line = self._proc.stdout.readline()
         assert line != "", f"catdroid mcp closed stdout before answering {method!r}"
+        self.last_wire_bytes = len(line.encode("utf-8"))
         stripped = line.strip()
         assert stripped, f"Unexpected empty line on MCP stdout before answering {method!r}"
         try:
@@ -500,7 +502,30 @@ def test_s1_lifecycle_reuse_process_and_mutable_slot(e2e_sandbox: E2eSandbox) ->
         probe_pkgs = {p.get("package_name") for p in rec["data"]["probes"]}
         assert {DEFAULT_PKG, SLOT_PKG} <= probe_pkgs
 
-        despawn_slot = e2e_sandbox.run_cli("despawn", "--alias", "e2e_worker", "--json")
+        # Despawning a borrowing alias must keep the mutable slot anchor installed.
+        despawn_borrower = e2e_sandbox.run_cli("despawn", "--alias", "e2e_worker", "--json")
+        assert despawn_borrower["ok"] is True
+        assert despawn_borrower["data"]["uninstalled"] is False
+        assert despawn_borrower["data"]["skipped_shared_probe"] is True
+        assert despawn_borrower["data"]["remaining_aliases"] == ["slot"]
+        assert SLOT_PKG in e2e_sandbox.list_agent_packages()
+
+        # P0-3 live check: deleting state.json and reconciling must recover android:process so Reuse-First hits.
+        state_file = Path(e2e_sandbox.env["XDG_CONFIG_HOME"]) / "catdroid" / "state.json"
+        state_file.unlink(missing_ok=True)
+        reconciled = e2e_sandbox.run_cli("reconcile", "--json")
+        assert reconciled["ok"] is True
+        slot_probe = next(
+            p for p in reconciled["data"]["probes"] if p.get("package_name") == SLOT_PKG
+        )
+        assert slot_probe["process_name"] == CUSTOM_PROC_PRIVATE
+        reused_w2 = e2e_sandbox.spawn("--alias", "e2e_w2", "--process", CUSTOM_PROC_PRIVATE)
+        assert reused_w2["ok"] is True
+        assert reused_w2["reused"] is True
+        assert reused_w2["package_name"] == SLOT_PKG
+
+        # Despawning the slot anchor itself uninstalls the slot package and clears its forwards.
+        despawn_slot = e2e_sandbox.run_cli("despawn", "--alias", "slot", "--json")
         assert despawn_slot["ok"] is True
         assert despawn_slot["data"]["uninstalled"] is True
         assert SLOT_PKG not in e2e_sandbox.list_agent_packages()
@@ -882,3 +907,18 @@ def test_s5_mcp_stdio_end_to_end(e2e_sandbox: E2eSandbox) -> None:
 
         demo_schema = client.call_tool("catdroid_demo", {"action": "schema"})
         assert demo_schema["ok"] is True
+
+        # Round-1 MCP regressions: strict unknown-arg rejection and smart >16KB surface compaction.
+        bad_spawn = client.call_tool(
+            "catdroid_spawn", {"alias": "e2e_typo", "perm_preset": "universal"}
+        )
+        assert bad_spawn["ok"] is False
+        assert bad_spawn["error"]["code"] == "ERR_INVALID_ARGS"
+
+        settings_surface = client.call_tool(
+            "catdroid_recon", {"mode": "surface", "target_pkg": "com.android.settings"}
+        )
+        assert settings_surface["ok"] is True
+        assert client.last_wire_bytes <= 24_000
+        assert settings_surface["data"].get("summary_counts")
+        assert settings_surface.get("_truncated") is not True
