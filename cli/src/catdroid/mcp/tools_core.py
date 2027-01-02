@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import time
+from pathlib import Path
 from typing import Any, Literal
 
 from catdroid.campaign.sweeper import KINDS, normalize_kinds, requires_protected_permission
@@ -16,6 +18,7 @@ from catdroid.mcp._core import (
     _track_session,
     mcp_server,
 )
+from catdroid.sdk import CatDroidSession
 from catdroid.spawn.manifest_spec import (
     CustomPermissionSpec,
     DataSpec,
@@ -207,6 +210,65 @@ def _coerce_intent_filter(
         priority=priority,
         auto_verify=auto_verify,
     )
+
+
+def _build_static_probe_offline(
+    spec: Any,
+    *,
+    alias: str,
+    serial: str | None,
+    fresh_key: bool,
+    output_path: str | None,
+) -> dict[str, Any]:
+    """Synthesize and write a static probe APK locally without requiring an attached ADB device."""
+    import catdroid.mcp.server as _srv_mod
+    import catdroid.state as _state
+
+    t0 = time.monotonic()
+    apk_bytes, meta = _srv_mod.build_probe_apk(spec, fresh_key=fresh_key)
+    out_path = (
+        Path(output_path).expanduser()
+        if output_path is not None
+        else _state.state_file_path().parent / "apks" / f"{spec.package_name}.apk"
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(apk_bytes)
+    eff_serial = (serial or os.environ.get("CATDROID_SERIAL") or "").strip() or None
+    manual_cmd = (
+        f"adb -s {eff_serial} install -r {out_path}"
+        if eff_serial
+        else f"adb install -r {out_path}"
+    )
+    return {
+        "ok": True,
+        "outcome": "allowed",
+        "serial": eff_serial,
+        "alias": alias,
+        "package_name": spec.package_name,
+        "reused": False,
+        "built_only": True,
+        "apk_path": str(out_path),
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+        "apk": meta,
+        "install": {
+            "installed": False,
+            "built_only": True,
+            "apk_path": str(out_path),
+            "manual_install_cmd": manual_cmd,
+        },
+        "data": {
+            "package_name": spec.package_name,
+            "alias": alias,
+            "reused": False,
+            "built_only": True,
+            "apk_path": str(out_path),
+            "target_sdk": meta.get("target_sdk"),
+            "process_name": meta.get("process_name"),
+            "effective_process_name": meta.get("effective_process_name"),
+            "permissions_count": len(meta.get("permissions") or []),
+        },
+        "error": None,
+    }
 
 
 def _compact_spawn_response(
@@ -495,10 +557,18 @@ def catdroid_spawn(
         want_device_normal = bool(
             include_device_normal_perms or "normal-all" in dynamic_presets or want_universal
         )
-        session_kwargs: dict[str, Any] = {"serial": serial, "pkg": resolved_pkg}
-        if user_id is not None:
-            session_kwargs["user_id"] = user_id
-        session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
+        can_build_offline = (
+            build_only
+            and not want_device_normal
+            and not want_universal
+            and _srv_mod.CatDroidSession is CatDroidSession
+        )
+        session: Any = None
+        if not can_build_offline:
+            session_kwargs: dict[str, Any] = {"serial": serial, "pkg": resolved_pkg}
+            if user_id is not None:
+                session_kwargs["user_id"] = user_id
+            session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
         extra_perms = list(permissions or [])
         if want_device_normal:
             extra_perms = [
@@ -553,6 +623,17 @@ def catdroid_spawn(
             sink_read_permission=sink_read_permission,
             sink_write_permission=sink_write_permission,
         )
+        if can_build_offline:
+            return _compact_spawn_response(
+                _build_static_probe_offline(
+                    spec,
+                    alias=alias,
+                    serial=serial,
+                    fresh_key=fresh_key,
+                    output_path=output_path,
+                ),
+                include_permissions=include_permissions,
+            )
         spawn_kwargs: dict[str, Any] = {
             "alias": alias,
             "fresh_key": fresh_key,
@@ -1014,15 +1095,19 @@ def _filter_and_compact_recon_surface(
         or (not default_limit_used)
     )
     compact_chars = len(_compact_json(out_payload))
-    if not explicit_query and compact_chars <= _RECON_AUTO_COMPACT_THRESHOLD:
+    is_oversized = compact_chars > _RECON_AUTO_COMPACT_THRESHOLD
+    if not explicit_query and not is_oversized:
         return out_payload
 
-    auto_compacted = (not explicit_query) and (compact_chars > _RECON_AUTO_COMPACT_THRESHOLD)
+    # Keep filtering & ordering invariant across pagination (offset/limit/kinds) on oversized
+    # packages unless the caller explicitly sets exported_only=False.
+    auto_compacted = is_oversized and (exported_only is None)
     effective_exported_only = (
         bool(exported_only)
         if exported_only is not None
-        else bool(auto_compacted or unprotected_only)
+        else bool(is_oversized or unprotected_only)
     )
+    prioritize_unprotected = bool(is_oversized and effective_exported_only)
     active_kinds = selected_kinds if selected_kinds is not None else list(KINDS)
     active_kind_set = set(active_kinds)
     summary_counts = _compute_surface_summary_counts(raw_data, mode_kind)
@@ -1038,7 +1123,7 @@ def _filter_and_compact_recon_surface(
                 exported_only=effective_exported_only,
                 unprotected_only=unprotected_only,
                 needle_low=needle_low,
-                prioritize_unprotected=auto_compacted,
+                prioritize_unprotected=prioritize_unprotected,
             )
             vis_matched[kind] = items
             primary_matched_counts[kind] = len(items)
@@ -1054,7 +1139,7 @@ def _filter_and_compact_recon_surface(
                     exported_only=effective_exported_only,
                     unprotected_only=unprotected_only,
                     needle_low=needle_low,
-                    prioritize_unprotected=auto_compacted,
+                    prioritize_unprotected=prioritize_unprotected,
                 )
                 m_matched[kind] = items
                 primary_matched_counts[kind] = len(items)
@@ -1066,7 +1151,7 @@ def _filter_and_compact_recon_surface(
                     exported_only=effective_exported_only,
                     unprotected_only=unprotected_only,
                     needle_low=needle_low,
-                    prioritize_unprotected=auto_compacted,
+                    prioritize_unprotected=prioritize_unprotected,
                 )
                 m_matched["activity_aliases"] = alias_items
                 primary_matched_counts["activity_aliases"] = len(alias_items)
@@ -1085,7 +1170,7 @@ def _filter_and_compact_recon_surface(
                     unprotected_only=unprotected_only,
                     needle_low=needle_low,
                     assume_exported=True,
-                    prioritize_unprotected=auto_compacted,
+                    prioritize_unprotected=prioritize_unprotected,
                 )
                 sb_matched[kind] = items
                 primary_matched_counts.setdefault(kind, len(items))
@@ -1187,7 +1272,14 @@ def _filter_and_compact_recon_surface(
                     returned_counts["deeplinks"] = len(dl_slice)
                     has_more["deeplinks"] = (offset + len(dl_slice)) < len(raw_deeplinks)
 
-            if needle_low:
+            if selected_kinds is not None and "providers" not in active_kind_set:
+                for prov_only_key in (
+                    "path_permissions",
+                    "file_provider_paths",
+                    "content_provider_authorities",
+                ):
+                    cand.pop(prov_only_key, None)
+            elif needle_low:
                 for keep_key in ("path_permissions", "file_provider_paths"):
                     if isinstance(cand.get(keep_key), list):
                         cand[keep_key] = [
@@ -1197,18 +1289,22 @@ def _filter_and_compact_recon_surface(
         cand["compaction"] = {
             "auto_compacted": auto_compacted,
             "exported_only_applied": effective_exported_only,
+            "prioritized_unprotected": prioritize_unprotected,
             "unprotected_only": unprotected_only,
             "kinds": active_kinds,
             "filter_str": filter_str,
             "offset": offset,
+            "requested_limit": limit,
+            "effective_limit": per_kind_cap,
             "limit": per_kind_cap,
+            "budget_narrowed": per_kind_cap < limit,
             "matched_counts": primary_matched_counts,
             "returned_counts": returned_counts,
             "has_more": has_more,
             "drill_down_hint": (
-                "Use kinds=['providers'|'services'|'receivers'|'activities'], "
-                "unprotected_only=True, exported_only=True/False, filter_str='...', "
-                "offset=<N>, limit=<M> to paginate or inspect non-exported components."
+                "Advance pages with offset=<offset + returned_counts[kind]> (keeping exported_only "
+                "unchanged for a stable cursor, or pass exported_only=False to include non-exported "
+                "components); narrow further with kinds, unprotected_only=True, or filter_str."
             ),
         }
         return {**payload, "data": cand}
@@ -1288,10 +1384,15 @@ def catdroid_recon(
     import catdroid.mcp.server as _srv_mod
 
     kind = (mode or "").strip().lower()
-    probe_pkg = target_pkg or pkg or ""
+    clean_target_pkg = (target_pkg or "").strip()
 
     # Validate the request before touching ADB so argument errors never depend on the host.
-    if kind in {"vis_package", "surface"} and not probe_pkg:
+    if kind in {"vis_package", "surface"} and not clean_target_pkg:
+        if (pkg or "").strip():
+            raise ValueError(
+                f"catdroid_recon mode={kind!r} requires target_pkg (the target app to inspect); "
+                "'pkg' selects the CatDroid probe package"
+            )
         raise ValueError(f"catdroid_recon mode={kind!r} requires target_pkg")
     if kind == "fs" and not paths:
         raise ValueError("catdroid_recon mode='fs' requires paths")
@@ -1327,7 +1428,7 @@ def catdroid_recon(
         )
     if kind == "vis_package":
         return _filter_and_compact_recon_surface(
-            session.vis_package(probe_pkg, observe=observe, observe_pkg=observe_pkg),
+            session.vis_package(clean_target_pkg, observe=observe, observe_pkg=observe_pkg),
             mode_kind="vis_package",
             exported_only=exported_only,
             unprotected_only=unprotected_only,
@@ -1345,7 +1446,7 @@ def catdroid_recon(
             data_uri=data_uri,
             mime_type=mime_type,
             categories=list(categories or []),
-            target_pkg=probe_pkg,
+            target_pkg=clean_target_pkg,
             component=component,
             observe=observe,
             observe_pkg=observe_pkg,
@@ -1360,7 +1461,7 @@ def catdroid_recon(
         )
     if kind == "surface":
         return _filter_and_compact_recon_surface(
-            session.surface(probe_pkg, with_agent=with_agent, with_manifest=with_manifest),
+            session.surface(clean_target_pkg, with_agent=with_agent, with_manifest=with_manifest),
             mode_kind="surface",
             exported_only=exported_only,
             unprotected_only=unprotected_only,

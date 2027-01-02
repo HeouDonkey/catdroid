@@ -67,6 +67,7 @@ from catdroid.protocol import format_tool_error, parse_parcel_arg
 from catdroid.sdk import CatDroidSession
 from catdroid.spawn import (
     ManifestSpec,
+    build_probe_apk,
     derive_package_for_alias,
     parse_custom_permission_spec,
     parse_intent_filter_spec,
@@ -86,6 +87,7 @@ __all__ = [
     "_session",
     "CatDroidSession",
     "ManifestSpec",
+    "build_probe_apk",
     "catdroid_activity",
     "catdroid_binder",
     "catdroid_broadcast",

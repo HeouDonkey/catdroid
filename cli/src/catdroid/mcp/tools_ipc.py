@@ -409,7 +409,8 @@ def catdroid_service(
         "interception ring buffer. sink_pending_intents lists the PendingIntents captured by the "
         "probe's sink components; sink_fire_pending_intent fires one (pi_id) from the probe with an "
         "optional code/fill_in_intent. bait_provider configures the exported ProbeProvider route "
-        "(rows, file payload, MIME, delay, call reply); bait_activity configures the result "
+        "(rows, file payload, MIME, delay, call reply; apply_updates=true mutates in-memory rows "
+        "on update/delete while insert records sink events); bait_activity configures the result "
         "Intent returned by ProbeActivity; bait_get/bait_clear inspect or reset the bait."
     ),
 )
