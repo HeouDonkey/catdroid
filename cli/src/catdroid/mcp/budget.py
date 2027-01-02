@@ -38,6 +38,12 @@ _PROTECTED_KEYS: frozenset[str] = frozenset(
         "alias",
         "code",
         "message",
+        "summary_counts",
+        "file_provider_paths",
+        "path_permissions",
+        "manifest_components",
+        "compaction",
+        "filter_applied",
     }
 )
 

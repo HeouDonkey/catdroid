@@ -24,6 +24,7 @@ class _LowLevelMixin:
         probe_reachability: bool = False,
         limit: int = 200,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         return self._call(
             "binder.list",
@@ -33,6 +34,7 @@ class _LowLevelMixin:
                 "limit": int(limit),
             },
             observe=observe,
+            observe_pkg=observe_pkg,
         )
 
     def binder_ping(
@@ -42,6 +44,7 @@ class _LowLevelMixin:
         handle_id: str = "",
         cache_handle: bool = False,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"cache_handle": bool(cache_handle)}
         if service:
@@ -50,7 +53,7 @@ class _LowLevelMixin:
             params["handle_id"] = handle_id
         if not service and not handle_id:
             raise ValueError("binder_ping requires service or handle_id")
-        return self._call("binder.ping", params, observe=observe)
+        return self._call("binder.ping", params, observe=observe, observe_pkg=observe_pkg)
 
     def binder_inspect(
         self,
@@ -61,6 +64,7 @@ class _LowLevelMixin:
         filter_str: str = "",
         limit: int = 200,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         if not service and not handle_id and not interface_name:
             raise ValueError("binder_inspect requires service, handle_id, or interface_name")
@@ -71,7 +75,7 @@ class _LowLevelMixin:
             params["handle_id"] = handle_id
         if interface_name:
             params["interface_name"] = interface_name
-        return self._call("binder.inspect", params, observe=observe)
+        return self._call("binder.inspect", params, observe=observe, observe_pkg=observe_pkg)
 
     def binder_invoke(
         self,
@@ -83,6 +87,7 @@ class _LowLevelMixin:
         args: list[Any] | None = None,
         param_types: list[str] | None = None,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         if not service and not handle_id:
             raise ValueError("binder_invoke requires service or handle_id")
@@ -99,7 +104,7 @@ class _LowLevelMixin:
             params["args"] = list(args)
         if param_types:
             params["param_types"] = list(param_types)
-        return self._call("binder.invoke", params, observe=observe)
+        return self._call("binder.invoke", params, observe=observe, observe_pkg=observe_pkg)
 
     def binder_transact(
         self,
@@ -116,6 +121,7 @@ class _LowLevelMixin:
         read_exception: bool = True,
         max_reply_bytes: int = 4096,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         if not service and not handle_id:
             raise ValueError("binder_transact requires service or handle_id")
@@ -138,7 +144,7 @@ class _LowLevelMixin:
             params["args"] = args
         if reply_spec is not None:
             params["reply_spec"] = reply_spec
-        return self._call("binder.transact", params, observe=observe)
+        return self._call("binder.transact", params, observe=observe, observe_pkg=observe_pkg)
 
     # ------------------------------------------------------------------
     # LocalSocket

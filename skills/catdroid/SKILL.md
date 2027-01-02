@@ -282,7 +282,7 @@ catdroid sweep com.target.app --active --launch-activities --include-protected -
 # Compare two personas, devices, packages, or Android users
 catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --json
 catdroid diff com.target.app --left-user 0 --right-user 10 --mode sweep --json
-catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode op --op env --json
+catdroid diff com.target.app --left-alias hunt1 --right-alias hunt2 --mode op --op env.info --json   # alias `env` also maps to `env.info`
 
 # Export defensive evidence
 catdroid report --target com.target.app --out catdroid-evidence --include-sweep --json
@@ -312,6 +312,7 @@ measurement* and exits `0`.
 | `true` | `target_died` | Target process crashed (`--observe-pkg` shows the tombstone window). |
 | `true` | `timeout` | Binder/service call did not answer in time. |
 | `true` | `not_found` | Component/authority/service/socket does not exist or is not visible. |
+| `false` | `environment_blocked` | Screen asleep, AOD/dozing, or anti-mistouch blocked physical unlock/UI interaction (`ERR_ENVIRONMENT_BLOCKED`). |
 | `false` | `error` | **You** made a mistake: bad args, stale handle, no device, protocol failure. |
 
 Useful error codes: `ERR_NO_DEVICES`, `ERR_DEVICE_OFFLINE`, `ERR_ADB_TIMEOUT`,
@@ -385,7 +386,7 @@ returned as JSON, never raised, and large payloads are trimmed with `_truncated:
 - `catdroid_device` — `install_apk`, `uninstall_apk`, `lock_state`, `unlock`.
 - `catdroid_spawn` — `spawn` (Reuse-First, default `target_sdk=29`, `universal`/`permbox`/`normal-all`/`build_only`/`force_reinstall`), `reconcile`, and `despawn`.
 - `catdroid_perm` — `presets`, `scan_normal`, `scan_dangerous`, `status`, `reset`, `grant`, `revoke`, `set`, `request`, `lease_acquire`, `lease_release`, `lease_renew`, `lease_list`, `lease_reap` (hot-first; zero-reinstall TTL/refcounted Permission Leases with `auto_morph=false` default; large perm lists compacted unless `include_permissions=true`; auto-morph guarded by cooldown & `CATDROID_NO_AUTO_MORPH=1`).
-- `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface`.
+- `catdroid_recon` — `env`, `vis_packages`, `vis_package`, `vis_resolve`, `fs`, `surface` (`surface`/`vis_package` accept `exported_only`, `unprotected_only`, `kinds`, `filter_str`, `offset`, `limit` and auto-compact >16KB apps to exported unprotected-first views with `summary_counts`).
 - `catdroid_ui` — `confirm`, `dump`, `tap`, `wait`, `swipe`, `key`, `text`, `screenshot`.
 - `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`,
   `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`.
@@ -407,9 +408,10 @@ returned as JSON, never raised, and large payloads are trimmed with `_truncated:
 
 Three read-only resources give cheap orientation without a tool call:
 `catdroid://devices` (devices + probes), `catdroid://presets` (permission presets/AppOps),
-and `catdroid://probes` (local probe state file). Because `AgentClient` keeps the NDJSON
-connection alive and caches the ADB forward, chained probes and `batch` avoid reconnect
-cost per operation.
+and `catdroid://probes` (local probe state file). Within a single `batch`, `sweep`, `diff`,
+`deeplinks`, `provider_audit`, or Python `CatDroidSession`, `AgentClient` reuses one keep-alive
+NDJSON connection and cached `adb forward`; standalone MCP tool calls close their session on
+exit so sockets and forwards never leak across independent calls.
 
 The usual agent loop is:
 `catdroid_devices` → `catdroid_spawn` → (`catdroid_perm`) → `catdroid_recon(mode="surface")` →

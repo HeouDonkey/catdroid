@@ -123,16 +123,16 @@ def catdroid_broadcast(
     import catdroid.mcp.server as _srv_mod
 
     op = (operation or "").strip().lower()
-    sess_kwargs: dict[str, Any] = {"timeout_s": max(10.0, duration_ms / 1000.0 + 10.0)}
-    if user_id is not None:
-        sess_kwargs["user_id"] = user_id
-    if observe_delay_ms > 0:
-        sess_kwargs["observe_delay_ms"] = observe_delay_ms
-    if observe_filters:
-        sess_kwargs["observe_filters"] = list(observe_filters)
-    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
+    if op not in {"send", "listen"}:
+        raise ValueError("catdroid_broadcast operation must be 'send' or 'listen'")
 
     if op == "send":
+        normalized_action = (action or "").strip().lower()
+        if normalized_action in {"send", "listen"}:
+            raise ValueError(
+                f"Invalid Android Intent action {action!r}; "
+                f"did you mean operation={normalized_action!r}?"
+            )
         spec = _intent_spec(
             action=action,
             data_uri=data_uri,
@@ -143,6 +143,23 @@ def catdroid_broadcast(
         )
         if not spec:
             raise ValueError("catdroid_broadcast operation='send' requires an action/component/intent")
+    else:
+        wanted = list(actions or [])
+        if action and action not in wanted:
+            wanted.insert(0, action)
+        if not wanted:
+            raise ValueError("catdroid_broadcast operation='listen' requires action or actions")
+
+    sess_kwargs: dict[str, Any] = {"timeout_s": max(10.0, duration_ms / 1000.0 + 10.0)}
+    if user_id is not None:
+        sess_kwargs["user_id"] = user_id
+    if observe_delay_ms > 0:
+        sess_kwargs["observe_delay_ms"] = observe_delay_ms
+    if observe_filters:
+        sess_kwargs["observe_filters"] = list(observe_filters)
+    session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
+
+    if op == "send":
         return session.broadcast_send(
             spec,
             ordered=ordered,
@@ -152,24 +169,16 @@ def catdroid_broadcast(
             observe_pkg=observe_pkg,
         )
 
-    if op == "listen":
-        wanted = list(actions or [])
-        if action and action not in wanted:
-            wanted.insert(0, action)
-        if not wanted:
-            raise ValueError("catdroid_broadcast operation='listen' requires action or actions")
-        return session.broadcast_listen(
-            actions=wanted,
-            schemes=list(schemes or []),
-            categories=[],
-            exported=exported,
-            duration_ms=duration_ms,
-            max_events=max_events,
-            observe=observe,
-            observe_pkg=observe_pkg,
-        )
-
-    raise ValueError("catdroid_broadcast operation must be 'send' or 'listen'")
+    return session.broadcast_listen(
+        actions=wanted,
+        schemes=list(schemes or []),
+        categories=[],
+        exported=exported,
+        duration_ms=duration_ms,
+        max_events=max_events,
+        observe=observe,
+        observe_pkg=observe_pkg,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -433,7 +442,7 @@ def catdroid_sink_bait(
     payload_b64: str | None = None,
     delay_ms: int = 0,
     columns: list[str] | None = None,
-    rows: list[list[Any]] | None = None,
+    rows: list[list[Any] | dict[str, Any]] | None = None,
     call_reply: dict[str, Any] | None = None,
     apply_updates: bool = False,
     result_code: int = -1,

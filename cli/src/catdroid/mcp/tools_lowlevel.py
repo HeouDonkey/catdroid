@@ -66,12 +66,15 @@ def catdroid_binder(
         sess_kwargs["observe_filters"] = list(observe_filters)
     session = _srv_mod._session(serial, alias, pkg, **sess_kwargs)
 
+    obs_extra: dict[str, Any] = {"observe_pkg": observe_pkg} if observe_pkg is not None else {}
+
     if op == "list":
         return session.binder_list(
             filter_str=filter_str,
             probe_reachability=probe_reachability,
             limit=limit,
             observe=observe,
+            **obs_extra,
         )
     if op == "ping":
         return session.binder_ping(
@@ -79,6 +82,7 @@ def catdroid_binder(
             handle_id=handle_id,
             cache_handle=cache_handle,
             observe=observe,
+            **obs_extra,
         )
     if op == "inspect":
         return session.binder_inspect(
@@ -88,6 +92,7 @@ def catdroid_binder(
             filter_str=filter_str,
             limit=limit,
             observe=observe,
+            **obs_extra,
         )
     if op == "invoke":
         parsed = [parse_invoke_arg(item) for item in (args or [])]
@@ -99,9 +104,10 @@ def catdroid_binder(
             args=parsed,
             param_types=list(param_types) if param_types else None,
             observe=observe,
+            **obs_extra,
         )
     if op == "transact":
-        extra: dict[str, Any] = {"method": method} if method else {}
+        extra: dict[str, Any] = {**obs_extra, **({"method": method} if method else {})}
         return session.binder_transact(
             service=service,
             handle_id=handle_id,

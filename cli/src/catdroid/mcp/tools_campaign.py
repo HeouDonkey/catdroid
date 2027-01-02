@@ -7,15 +7,134 @@ agent can orient itself without spending a full tool call.
 
 from __future__ import annotations
 
-import json
 import time
 from typing import Any, Literal
 
-from catdroid.mcp._core import _HANDLED_ERRORS, _compact_probe_record, _guard, mcp_server
+from catdroid.mcp._core import (
+    _COMPACT_PERM_THRESHOLD,
+    _HANDLED_ERRORS,
+    _compact_json,
+    _compact_mapping_permissions,
+    _compact_probe_record,
+    _guard,
+    mcp_server,
+)
 from catdroid.mcp.budget import truncate_for_llm
 from catdroid.protocol import format_tool_error
+from catdroid.sdk import CatDroidSession
 
 _BATCH_LIMIT = 25
+
+_CAMPAIGN_PERM_KEYS: tuple[str, ...] = (
+    "permissions",
+    "requested_permissions",
+    "granted_permissions",
+    "declared_permissions",
+    "declared",
+    "granted",
+    "denied",
+    "kept_normal_permissions",
+    "added_to_manifest",
+)
+
+_PUBLIC_OP_ALIASES: dict[str, str] = {
+    "env": "env.info",
+    "vis_packages": "vis.packages",
+    "vis_package": "vis.package",
+    "vis_resolve": "vis.resolve",
+    "fs": "fs.check",
+    "fs_check": "fs.check",
+    "binder_list": "binder.list",
+    "binder_ping": "binder.ping",
+    "binder_inspect": "binder.inspect",
+    "binder_invoke": "binder.invoke",
+    "binder_transact": "binder.transact",
+    "sink_events": "sink.events",
+    "sink_clear": "sink.clear",
+    "sink_pending_intents": "sink.pending_intents",
+    "handle_list": "handle.list",
+}
+
+
+def _resolve_agent_op(
+    session: Any,
+    op_name: str,
+    params: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Map ergonomic public op/param names on real sessions while keeping test doubles verbatim."""
+    raw_params = dict(params or {})
+    if not isinstance(session, CatDroidSession):
+        return op_name, raw_params
+    cleaned = op_name.strip()
+    resolved = _PUBLIC_OP_ALIASES.get(cleaned, cleaned)
+    if resolved in {"vis.packages", "binder.list", "binder.inspect"} and "filter_str" in raw_params:
+        raw_params.setdefault("filter", raw_params.pop("filter_str"))
+    if resolved in {"vis.package", "vis.resolve"} and "target_pkg" in raw_params:
+        raw_params.setdefault("package", raw_params.pop("target_pkg"))
+    return resolved, raw_params
+
+
+def _compact_op_envelope(item: Any) -> Any:
+    """Compact oversized permission arrays inside a single agent op or surface/sweep envelope."""
+    if not isinstance(item, dict):
+        return item
+    data = item.get("data")
+    if not isinstance(data, dict):
+        return item
+    compact_data = _compact_mapping_permissions(data, _CAMPAIGN_PERM_KEYS)
+    if compact_data == data:
+        return item
+    return {**item, "data": compact_data}
+
+
+def _compact_diff_payload(payload: Any, *, include_permissions: bool) -> Any:
+    """Compact >25 permission arrays in diff ``left_result``/``right_result`` and ``outcome_diffs``."""
+    if include_permissions or not isinstance(payload, dict):
+        return payload
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return payload
+    out_data = dict(data)
+    changed = False
+    for side_key in ("left_result", "right_result"):
+        if isinstance(out_data.get(side_key), dict):
+            compacted_side = _compact_op_envelope(out_data[side_key])
+            if compacted_side is not out_data[side_key]:
+                out_data[side_key] = compacted_side
+                changed = True
+
+    perm_field_names = {f"data.{k}" for k in _CAMPAIGN_PERM_KEYS}
+    raw_diffs = out_data.get("outcome_diffs")
+    if isinstance(raw_diffs, list):
+        new_diffs: list[Any] = []
+        diffs_changed = False
+        for entry in raw_diffs:
+            if isinstance(entry, dict) and entry.get("field") in perm_field_names:
+                new_entry = dict(entry)
+                entry_compacted = False
+                for side_val_key in ("left", "right"):
+                    val = new_entry.get(side_val_key)
+                    if isinstance(val, list) and len(val) > _COMPACT_PERM_THRESHOLD:
+                        new_entry[side_val_key] = {
+                            "count": len(val),
+                            "sample": val[:5],
+                            "permissions_compacted": True,
+                        }
+                        entry_compacted = True
+                if entry_compacted:
+                    new_entry["permissions_compacted"] = True
+                    diffs_changed = True
+                new_diffs.append(new_entry)
+            else:
+                new_diffs.append(entry)
+        if diffs_changed:
+            out_data["outcome_diffs"] = new_diffs
+            changed = True
+
+    if not changed:
+        return payload
+    out_data["permissions_compacted"] = True
+    return {**payload, "data": out_data}
 
 
 def _make_session(
@@ -96,6 +215,7 @@ def catdroid_campaign(
     title: str | None = None,
     observe: bool = False,
     timeout_s: float = 15.0,
+    include_permissions: bool = False,
 ) -> dict[str, Any]:
     op = (action or "").strip().lower()
     if op == "sweep":
@@ -129,18 +249,24 @@ def catdroid_campaign(
             right_user if right_user is not None else user_id,
             timeout_s,
         )
-        return left.diff_with(
+        resolved_diff_op, resolved_diff_params = (
+            _resolve_agent_op(left, diff_op, diff_params)
+            if diff_op
+            else (None, diff_params)
+        )
+        diff_res = left.diff_with(
             right,
             target_pkg,
             mode=diff_mode,
-            op=diff_op or None,
-            params=diff_params,
+            op=resolved_diff_op or None,
+            params=resolved_diff_params if diff_params is not None else None,
             kinds=kinds,
             limit=limit,
             active=active,
             launch_activities=launch_activities,
             include_protected=include_protected,
         )
+        return _compact_diff_payload(diff_res, include_permissions=include_permissions)
 
     if op == "deeplinks":
         if not target_pkg:
@@ -183,7 +309,13 @@ def catdroid_campaign(
                     )
                 else:
                     try:
-                        results.append(session._call(item["op"], params or {}))
+                        resolved_op, resolved_params = _resolve_agent_op(
+                            session, item["op"], params
+                        )
+                        call_res = session._call(resolved_op, resolved_params)
+                        results.append(
+                            call_res if include_permissions else _compact_op_envelope(call_res)
+                        )
                     except _HANDLED_ERRORS as exc:
                         results.append(format_tool_error(exc))
                     except Exception as exc:  # noqa: BLE001 - one failing op must not abort the batch
@@ -191,11 +323,15 @@ def catdroid_campaign(
             if stop_on_error and not (isinstance(results[-1], dict) and results[-1].get("ok", False)):
                 stopped_early = True
                 break
+        failed_count = sum(
+            1 for res_item in results if not (isinstance(res_item, dict) and res_item.get("ok", False))
+        )
         return {
             "ok": True,
             "outcome": "allowed",
             "count": len(results),
             "requested": len(ops),
+            "failed_count": failed_count,
             "stopped_early": stopped_early,
             "results": results,
         }
@@ -288,9 +424,9 @@ def resource_devices() -> str:
             "ok": True,
             "devices": [record.to_dict() for record in _srv_mod.list_devices()],
         }
-        return json.dumps(truncate_for_llm(payload), ensure_ascii=False)
+        return _compact_json(truncate_for_llm(payload))
     except Exception as exc:  # noqa: BLE001 - resources must never break the transport
-        return json.dumps(format_tool_error(exc), ensure_ascii=False)
+        return _compact_json(format_tool_error(exc))
 
 
 @mcp_server.resource(
@@ -313,9 +449,9 @@ def resource_presets() -> str:
                     "dynamic_presets": ["normal-all", "universal"],
                 },
             }
-        return json.dumps(truncate_for_llm(payload), ensure_ascii=False)
+        return _compact_json(truncate_for_llm(payload))
     except Exception as exc:  # noqa: BLE001
-        return json.dumps(format_tool_error(exc), ensure_ascii=False)
+        return _compact_json(format_tool_error(exc))
 
 
 @mcp_server.resource(
@@ -346,6 +482,6 @@ def resource_probes() -> str:
             "state_file": str(_state.state_file_path()),
             "devices": compact_devices,
         }
-        return json.dumps(truncate_for_llm(payload), ensure_ascii=False)
+        return _compact_json(truncate_for_llm(payload))
     except Exception as exc:  # noqa: BLE001
-        return json.dumps(format_tool_error(exc), ensure_ascii=False)
+        return _compact_json(format_tool_error(exc))
