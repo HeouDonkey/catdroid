@@ -2,6 +2,8 @@
 
 Records are keyed ``<alias>`` for the device owner (``user_id=None``) and ``u<user_id>:<alias>`` when
 scoped to an Android user / work profile, so the same package can coexist across users.
+Also provides lifecycle hooks (e.g. ``clear_probe_leases``) that keep ``perm_leases.json`` in sync
+whenever a probe is replaced in-place or uninstalled.
 """
 
 from __future__ import annotations
@@ -417,6 +419,40 @@ def list_probes(serial: str, path: Path | None = None, *, user_id: int | None = 
     if not out and user_id == 0:
         out = _list_probes_in_dev(dev, None)
     return out
+
+
+def clear_probe_leases(
+    serial: str,
+    package_name: str,
+    *,
+    user_id: int | None = None,
+) -> int:
+    """Release all active Permission Leases for ``(serial, user_id, package_name)``.
+
+    Single lifecycle hook bridging ``state.json`` and ``perm_leases.json`` so in-place slot
+    replacement and probe uninstallation never leave orphaned active leases behind.
+    """
+    if not serial or not package_name:
+        return 0
+    try:
+        from catdroid.sdk import perm_lease
+
+        with perm_lease.locked_lease_scope(serial, user_id, package_name):
+            with perm_lease.locked_lease_file():
+                store = perm_lease.load_store()
+                cleared = perm_lease.clear_active_in_scope(
+                    store,
+                    serial=serial,
+                    user_id=user_id,
+                    package_name=package_name,
+                    now=perm_lease.current_timestamp(),
+                )
+                if cleared:
+                    perm_lease.prune_historical_leases(store)
+                    perm_lease.save_store_atomic(store)
+                return len(cleared)
+    except Exception:
+        return 0
 
 
 def resolve_package(

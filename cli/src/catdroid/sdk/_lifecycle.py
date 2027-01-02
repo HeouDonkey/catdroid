@@ -330,24 +330,9 @@ class _LifecycleMixin:
             raise
 
         if replaced_slot:
-            try:
-                from catdroid.sdk import perm_lease
-
-                with perm_lease.locked_lease_scope(self.serial, user_id, effective_spec.package_name):
-                    with perm_lease.locked_lease_file():
-                        store = perm_lease.load_store()
-                        cleared = perm_lease.clear_active_in_scope(
-                            store,
-                            serial=self.serial,
-                            user_id=user_id,
-                            package_name=effective_spec.package_name,
-                            now=perm_lease.current_timestamp(),
-                        )
-                        if cleared:
-                            perm_lease.prune_historical_leases(store)
-                            perm_lease.save_store_atomic(store)
-            except Exception:
-                pass
+            _session_mod.state.clear_probe_leases(
+                self.serial, effective_spec.package_name, user_id=user_id
+            )
 
         inspect_fn = getattr(self.adb, "inspect_installed_probe", None)
         if callable(inspect_fn):
@@ -538,6 +523,8 @@ class _LifecycleMixin:
             user_id=user_id,
         )
         uninstalled = bool(uninstall_res.get("uninstalled"))
+        if uninstalled:
+            _session_mod.state.clear_probe_leases(self.serial, target_pkg, user_id=user_id)
         not_found = (not uninstalled) and (removed_state is None)
         outcome = "not_found" if not_found else "allowed"
         error = (

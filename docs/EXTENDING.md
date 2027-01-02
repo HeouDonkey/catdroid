@@ -25,14 +25,15 @@ flowchart TB
 | Layer | Path | Responsibilities |
 | --- | --- | --- |
 | Foundation | [`catdroid/core/`](../cli/src/catdroid/core) | Stdlib-only `CatDroidError` / `AdbError` / `ProtocolError`, canonical `ok_result` / `error_result`, and generic `NamedRegistry` |
-| Host ADB Services | [`catdroid/adb/`](../cli/src/catdroid/adb) | Single-purpose services: `transport` (`AdbTransport`), `inventory` (`DeviceInventory`), `lockscreen` (`LockscreenController`), `installer` (`ApkInstaller`), `ui_hierarchy` + `ui_driver` (`UiDriver`), `ui_confirm`, `observer`, `surface`, and slim `AdbClient` facade |
+| Host ADB Services | [`catdroid/adb/`](../cli/src/catdroid/adb) | Single-purpose services: `transport` (`AdbTransport`, UTF-8 `errors="replace"`, 10K-line `logcat_since`), `inventory` (`DeviceInventory`), `lockscreen` (`LockscreenController`), `installer` (`ApkInstaller`, `probe_only_conflict_uninstall`), `install_guard` (per-serial auth cooldown), `ui_hierarchy` + `ui_driver` (`UiDriver`, incl. ADB screenshot), `ui_confirm`, `observer` (4-tier priority logcat), `surface`, and slim `AdbClient` facade |
 | Protocol & Toolchain | `catdroid/protocol/`, `catdroid/toolchain/` | Keep-alive NDJSON `AgentClient`, `ParcelCodec`, `javac`/`d8`/`aidl` compilation with SHA-256 DEX cache |
-| Spawn Engine | `catdroid/spawn/` | Pure-Python binary AXML synthesizer **and** reader, APK Packaging, APK Signature Scheme v2 |
-| Demo Engine | [`catdroid/demo/`](../cli/src/catdroid/demo) | Native ADB `ScreenRecorder`, registry-driven `scenario.py` & `runner.py`, and `@register_demo_op` plugins under `demo/ops/` |
+| Spawn Engine | `catdroid/spawn/` | Pure-Python binary AXML synthesizer (`android:process`, filters, permissions) **and** reader, Reuse-First + mutable-slot selector (`reuse.py`), APK Packaging, APK Signature Scheme v2 |
+| Local State | [`catdroid/state.py`](../cli/src/catdroid/state.py) | Atomic locked `state.json` probe registry plus cross-file lifecycle cleanup (`clear_probe_leases`) keeping `perm_leases.json` synchronized on slot replace / despawn |
 | Campaigns | `catdroid/campaign/` | Bounded `sweeper.py`, cross-session `diff.py`, `report.py` (`evidence.json` + `report.md`) |
-| Python SDK | [`catdroid/sdk/`](../cli/src/catdroid/sdk) | Focused mixins (`_base`, `_lifecycle`, `_ui`, `_recon`, `_ipc`, `_lowlevel`, `_perm`, `_campaign`, `_demo`) composed into `CatDroidSession` |
+| Python SDK | [`catdroid/sdk/`](../cli/src/catdroid/sdk) | Focused mixins (`_base`, `_lifecycle`, `_ui`, `_recon`, `_ipc`, `_lowlevel`, `_perm` + `_perm_runtime` + `_perm_lease_ops`, `_campaign`) composed into `CatDroidSession`, plus lazy `_demo` bridge |
 | CLI | [`catdroid/cli/`](../cli/src/catdroid/cli) | Split Typer command groups (`cmd_recon`, `cmd_activity`, `cmd_broadcast`, `cmd_provider`, `cmd_service`, `cmd_sink_bait`, `cmd_m3`, `cmd_perm`, `cmd_ui`, `cmd_campaign`, `cmd_demo`) + `unlock` |
 | MCP 2.0 | [`catdroid/mcp/`](../cli/src/catdroid/mcp) | 16 orthogonal tools (`tools_core`, `tools_ui`, `tools_ipc`, `tools_lowlevel`, `tools_campaign`, `tools_demo`) + 3 read-only resources, re-exported via `catdroid.mcp.server` |
+| Optional Demo Extension | [`catdroid/demo/`](../cli/src/catdroid/demo) | Optional host-side ADB `ScreenRecorder`, registry-driven `scenario.py` & `runner.py`, and `@register_demo_op` plugins under `demo/ops/`. Never imported by core probe packages (enforced by AST boundary test) |
 
 ---
 
@@ -78,9 +79,12 @@ Remember to check `cli/src/catdroid/demo/ops/__init__.py` if you add a new `*_op
 
 ---
 
-## 4. Universal Device Compatibility Principle
+## 4. Boundaries, Compatibility & Testing Conventions
 
-Do **not** add vendor-name or ROM-specific branches (`if "HyperOS" ...` / `if "ColorOS" ...`) in host services, UI drivers, or lockscreen handling. Rely on observable Android framework state and standard signals — e.g., window state transitions, `dumpsys power`/`window`/`trust` states, standard Android keyevents, and `uiautomator` node attributes — so behavior degrades gracefully and works universally across Android builds.
+- **Universal device compatibility**: Do **not** add vendor-name or ROM-specific branches (`if "HyperOS" ...` / `if "ColorOS" ...`) in host services, UI drivers, or lockscreen handling. Rely on observable Android framework state and standard signals (`dumpsys power`/`window`/`trust`, standard keyevents, `uiautomator` attributes) so behavior degrades gracefully across Android builds.
+- **Core vs. optional extensions**: Core probe layers (`core/`, `adb/`, `spawn/`, `protocol/`, `dex/`, `campaign/`, `state.py`, and core `sdk/_*.py`) must never import optional host extensions such as `catdroid.demo` (or unrelated device/baseband diagnostics). This invariant is checked by `test_core_probe_modules_do_not_depend_on_optional_extensions` in [`cli/tests/test_architecture_extensibility.py`](../cli/tests/test_architecture_extensibility.py).
+- **Module-oriented tests**: Place new tests in domain/module files (for example `test_axml_and_signer.py`, `test_perm_lease.py`, `test_process_slot_and_logcat.py`) rather than chronological fix grab-bags (`test_*_fixes.py`).
+- **Single-source documentation**: Keep CLI usage in [`docs/QUICKSTART.md`](QUICKSTART.md), MCP tool contracts in [`docs/MCP.md`](MCP.md), protocol & invariants in [`docs/SPEC.md`](SPEC.md), and architecture/extension rules here; link across docs instead of copying paragraphs.
 
 ---
 

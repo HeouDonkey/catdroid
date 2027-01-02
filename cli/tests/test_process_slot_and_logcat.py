@@ -455,6 +455,62 @@ def test_mutable_slot_creation_never_reuses_protected_default_probe(
     assert installed_pkgs == ["dev.catdroid.agent.slot"]
 
 
+def test_despawn_clears_active_leases_on_uninstall_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("CATDROID_PERM_LEASE_FILE", str(tmp_path / "leases.json"))
+    perm_lease.clear_all_leases()
+
+    serial = "DESPAWN_LEASE_1"
+    pkg = "dev.catdroid.agent.slot"
+    state.record_spawn(serial, "slot", {"package_name": pkg, "target_sdk": 29})
+    state.record_spawn(
+        serial, "shared_alias", {"package_name": pkg, "target_sdk": 29}, preserve_existing_aliases=True
+    )
+
+    store = perm_lease.load_store()
+    store["leases"]["lease_despawn_1"] = {
+        "lease_id": "lease_despawn_1",
+        "serial": serial,
+        "user_id": None,
+        "package_name": pkg,
+        "status": "active",
+        "created_at": perm_lease.current_timestamp() - 5.0,
+        "expires_at": perm_lease.current_timestamp() + 120.0,
+        "requested_permissions": ["android.permission.CAMERA"],
+        "acquired_permissions": ["android.permission.CAMERA"],
+        "acquired_appops": [],
+        "preexisting_permissions": [],
+        "preexisting_appops": [],
+    }
+    perm_lease.save_store_atomic(store)
+
+    class _FakeAdb:
+        def __init__(self) -> None:
+            self.serial = serial
+            self.user_id = None
+
+        def remove_forward_for_socket(self, socket_name: str) -> int:
+            return 0
+
+        def uninstall(self, target_pkg: str) -> dict[str, Any]:
+            return {"package_name": target_pkg, "uninstalled": True, "adb_output": "Success"}
+
+    monkeypatch.setattr("catdroid.sdk.session.AdbClient", lambda **kwargs: _FakeAdb())
+    sess = CatDroidSession(serial=serial)
+
+    # Removing only a shared alias must NOT uninstall or drop active leases
+    r_shared = sess.despawn(alias="shared_alias")
+    assert r_shared["data"]["skipped_shared_probe"] is True
+    assert perm_lease.load_store()["leases"]["lease_despawn_1"]["status"] == "active"
+
+    # Removing the final alias uninstalls the package and clears orphaned active leases
+    r_final = sess.despawn(alias="slot")
+    assert r_final["data"]["uninstalled"] is True
+    assert perm_lease.load_store()["leases"]["lease_despawn_1"]["status"] == "released"
+
+
 def test_new_package_cooldown_allows_in_place_replace_existing_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
