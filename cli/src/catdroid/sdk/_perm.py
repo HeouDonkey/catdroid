@@ -20,10 +20,44 @@ from catdroid.sdk._perm_runtime import (
 )
 
 __all__ = [
+    "_IMPLICIT_FIXED_RUNTIME_FLAGS",
     "_PermMixin",
     "_empty_revoke_actions",
     "_is_perm_active_in_live",
 ]
+
+# Runtime permission flags assigned by AOSP PermissionManagerService to OS-enforced or
+# implicit split/compatibility grants (e.g. REVOKE_WHEN_REQUESTED on targetSdk < 37) that
+# cannot be revoked without morphing AndroidManifest.xml.
+_IMPLICIT_FIXED_RUNTIME_FLAGS: frozenset[str] = frozenset(
+    {
+        "REVOKE_WHEN_REQUESTED",
+        "SYSTEM_FIXED",
+        "POLICY_FIXED",
+        "GRANTED_BY_DEFAULT",
+    }
+)
+
+
+def _implicit_fixed_runtime_permissions(adb: Any, pkg: str) -> set[str]:
+    """Return runtime permissions bearing OS-enforced/implicit flags that cannot be zero-reinstall revoked."""
+    get_rt = getattr(adb, "get_runtime_permissions", None)
+    if not callable(get_rt):
+        return set()
+    try:
+        rt_map = get_rt(pkg) or {}
+    except Exception:
+        return set()
+    if not isinstance(rt_map, dict):
+        return set()
+    fixed: set[str] = set()
+    for perm, info in rt_map.items():
+        if not isinstance(info, dict):
+            continue
+        flags = {str(f).strip().upper() for f in (info.get("flags") or []) if str(f).strip()}
+        if flags & _IMPLICIT_FIXED_RUNTIME_FLAGS:
+            fixed.add(str(perm))
+    return fixed
 
 
 class _PermMixin(_PermLeaseMixin, _PermRuntimeMixin):
@@ -75,15 +109,20 @@ class _PermMixin(_PermLeaseMixin, _PermRuntimeMixin):
 
             granted_now = list(live["granted"])
             appops_now = list(live["appops_allowed"])
+            implicit_fixed = _implicit_fixed_runtime_permissions(self.adb, self.pkg)
             if dangerous_catalog:
                 candidate_runtime = [
                     p
                     for p in granted_now
-                    if p in dangerous_catalog and _session_mod.appop_for_permission(p) is None
+                    if p in dangerous_catalog
+                    and p not in implicit_fixed
+                    and _session_mod.appop_for_permission(p) is None
                 ]
             else:
                 candidate_runtime = [
-                    p for p in granted_now if _session_mod.appop_for_permission(p) is None
+                    p
+                    for p in granted_now
+                    if p not in implicit_fixed and _session_mod.appop_for_permission(p) is None
                 ]
             targets = list(dict.fromkeys([*candidate_runtime, *appops_now]))
             actions = (
@@ -99,20 +138,33 @@ class _PermMixin(_PermLeaseMixin, _PermRuntimeMixin):
 
             final_live = self._read_live_perm_state_with_retry(retries=1)
             kept_normal_set = set(actions.get("requires_morph") or [])
+            kept_implicit = [p for p in final_live["granted"] if p in implicit_fixed]
             if dangerous_catalog:
                 residual_dangerous = [
                     p
                     for p in final_live["granted"]
-                    if p in dangerous_catalog and _session_mod.appop_for_permission(p) is None
+                    if p in dangerous_catalog
+                    and p not in implicit_fixed
+                    and _session_mod.appop_for_permission(p) is None
                 ]
-                kept_normal = [p for p in final_live["granted"] if p not in dangerous_catalog]
+                kept_normal = [
+                    p
+                    for p in final_live["granted"]
+                    if p not in dangerous_catalog and p not in implicit_fixed
+                ]
             else:
                 residual_dangerous = [
                     p
                     for p in final_live["granted"]
-                    if p not in kept_normal_set and _session_mod.appop_for_permission(p) is None
+                    if p not in kept_normal_set
+                    and p not in implicit_fixed
+                    and _session_mod.appop_for_permission(p) is None
                 ]
-                kept_normal = [p for p in final_live["granted"] if p in kept_normal_set]
+                kept_normal = [
+                    p
+                    for p in final_live["granted"]
+                    if p in kept_normal_set and p not in implicit_fixed
+                ]
 
             residual_appops = list(final_live["appops_allowed"])
             environment_clean = not residual_dangerous and not residual_appops
@@ -147,6 +199,7 @@ class _PermMixin(_PermLeaseMixin, _PermRuntimeMixin):
                 "residual_dangerous": residual_dangerous,
                 "residual_appops": residual_appops,
                 "kept_normal_permissions": kept_normal,
+                "kept_implicit_permissions": kept_implicit,
                 "cleared_lease_ids": cleared_lease_ids,
                 "failed": list(actions.get("failed") or []),
                 "declared": final_live["declared"],
