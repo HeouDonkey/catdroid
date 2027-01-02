@@ -173,3 +173,51 @@ def test_no_rom_specific_optimization_modules() -> None:
     assert not (src_root / "adb" / "roms").exists()
     assert not (src_root / "device").exists()
     assert not any(p.name in ("hyperos.py", "miui.py", "coloros.py", "oneui.py") for p in src_root.rglob("*.py"))
+
+
+def test_core_probe_modules_do_not_depend_on_optional_extensions() -> None:
+    """Enforce product boundary: core probe layers never import optional demo/diag extensions."""
+    import ast
+    import subprocess
+    import sys
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "catdroid"
+    diag_dir = src_root / "diag"
+    assert not (diag_dir.exists() and any(diag_dir.rglob("*.py"))), (
+        "Non-probe baseband diag modules do not belong in catdroid core"
+    )
+
+    core_dirs = ("core", "adb", "spawn", "protocol", "dex", "campaign")
+    core_files = [src_root / "state.py"]
+    for sub in core_dirs:
+        core_files.extend((src_root / sub).rglob("*.py"))
+    for sdk_file in (src_root / "sdk").rglob("*.py"):
+        if sdk_file.name != "_demo.py":
+            core_files.append(sdk_file)
+
+    offenders: list[str] = []
+    for py_file in core_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "catdroid.demo" or alias.name.startswith("catdroid.demo."):
+                        offenders.append(f"{py_file.relative_to(src_root)} -> {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "catdroid.demo" or mod.startswith("catdroid.demo."):
+                    offenders.append(f"{py_file.relative_to(src_root)} -> {mod}")
+    assert offenders == [], f"Core probe modules must not import catdroid.demo: {offenders}"
+
+    # Importing catdroid.sdk must not eagerly import catdroid.demo
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, catdroid.sdk; assert 'catdroid.demo' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

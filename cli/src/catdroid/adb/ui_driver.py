@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import re
+import shlex
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 from catdroid.adb.ui_hierarchy import (
     _screen_size_from_xml,
@@ -13,6 +17,55 @@ from catdroid.adb.ui_hierarchy import (
     find_ui_nodes,
     parse_ui_nodes,
 )
+
+
+def _capture_screenshot_via_adb(adb: Any, local_path: Path) -> bool:
+    """Capture a PNG screenshot via ``adb exec-out screencap -p`` with ``/sdcard`` fallback."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    base = [str(adb.adb), "-s", str(adb.serial)]
+    try:
+        cp = subprocess.run(
+            [*base, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=15.0,
+        )
+        if cp.returncode == 0 and cp.stdout and cp.stdout.startswith(_PNG_SIGNATURE):
+            local_path.write_bytes(cp.stdout)
+            return True
+    except Exception:
+        pass
+
+    remote = f"/sdcard/catdroid-cap-{int(time.time() * 1000)}.png"
+    try:
+        subprocess.run(
+            [*base, "shell", f"screencap -p {shlex.quote(remote)}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+        )
+        subprocess.run(
+            [*base, "pull", remote, str(local_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+        )
+    finally:
+        try:
+            subprocess.run(
+                [*base, "shell", f"rm -f {shlex.quote(remote)}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8.0,
+            )
+        except Exception:
+            pass
+    return local_path.is_file() and local_path.stat().st_size > 0
 
 
 def _ensure_awake(adb: Any) -> None:
@@ -454,10 +507,8 @@ class UiDriver:
         return False
 
     def screenshot(self, output_path: str | Path) -> dict[str, Any]:
-        from catdroid.demo.recorder import capture_screenshot
-
         path = Path(output_path)
-        ok = capture_screenshot(self.adb, path)
+        ok = _capture_screenshot_via_adb(self.adb, path)
         return {
             "ok": ok,
             "outcome": "allowed" if ok else "denied",

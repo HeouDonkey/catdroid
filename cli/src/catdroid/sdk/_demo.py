@@ -1,4 +1,8 @@
-"""Demo mixin: ADB screen recording and declarative JSON UI automation."""
+"""Thin lazy bridge exposing the optional ``catdroid.demo`` extension on ``CatDroidSession``.
+
+Kept separate from core probe mixins and strictly lazy-importing ``catdroid.demo`` so importing
+``catdroid.sdk`` or running probe operations never pulls in UI-recording machinery.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,9 @@
-"""CatDroid native ADB demo recording, extensible step ops, and declarative JSON automation."""
+"""Optional host-side PoC screen recording and declarative JSON UI automation extension.
+
+Kept strictly outside the core probe path (``adb/``, ``spawn/``, ``protocol/``, ``sdk/_*.py``)
+because UI recording is an optional evidence-capture layer above ADB, not part of sandbox probing.
+Loaded lazily only when ``catdroid demo`` CLI / ``catdroid_demo`` MCP / ``session.demo_*`` runs.
+"""
 
 from catdroid.demo.ops import (
     DEMO_OPS,
