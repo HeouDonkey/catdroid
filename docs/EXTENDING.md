@@ -103,3 +103,5 @@ Verify invariants:
 ```bash
 cd cli && uv run pytest -q
 ```
+
+For repeatable real-device acceptance verification (`-m e2e`), see the [Acceptance Test Suite](../README.md#acceptance-test-suite) section in `README.md`.

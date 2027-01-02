@@ -63,3 +63,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/catdroid"]
+
+[tool.pytest.ini_options]
+markers = [
+    "e2e: real-device end-to-end acceptance tests (requires CATDROID_E2E_SERIAL)",
+]

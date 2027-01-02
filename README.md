@@ -199,6 +199,16 @@ Add CatDroid to your MCP client configuration (stdout is reserved strictly for J
 
 Read **[`docs/MCP.md`](docs/MCP.md)** for all **16 orthogonal tools** (`catdroid_devices`, `catdroid_device`, `catdroid_spawn`, `catdroid_perm`, `catdroid_recon`, `catdroid_ui`, `catdroid_activity`, `catdroid_broadcast`, `catdroid_provider`, `catdroid_service`, `catdroid_binder`, `catdroid_socket`, `catdroid_sink_bait`, `catdroid_dex_run`, `catdroid_campaign`, `catdroid_demo`) and the 3 read-only orientation resources.
 
+### Acceptance Test Suite
+
+Run the repeatable 5-scenario real-device end-to-end acceptance suite (`cli/tests/test_e2e_acceptance.py`) covering lifecycle/mutable slots/custom `android:process`, recon/IPC/sink-bait/observe, Binder/in-memory DEX sessions, zero-reinstall permissions/leases/campaigns, and MCP 2.0 stdio JSON-RPC:
+
+```bash
+cd cli && CATDROID_E2E_SERIAL=<serial> uv run pytest -m e2e -v
+```
+
+Set `CATDROID_E2E_ALLOW_STORAGE_THRESHOLD=1` only on low-free-space emulators/VMs to temporarily adjust and restore `sys_storage_threshold_percentage`. Offline unit tests exclude the suite cleanly via `uv run pytest -m "not e2e" -q`, and all state stays isolated outside `~/.config/catdroid/` with created probes and `adb forward` entries cleaned up in `finally:`.
+
 ---
 
 ## Documentation Hub
