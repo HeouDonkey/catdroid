@@ -293,9 +293,9 @@ def test_campaign_batch_runs_sequentially_on_one_session(sessions: list[_FakeSes
     assert payload["count"] == 3
     assert payload["requested"] == 3
     assert payload["stopped_early"] is False
-    assert [r["data"]["op"] for r in payload["results"]] == ["env", "ping", "sink.events"]
+    assert [r["data"]["op"] for r in payload["results"]] == ["env.info", "ping", "sink.events"]
     assert len(sessions) == 1
-    assert [call[1] for call in sessions[0].calls] == ["env", "ping", "sink.events"]
+    assert [call[1] for call in sessions[0].calls] == ["env.info", "ping", "sink.events"]
     assert sessions[0].calls[0][2] == {"k": 1}
     assert sessions[0].calls[1][2] == {}
 
@@ -325,7 +325,8 @@ def test_campaign_batch_stop_on_error_true_stops_after_failure(
         ops=[{"op": "deny-me"}, {"op": "env"}],
         stop_on_error=True,
     )
-    assert payload["ok"] is True
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "ERR_BATCH_FAILED"
     assert payload["count"] == 1
     assert payload["stopped_early"] is True
     assert payload["results"][0]["ok"] is False
@@ -350,7 +351,8 @@ def test_campaign_batch_rejects_malformed_items(sessions: list[_FakeSession]) ->
         ops=[{"op": ""}, {"params": {}}, {"op": "env", "params": "nope"}, "env"],
         stop_on_error=False,
     )
-    assert payload["ok"] is True
+    assert payload["ok"] is False
+    assert payload["failed_count"] == 4
     assert payload["count"] == 4
     assert all(result["ok"] is False for result in payload["results"])
     # Only the structurally valid call would have reached the session; here none did.
@@ -391,12 +393,14 @@ def test_campaign_report_writes_evidence_and_report(
     assert names == ["env", "surface", "sink_events", "sweep", "export_report"]
 
 
-def test_campaign_report_without_target_skips_surface(sessions: list[_FakeSession], tmp_path: Path) -> None:
+def test_campaign_report_without_target_defaults_to_session_pkg(
+    sessions: list[_FakeSession], tmp_path: Path
+) -> None:
     payload = mcp_server_module.catdroid_campaign("report", out_dir=str(tmp_path), pkg=PROBE)
     assert payload["ok"] is True
     evidence = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
     assert evidence["target"] == PROBE
-    assert "surface" not in evidence
+    assert evidence["surface"]["data"]["package_name"] == PROBE
     assert "sweep" not in evidence
 
 

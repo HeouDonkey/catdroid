@@ -10,9 +10,9 @@ from __future__ import annotations
 import time
 from typing import Any, Literal
 
+from catdroid.campaign.diff import normalize_agent_op
 from catdroid.mcp._core import (
     _COMPACT_PERM_THRESHOLD,
-    _HANDLED_ERRORS,
     _compact_json,
     _compact_mapping_permissions,
     _compact_probe_record,
@@ -37,46 +37,10 @@ _CAMPAIGN_PERM_KEYS: tuple[str, ...] = (
     "added_to_manifest",
 )
 
-_PUBLIC_OP_ALIASES: dict[str, str] = {
-    "env": "env.info",
-    "vis_packages": "vis.packages",
-    "vis_package": "vis.package",
-    "vis_resolve": "vis.resolve",
-    "fs": "fs.check",
-    "fs_check": "fs.check",
-    "binder_list": "binder.list",
-    "binder_ping": "binder.ping",
-    "binder_inspect": "binder.inspect",
-    "binder_invoke": "binder.invoke",
-    "binder_transact": "binder.transact",
-    "sink_events": "sink.events",
-    "sink_clear": "sink.clear",
-    "sink_pending_intents": "sink.pending_intents",
-    "handle_list": "handle.list",
-}
 
-
-def _resolve_agent_op(
-    session: Any,
-    op_name: str,
-    params: dict[str, Any] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Map ergonomic public op/param names on real sessions while keeping test doubles verbatim."""
-    raw_params = dict(params or {})
-    if not isinstance(session, CatDroidSession):
-        return op_name, raw_params
-    cleaned = op_name.strip()
-    resolved = _PUBLIC_OP_ALIASES.get(cleaned, cleaned)
-    if resolved in {"vis.packages", "binder.list", "binder.inspect"} and "filter_str" in raw_params:
-        raw_params.setdefault("filter", raw_params.pop("filter_str"))
-    if resolved in {"vis.package", "vis.resolve"} and "target_pkg" in raw_params:
-        raw_params.setdefault("package", raw_params.pop("target_pkg"))
-    return resolved, raw_params
-
-
-def _compact_op_envelope(item: Any) -> Any:
+def _compact_op_envelope(item: Any, *, include_permissions: bool = False) -> Any:
     """Compact oversized permission arrays inside a single agent op or surface/sweep envelope."""
-    if not isinstance(item, dict):
+    if include_permissions or not isinstance(item, dict):
         return item
     data = item.get("data")
     if not isinstance(data, dict):
@@ -85,6 +49,19 @@ def _compact_op_envelope(item: Any) -> Any:
     if compact_data == data:
         return item
     return {**item, "data": compact_data}
+
+
+def _compact_batch_payload(payload: dict[str, Any], *, include_permissions: bool) -> dict[str, Any]:
+    if include_permissions or not isinstance(payload, dict):
+        return payload
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        return payload
+    compacted = [_compact_op_envelope(r, include_permissions=False) for r in raw_results]
+    out = {**payload, "results": compacted}
+    if isinstance(out.get("data"), dict):
+        out["data"] = {**out["data"], "results": compacted}
+    return out
 
 
 def _compact_diff_payload(payload: Any, *, include_permissions: bool) -> Any:
@@ -216,6 +193,7 @@ def catdroid_campaign(
     observe: bool = False,
     timeout_s: float = 15.0,
     include_permissions: bool = False,
+    include_raw: bool = False,
 ) -> dict[str, Any]:
     op = (action or "").strip().lower()
     if op == "sweep":
@@ -249,22 +227,25 @@ def catdroid_campaign(
             right_user if right_user is not None else user_id,
             timeout_s,
         )
-        resolved_diff_op, resolved_diff_params = (
-            _resolve_agent_op(left, diff_op, diff_params)
-            if diff_op
-            else (None, diff_params)
-        )
+        if diff_op and isinstance(left, CatDroidSession):
+            resolved_diff_op, resolved_diff_params = normalize_agent_op(diff_op, diff_params)
+            effective_params = resolved_diff_params if diff_params is not None else None
+        else:
+            resolved_diff_op = diff_op or None
+            effective_params = diff_params
+        raw_extra: dict[str, Any] = {"include_raw": True} if include_raw else {}
         diff_res = left.diff_with(
             right,
             target_pkg,
             mode=diff_mode,
             op=resolved_diff_op or None,
-            params=resolved_diff_params if diff_params is not None else None,
+            params=effective_params,
             kinds=kinds,
             limit=limit,
             active=active,
             launch_activities=launch_activities,
             include_protected=include_protected,
+            **raw_extra,
         )
         return _compact_diff_payload(diff_res, include_permissions=include_permissions)
 
@@ -294,53 +275,22 @@ def catdroid_campaign(
         if not isinstance(ops, list) or not 1 <= len(ops) <= _BATCH_LIMIT:
             raise ValueError("batch requires 1..25 ops")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
-        results: list[Any] = []
-        stopped_early = False
-        for item in ops:
-            if not isinstance(item, dict) or not isinstance(item.get("op"), str) or not item["op"].strip():
-                results.append(
-                    format_tool_error(ValueError("each batch op requires a non-empty string 'op'"))
-                )
-            else:
-                params = item.get("params")
-                if params is not None and not isinstance(params, dict):
-                    results.append(
-                        format_tool_error(ValueError("batch op 'params' must be an object when provided"))
-                    )
-                else:
-                    try:
-                        resolved_op, resolved_params = _resolve_agent_op(
-                            session, item["op"], params
-                        )
-                        call_res = session._call(resolved_op, resolved_params)
-                        results.append(
-                            call_res if include_permissions else _compact_op_envelope(call_res)
-                        )
-                    except _HANDLED_ERRORS as exc:
-                        results.append(format_tool_error(exc))
-                    except Exception as exc:  # noqa: BLE001 - one failing op must not abort the batch
-                        results.append(format_tool_error(exc))
-            if stop_on_error and not (isinstance(results[-1], dict) and results[-1].get("ok", False)):
-                stopped_early = True
-                break
-        failed_count = sum(
-            1 for res_item in results if not (isinstance(res_item, dict) and res_item.get("ok", False))
-        )
-        return {
-            "ok": True,
-            "outcome": "allowed",
-            "count": len(results),
-            "requested": len(ops),
-            "failed_count": failed_count,
-            "stopped_early": stopped_early,
-            "results": results,
-        }
+        batch_fn = getattr(session, "batch", None)
+        if callable(batch_fn):
+            batch_res = batch_fn(ops, stop_on_error=stop_on_error)
+        else:
+            batch_res = CatDroidSession.batch(session, ops, stop_on_error=stop_on_error)
+        return _compact_batch_payload(batch_res, include_permissions=include_permissions)
 
     if op == "report":
         if not out_dir:
             raise ValueError("report requires out_dir")
         session = _make_session(serial, alias, pkg, user_id, timeout_s)
-        audit_target = target_pkg or pkg or ""
+        audit_target = (
+            (target_pkg or "").strip()
+            or (pkg or "").strip()
+            or str(getattr(session, "pkg", None) or "").strip()
+        )
         payload: dict[str, Any] = {
             "target": audit_target,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -352,14 +302,13 @@ def catdroid_campaign(
             },
             "env": _collect("env", lambda: session.env(observe=observe)),
         }
-        if target_pkg:
+        if audit_target:
             payload["surface"] = _collect(
-                "surface", lambda: session.surface(target_pkg, with_agent=True, with_manifest=True)
+                "surface", lambda: session.surface(audit_target, with_agent=True, with_manifest=True)
             )
         payload["sink"] = _collect("sink", lambda: session.sink_events())
-        if include_sweep and target_pkg:
+        if include_sweep and audit_target:
             from catdroid.campaign import sweep_surface
-            from catdroid.sdk import CatDroidSession
 
             surf_sec = payload.get("surface")
             surf_data = (

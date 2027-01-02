@@ -107,11 +107,52 @@ def _harden_tool(tool: Any) -> None:
         tool.parameters = _strip_schema_titles(raw_schema)
 
 
+# High-frequency parameter alias hints checked before difflib so e.g. 'package' suggests
+# 'target_pkg' (the target app) rather than 'pkg' (the CatDroid probe) on recon/IPC tools.
+_PARAM_ALIAS_HINTS: dict[str, tuple[str, ...]] = {
+    "package": ("target_pkg", "ui_package", "pkg"),
+    "package_name": ("target_pkg", "pkg"),
+    "target_package": ("target_pkg",),
+    "target": ("target_pkg", "out_dir"),
+    "app": ("target_pkg",),
+    "perm": ("permissions",),
+    "perms": ("permissions",),
+    "permission": ("permissions", "receiver_permission"),
+    "preset": ("perm_presets", "presets"),
+    "perm_preset": ("perm_presets", "presets"),
+    "filter": ("filter_str", "observe_filters", "name_filter"),
+    "op": ("operation", "action", "mode", "diff_op"),
+    "action": ("operation", "mode"),
+    "operation": ("action", "mode"),
+    "mode": ("action", "operation", "diff_mode"),
+    "user": ("user_id",),
+    "timeout": ("timeout_s", "timeout_ms", "install_timeout"),
+    "out": ("output_path", "out_dir"),
+    "output": ("output_path", "out_dir"),
+    "vars": ("variables",),
+    "var": ("variables",),
+    "process": ("process_name",),
+    "launch": ("launch_activities",),
+}
+
+
+def _suggest_parameter(bad_key: str, valid_fields: tuple[str, ...]) -> str | None:
+    valid_set = set(valid_fields)
+    normalized = bad_key.strip().lower().replace("-", "_")
+    if normalized in valid_set and normalized != bad_key:
+        return normalized
+    for candidate in _PARAM_ALIAS_HINTS.get(normalized, ()):
+        if candidate in valid_set and candidate != bad_key:
+            return candidate
+    close = difflib.get_close_matches(bad_key, valid_fields, n=1, cutoff=0.6)
+    return close[0] if close else None
+
+
 def _format_validation_error(
     tool_name: str,
     exc: ValidationError,
     *,
-      valid_fields: tuple[str, ...] = (),
+    valid_fields: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Convert a Pydantic argument ``ValidationError`` into canonical ``ERR_INVALID_ARGS`` JSON."""
     summaries: list[str] = []
@@ -124,10 +165,10 @@ def _format_validation_error(
         entry: dict[str, Any] = {"field": field, "type": err_type, "message": msg}
         if err_type == "extra_forbidden" and loc_parts:
             bad_key = loc_parts[0]
-            close = difflib.get_close_matches(bad_key, valid_fields, n=1, cutoff=0.6)
-            hint = f" (did you mean {close[0]!r}?)" if close else ""
-            if close:
-                entry["did_you_mean"] = close[0]
+            suggestion = _suggest_parameter(bad_key, valid_fields)
+            hint = f" (did you mean {suggestion!r}?)" if suggestion else ""
+            if suggestion:
+                entry["did_you_mean"] = suggestion
             summaries.append(f"unknown parameter {bad_key!r}{hint}")
         else:
             summaries.append(f"{field}: {msg}")

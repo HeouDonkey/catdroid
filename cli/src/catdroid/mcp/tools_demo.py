@@ -7,8 +7,13 @@ from typing import Any, Literal
 from catdroid.mcp._core import _guard, mcp_server
 
 
-def _normalize_demo_variables(variables: list[str] | dict[str, str] | None) -> list[str]:
-    """Accept either ``['KEY=VALUE']`` CLI overrides or a ``{'KEY': 'VALUE'}`` JSON mapping."""
+DemoVarValue = str | int | float | bool
+
+
+def _normalize_demo_variables(
+    variables: list[str] | dict[str, DemoVarValue] | None,
+) -> list[str]:
+    """Accept either ``['KEY=VALUE']`` CLI overrides or a ``{'KEY': VALUE}`` JSON mapping."""
     if variables is None:
         return []
     if isinstance(variables, dict):
@@ -18,7 +23,10 @@ def _normalize_demo_variables(variables: list[str] | dict[str, str] | None) -> l
             if not key or "=" in key:
                 raise ValueError(f"Invalid demo variable name: {raw_key!r}")
             if isinstance(raw_val, (dict, list)) or raw_val is None:
-                raise ValueError(f"Demo variable {key!r} value must be a string, not {type(raw_val).__name__}")
+                raise ValueError(
+                    f"Demo variable {key!r} value must be a scalar (str/int/float/bool), "
+                    f"not {type(raw_val).__name__}"
+                )
             out.append(f"{key}={raw_val}")
         return out
     if isinstance(variables, list):
@@ -33,7 +41,7 @@ def _normalize_demo_variables(variables: list[str] | dict[str, str] | None) -> l
         "action='schema' returns the machine-readable JSON scenario schema offline; "
         "action='validate' validates a scenario JSON/file offline with variable substitution; "
         "action='run' executes a declarative scenario on the device with optional MP4 recording "
-        "(scenario path/object, variables as ['K=V'] or {'K':'V'}, out_dir, video_path, dry_run, "
+        "(scenario path/object, variables as ['K=V'] or {'K':val}, out_dir, video_path, dry_run, "
         "no_record, max_size_mb, unlock_pin_file, strict)."
     ),
 )
@@ -47,7 +55,7 @@ def catdroid_demo(
     user_id: int | None = None,
     out_dir: str = "",
     video_path: str | None = None,
-    variables: list[str] | dict[str, str] | None = None,
+    variables: list[str] | dict[str, DemoVarValue] | None = None,
     dry_run: bool = False,
     no_record: bool = False,
     max_size_mb: int = 18,
