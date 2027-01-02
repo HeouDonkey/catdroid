@@ -3,12 +3,21 @@
 Every tool module resolves the SDK-facing names (``_session``, ``CatDroidSession``,
 ``list_devices``, ...) through :mod:`catdroid.mcp.server` at call time so monkeypatching
 ``catdroid.mcp.server.<name>`` keeps working across the split.
+
+``_CompactMCPServer`` enforces strict argument validation (``extra="forbid"`` /
+``additionalProperties: false``), strips redundant auto-generated ``title`` keys from
+``tools/list`` schemas, converts Pydantic ``ValidationError`` failures into canonical
+``ERR_INVALID_ARGS`` JSON envelopes, and serializes tool ``dict`` outputs as single-line
+compact JSON at the MCP wire boundary while keeping direct Python calls returning ``dict``.
 """
 
 from __future__ import annotations
 
+import difflib
 import functools
+import importlib.metadata
 import inspect
+import json
 import threading
 from typing import Any, Callable
 
@@ -17,6 +26,14 @@ try:  # mcp >= 2.0 renamed FastMCP to MCPServer (mcp.server.mcpserver)
 except ImportError:  # pragma: no cover - exercised with mcp 2.x installed
     from mcp.server.mcpserver import MCPServer as _MCPServer
 
+try:
+    from mcp.types import CallToolResult, TextContent
+except ImportError:  # pragma: no cover - fallback for standalone mcp_types
+    from mcp_types import CallToolResult, TextContent
+
+from pydantic import ConfigDict, ValidationError, create_model
+
+import catdroid as _catdroid_pkg
 from catdroid.adb import AdbError
 from catdroid.dex import DexCompileError
 from catdroid.mcp.budget import truncate_for_llm
@@ -26,16 +43,204 @@ from catdroid.sdk import CatDroidSession
 _TOOL_SUPPORTS_STRUCTURED_OUTPUT = (
     "structured_output" in inspect.signature(_MCPServer.tool).parameters
 )
+_INIT_SUPPORTS_VERSION = "version" in inspect.signature(_MCPServer.__init__).parameters
+
+
+def _resolve_server_version() -> str:
+    ver = getattr(_catdroid_pkg, "__version__", "") or ""
+    if not ver:
+        try:
+            ver = importlib.metadata.version("catdroid")
+        except importlib.metadata.PackageNotFoundError:  # pragma: no cover
+            ver = "0.1.0"
+    return ver
+
+
+def _compact_json(payload: Any) -> str:
+    """Serialize a tool or resource payload as compact single-line JSON."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _strip_schema_titles(node: Any) -> Any:
+    """Strip redundant Pydantic-generated ``title`` metadata from JSON Schema nodes.
+
+    Property names inside ``properties`` and type keys inside ``$defs`` are preserved so an
+    actual tool parameter named ``title`` (such as on ``catdroid_campaign``) is never removed.
+    """
+    if isinstance(node, list):
+        return [_strip_schema_titles(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in ("properties", "$defs", "definitions") and isinstance(value, dict):
+            out[key] = {
+                prop_name: _strip_schema_titles(prop_schema)
+                for prop_name, prop_schema in value.items()
+            }
+        else:
+            out[key] = _strip_schema_titles(value)
+    return out
+
+
+def _harden_tool(tool: Any) -> None:
+    """Enforce ``extra='forbid'`` on a registered tool's argument model and clean its JSON Schema."""
+    fm = getattr(tool, "fn_metadata", None)
+    arg_model = getattr(fm, "arg_model", None) if fm is not None else None
+    if arg_model is not None and isinstance(arg_model, type):
+        base_cfg = dict(getattr(arg_model, "model_config", {}) or {})
+        if base_cfg.get("extra") != "forbid":
+            strict_cfg = ConfigDict(**{**base_cfg, "extra": "forbid"})
+            strict_model = create_model(
+                arg_model.__name__,
+                __base__=arg_model,
+                __config__=strict_cfg,
+            )
+            fm.arg_model = strict_model
+            arg_model = strict_model
+        raw_schema = arg_model.model_json_schema(by_alias=True)
+    else:
+        raw_schema = getattr(tool, "parameters", None)
+    if isinstance(raw_schema, dict) and hasattr(tool, "parameters"):
+        tool.parameters = _strip_schema_titles(raw_schema)
+
+
+def _format_validation_error(
+    tool_name: str,
+    exc: ValidationError,
+    *,
+      valid_fields: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Convert a Pydantic argument ``ValidationError`` into canonical ``ERR_INVALID_ARGS`` JSON."""
+    summaries: list[str] = []
+    structured_errors: list[dict[str, Any]] = []
+    for err in exc.errors(include_url=False):
+        loc_parts = [str(part) for part in err.get("loc", ())]
+        field = ".".join(loc_parts) or "<root>"
+        err_type = str(err.get("type") or "validation_error")
+        msg = str(err.get("msg") or "Invalid value")
+        entry: dict[str, Any] = {"field": field, "type": err_type, "message": msg}
+        if err_type == "extra_forbidden" and loc_parts:
+            bad_key = loc_parts[0]
+            close = difflib.get_close_matches(bad_key, valid_fields, n=1, cutoff=0.6)
+            hint = f" (did you mean {close[0]!r}?)" if close else ""
+            if close:
+                entry["did_you_mean"] = close[0]
+            summaries.append(f"unknown parameter {bad_key!r}{hint}")
+        else:
+            summaries.append(f"{field}: {msg}")
+        structured_errors.append(entry)
+    joined = "; ".join(summaries) if summaries else "invalid tool arguments"
+    return {
+        "id": None,
+        "type": "result",
+        "ok": False,
+        "outcome": "error",
+        "epoch": None,
+        "pid": None,
+        "duration_ms": 0,
+        "data": None,
+        "error": {
+            "code": "ERR_INVALID_ARGS",
+            "message": f"Invalid arguments for {tool_name}: {joined}",
+            "type": "ValidationError",
+            "details": {
+                "tool": tool_name,
+                "errors": structured_errors,
+            },
+        },
+    }
 
 
 class _CompactMCPServer(_MCPServer):
-    """Default structured_output=False to avoid emitting duplicate JSON in both text and structuredContent."""
+    """Strict, token-lean MCP server wrapper preserving Python ``dict`` tool returns."""
+
+    def add_tool(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if _TOOL_SUPPORTS_STRUCTURED_OUTPUT:
+            kwargs.setdefault("structured_output", False)
+        res = super().add_tool(fn, *args, **kwargs)
+        tool_name = kwargs.get("name") or (
+            args[0] if args and isinstance(args[0], str) else fn.__name__
+        )
+        tool = self._tool_manager.get_tool(tool_name)
+        if tool is not None:
+            _harden_tool(tool)
+        return res
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         if _TOOL_SUPPORTS_STRUCTURED_OUTPUT:
             kwargs.setdefault("structured_output", False)
-        return super().tool(*args, **kwargs)
+        decorator = super().tool(*args, **kwargs)
 
+        def _wrapped(fn: Callable[..., Any]) -> Any:
+            out = decorator(fn)
+            tool_name = kwargs.get("name") or (
+                args[0] if args and isinstance(args[0], str) else fn.__name__
+            )
+            tool = self._tool_manager.get_tool(tool_name)
+            if tool is not None:
+                _harden_tool(tool)
+            return out
+
+        return _wrapped
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Any = None,
+    ) -> Any:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            return await super().call_tool(name, arguments, context)
+
+        if context is None and hasattr(self, "_subscriptions"):
+            try:
+                from mcp.server.mcpserver.context import Context
+
+                context = Context(mcp_server=self, subscriptions=self._subscriptions)
+            except ImportError:  # pragma: no cover - older FastMCP fallback
+                context = None
+
+        try:
+            raw = await self._tool_manager.call_tool(
+                name, arguments or {}, context, convert_result=False
+            )
+        except Exception as exc:
+            val_err = (
+                exc
+                if isinstance(exc, ValidationError)
+                else (exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None)
+            )
+            if val_err is not None:
+                arg_model = getattr(getattr(tool, "fn_metadata", None), "arg_model", None)
+                valid_fields = (
+                    tuple(
+                        field.alias or fname
+                        for fname, field in getattr(arg_model, "model_fields", {}).items()
+                    )
+                    if arg_model is not None
+                    else ()
+                )
+                payload = truncate_for_llm(
+                    _format_validation_error(name, val_err, valid_fields=valid_fields)
+                )
+                return CallToolResult(
+                    content=[TextContent(type="text", text=_compact_json(payload))]
+                )
+            raise
+
+        if isinstance(raw, dict):
+            return CallToolResult(
+                content=[TextContent(type="text", text=_compact_json(raw))]
+            )
+        return tool.fn_metadata.convert_result(raw)
+
+
+_SERVER_VERSION = _resolve_server_version()
+_SERVER_KWARGS: dict[str, Any] = {"version": _SERVER_VERSION} if _INIT_SUPPORTS_VERSION else {}
 
 mcp_server = _CompactMCPServer(
     "catdroid",
@@ -52,10 +257,12 @@ mcp_server = _CompactMCPServer(
         "catdroid_campaign (sweep/diff/deeplinks/provider_audit/batch/report), and "
         "catdroid_demo (schema/validate/run). Read-only MCP resources expose catdroid://devices, "
         "catdroid://presets, and catdroid://probes for cheap state inspection. "
-        "Interpreting results: ok=false means a tool/protocol error; ok=true with "
+        "Interpreting results: ok=false means a tool/protocol error (outcome='environment_blocked' "
+        "when blocked by lockscreen/AOD/anti-mistouch); ok=true with "
         "outcome in {allowed, denied, target_exception, target_died, timeout, not_found} "
         "is a probe result."
     ),
+    **_SERVER_KWARGS,
 )
 
 _HANDLED_ERRORS = (AdbError, ProtocolError, DexCompileError, ValueError, KeyError)
@@ -234,7 +441,7 @@ def _parcel_args(raw: list[Any] | None) -> list[dict[str, Any]] | None:
 
 
 def _bait_rows(
-    rows: list[list[Any]] | None,
+    rows: list[list[Any] | dict[str, Any]] | None,
     columns: list[str] | None,
 ) -> list[dict[str, Any]] | None:
     if not rows:

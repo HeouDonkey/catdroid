@@ -7,6 +7,25 @@ from typing import Any, Literal
 from catdroid.mcp._core import _guard, mcp_server
 
 
+def _normalize_demo_variables(variables: list[str] | dict[str, str] | None) -> list[str]:
+    """Accept either ``['KEY=VALUE']`` CLI overrides or a ``{'KEY': 'VALUE'}`` JSON mapping."""
+    if variables is None:
+        return []
+    if isinstance(variables, dict):
+        out: list[str] = []
+        for raw_key, raw_val in variables.items():
+            key = str(raw_key).strip()
+            if not key or "=" in key:
+                raise ValueError(f"Invalid demo variable name: {raw_key!r}")
+            if isinstance(raw_val, (dict, list)) or raw_val is None:
+                raise ValueError(f"Demo variable {key!r} value must be a string, not {type(raw_val).__name__}")
+            out.append(f"{key}={raw_val}")
+        return out
+    if isinstance(variables, list):
+        return list(variables)
+    raise ValueError("variables must be a list of 'KEY=VALUE' strings or a {KEY: VALUE} object")
+
+
 @mcp_server.tool(
     name="catdroid_demo",
     description=(
@@ -14,8 +33,8 @@ from catdroid.mcp._core import _guard, mcp_server
         "action='schema' returns the machine-readable JSON scenario schema offline; "
         "action='validate' validates a scenario JSON/file offline with variable substitution; "
         "action='run' executes a declarative scenario on the device with optional MP4 recording "
-        "(scenario path/object, variables, out_dir, video_path, dry_run, no_record, max_size_mb, "
-        "unlock_pin_file, strict)."
+        "(scenario path/object, variables as ['K=V'] or {'K':'V'}, out_dir, video_path, dry_run, "
+        "no_record, max_size_mb, unlock_pin_file, strict)."
     ),
 )
 @_guard
@@ -28,7 +47,7 @@ def catdroid_demo(
     user_id: int | None = None,
     out_dir: str = "",
     video_path: str | None = None,
-    variables: list[str] | None = None,
+    variables: list[str] | dict[str, str] | None = None,
     dry_run: bool = False,
     no_record: bool = False,
     max_size_mb: int = 18,
@@ -42,10 +61,12 @@ def catdroid_demo(
     if op == "schema":
         return _srv_mod.CatDroidSession.demo_schema()
 
+    var_overrides = _normalize_demo_variables(variables)
+
     if op == "validate":
         if scenario is None:
             raise ValueError("demo validate requires scenario")
-        return _srv_mod.CatDroidSession.demo_validate(scenario, var_overrides=list(variables or []))
+        return _srv_mod.CatDroidSession.demo_validate(scenario, var_overrides=var_overrides)
 
     if op == "run":
         if scenario is None:
@@ -58,7 +79,7 @@ def catdroid_demo(
             scenario,
             output_dir=out_dir or None,
             video_path=video_path,
-            var_overrides=list(variables or []),
+            var_overrides=var_overrides,
             dry_run=dry_run,
             no_record=no_record,
             max_size_mb=max_size_mb,

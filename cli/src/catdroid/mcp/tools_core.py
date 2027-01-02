@@ -5,27 +5,225 @@ from __future__ import annotations
 import os
 from typing import Any, Literal
 
+from catdroid.campaign.sweeper import KINDS, normalize_kinds, requires_protected_permission
 from catdroid.mcp._core import (
+    _COMPACT_PERM_THRESHOLD,
     _DEFAULT_PKG,
+    _compact_json,
     _compact_mapping_permissions,
     _compact_probe_record,
     _guard,
     _track_session,
     mcp_server,
 )
+from catdroid.spawn.manifest_spec import (
+    CustomPermissionSpec,
+    DataSpec,
+    IntentFilterSpec,
+    MetaDataSpec,
+)
 
 # ---------------------------------------------------------------------------
-# 1. Devices / doctor
+# 1. Devices / doctor & compaction helpers
 # ---------------------------------------------------------------------------
 
+_RECON_AUTO_COMPACT_THRESHOLD = 16_000
+_RECON_TARGET_BUDGET_CHARS = 20_000
 
-def _compact_spawn_response(payload: dict[str, Any]) -> dict[str, Any]:
+_FILTER_DATA_KEY_MAP: dict[str, str] = {
+    "scheme": "scheme",
+    "host": "host",
+    "port": "port",
+    "path": "path",
+    "path_prefix": "path_prefix",
+    "pathPrefix": "path_prefix",
+    "path_pattern": "path_pattern",
+    "pathPattern": "path_pattern",
+    "path_suffix": "path_suffix",
+    "pathSuffix": "path_suffix",
+    "path_advanced_pattern": "path_advanced_pattern",
+    "pathAdvancedPattern": "path_advanced_pattern",
+    "ssp": "ssp",
+    "ssp_prefix": "ssp_prefix",
+    "sspPrefix": "ssp_prefix",
+    "ssp_pattern": "ssp_pattern",
+    "sspPattern": "ssp_pattern",
+    "mime_type": "mime_type",
+    "mimeType": "mime_type",
+}
+
+_FILTER_ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "actions",
+        "category",
+        "categories",
+        "data",
+        "priority",
+        "auto_verify",
+        "autoVerify",
+        "no_default",
+        "noDefault",
+        *_FILTER_DATA_KEY_MAP,
+    }
+)
+
+
+def _coerce_custom_permission(item: str | dict[str, Any], parser_fn: Any) -> CustomPermissionSpec:
+    if isinstance(item, str):
+        return parser_fn(item)
+    if isinstance(item, CustomPermissionSpec):
+        return item
+    if isinstance(item, dict):
+        allowed = {"name", "protection_level", "protectionLevel", "protection"}
+        unknown = set(item) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported keys in custom_permissions object: {sorted(unknown)}")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError("custom_permissions object requires a non-empty 'name'")
+        level = (
+            item.get("protection_level")
+            or item.get("protectionLevel")
+            or item.get("protection")
+            or "normal"
+        )
+        return CustomPermissionSpec(name=name, protection_level=str(level).strip())
+    raise ValueError("custom_permissions items must be DSL strings or JSON objects")
+
+
+def _coerce_meta_data(item: str | dict[str, Any], parser_fn: Any) -> MetaDataSpec:
+    if isinstance(item, str):
+        return parser_fn(item)
+    if isinstance(item, MetaDataSpec):
+        return item
+    if isinstance(item, dict):
+        allowed = {"name", "value", "resource"}
+        unknown = set(item) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported keys in meta_data object: {sorted(unknown)}")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError("meta_data object requires a non-empty 'name'")
+        val = item.get("value")
+        res = item.get("resource")
+        if val is None and res is None:
+            raise ValueError("meta_data object requires 'value' or 'resource'")
+        return MetaDataSpec(
+            name=name,
+            value=None if val is None else str(val),
+            resource=None if res is None else int(res),
+        )
+    raise ValueError("meta_data items must be 'name=value' strings or JSON objects")
+
+
+def _coerce_data_spec(raw_data: Any) -> DataSpec:
+    if isinstance(raw_data, DataSpec):
+        return raw_data
+    if not isinstance(raw_data, dict):
+        raise ValueError("intent-filter 'data' entries must be JSON objects")
+    unknown = set(raw_data) - set(_FILTER_DATA_KEY_MAP)
+    if unknown:
+        raise ValueError(f"Unsupported keys in intent-filter data object: {sorted(unknown)}")
+    mapped: dict[str, str] = {}
+    for k, v in raw_data.items():
+        if v is not None:
+            mapped[_FILTER_DATA_KEY_MAP[k]] = str(v)
+    return DataSpec(**mapped)
+
+
+def _as_string_list(val: Any, *, field_name: str) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        stripped = val.strip()
+        return [stripped] if stripped else []
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return [x.strip() for x in val if x.strip()]
+    raise ValueError(f"intent-filter {field_name!r} must be a string or list of strings")
+
+
+def _coerce_intent_filter(
+    item: str | dict[str, Any],
+    parser_fn: Any,
+    *,
+    default_category: bool,
+) -> IntentFilterSpec:
+    if isinstance(item, str):
+        return parser_fn(item, default_category=default_category)
+    if isinstance(item, IntentFilterSpec):
+        return item
+    if not isinstance(item, dict):
+        raise ValueError("intent-filter items must be DSL strings or JSON objects")
+    unknown = set(item) - _FILTER_ALLOWED_TOP_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported keys in intent-filter object: {sorted(unknown)}")
+
+    actions: list[str] = []
+    for tok in [
+        *_as_string_list(item.get("action"), field_name="action"),
+        *_as_string_list(item.get("actions"), field_name="actions"),
+    ]:
+        if tok not in actions:
+            actions.append(tok)
+
+    categories: list[str] = []
+    for tok in [
+        *_as_string_list(item.get("category"), field_name="category"),
+        *_as_string_list(item.get("categories"), field_name="categories"),
+    ]:
+        if tok not in categories:
+            categories.append(tok)
+
+    no_default = bool(item.get("no_default") or item.get("noDefault"))
+    if default_category and not categories and not no_default:
+        categories.append("android.intent.category.DEFAULT")
+
+    data_specs: list[DataSpec] = []
+    inline_data: dict[str, str] = {}
+    for raw_key, snake_key in _FILTER_DATA_KEY_MAP.items():
+        if raw_key in item and item[raw_key] is not None:
+            inline_data[snake_key] = str(item[raw_key])
+    if inline_data:
+        data_specs.append(DataSpec(**inline_data))
+
+    nested_data = item.get("data")
+    if isinstance(nested_data, dict):
+        data_specs.append(_coerce_data_spec(nested_data))
+    elif isinstance(nested_data, list):
+        data_specs.extend(_coerce_data_spec(entry) for entry in nested_data)
+    elif nested_data is not None:
+        raise ValueError("intent-filter 'data' must be an object or list of objects")
+
+    priority_raw = item.get("priority")
+    priority = None if priority_raw is None else int(priority_raw)
+    auto_verify = bool(
+        item["auto_verify"] if "auto_verify" in item else item.get("autoVerify", False)
+    )
+    return IntentFilterSpec(
+        actions=actions,
+        categories=categories,
+        data=data_specs,
+        priority=priority,
+        auto_verify=auto_verify,
+    )
+
+
+def _compact_spawn_response(
+    payload: dict[str, Any],
+    *,
+    include_permissions: bool = False,
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         return payload
     out = dict(payload)
     apk = out.get("apk")
     if isinstance(apk, dict):
-        apk_out = _compact_mapping_permissions(apk, ("permissions",))
+        apk_out = (
+            dict(apk)
+            if include_permissions
+            else _compact_mapping_permissions(apk, ("permissions",))
+        )
         spec = apk_out.get("manifest_spec")
         if isinstance(spec, dict):
             # AXML writes label and versionName even when empty. An explicit empty
@@ -41,15 +239,25 @@ def _compact_spawn_response(payload: dict[str, Any]) -> dict[str, Any]:
                 for key, value in spec.items()
                 if value not in (None, [], {}) and (value != "" or key in preserve_empty)
             }
-            apk_out["manifest_spec"] = _compact_mapping_permissions(
-                compact_spec, ("permissions",)
+            apk_out["manifest_spec"] = (
+                compact_spec
+                if include_permissions
+                else _compact_mapping_permissions(compact_spec, ("permissions",))
             )
         out["apk"] = apk_out
-    for rec_key in ("state", "removed_state"):
-        if isinstance(out.get(rec_key), dict):
-            out[rec_key] = _compact_probe_record(out[rec_key])
-    if isinstance(out.get("data"), dict):
-        out["data"] = _compact_mapping_permissions(out["data"], ("permissions",))
+    if not include_permissions:
+        for rec_key in ("state", "removed_state"):
+            if isinstance(out.get(rec_key), dict):
+                out[rec_key] = _compact_probe_record(out[rec_key])
+        data = out.get("data")
+        if isinstance(data, dict):
+            data_out = _compact_mapping_permissions(data, ("permissions",))
+            if isinstance(data_out.get("probes"), list):
+                data_out = dict(data_out)
+                data_out["probes"] = [
+                    _compact_probe_record(probe) for probe in data_out["probes"]
+                ]
+            out["data"] = data_out
     return out
 
 
@@ -65,6 +273,12 @@ def _compact_perm_response(
     if not isinstance(data, dict):
         return payload
     compact_data = _compact_mapping_permissions(data, keys)
+    results_map = compact_data.get("results")
+    if isinstance(results_map, dict) and len(results_map) > _COMPACT_PERM_THRESHOLD:
+        compact_data = dict(compact_data)
+        compact_data.pop("results")
+        compact_data["results_count"] = len(results_map)
+        compact_data["permissions_compacted"] = True
     if compact_data == data:
         return payload
     return {**payload, "data": compact_data}
@@ -236,14 +450,14 @@ def catdroid_spawn(
     min_sdk: int = 29,
     permissions: list[str] | None = None,
     perm_presets: list[str] | None = None,
-    custom_permissions: list[str] | None = None,
+    custom_permissions: list[str | dict[str, Any]] | None = None,
     queries_packages: list[str] | None = None,
     queries_actions: list[str] | None = None,
     queries_authorities: list[str] | None = None,
-    meta_data: list[str] | None = None,
-    activity_filters: list[str] | None = None,
-    receiver_filters: list[str] | None = None,
-    service_filters: list[str] | None = None,
+    meta_data: list[str | dict[str, Any]] | None = None,
+    activity_filters: list[str | dict[str, Any]] | None = None,
+    receiver_filters: list[str | dict[str, Any]] | None = None,
+    service_filters: list[str | dict[str, Any]] | None = None,
     authority: str | None = None,
     probe_task_affinity: str | None = None,
     probe_launch_mode: str | None = None,
@@ -264,6 +478,7 @@ def catdroid_spawn(
     build_only: bool = False,
     output_path: str | None = None,
     user_id: int | None = None,
+    include_permissions: bool = False,
 ) -> dict[str, Any]:
     import catdroid.mcp.server as _srv_mod
     from catdroid.spawn import (
@@ -304,19 +519,33 @@ def catdroid_spawn(
             debuggable=debuggable,
             process_name=process_name,
             permissions=resolved_perms,
-            custom_permissions=[_srv_mod.parse_custom_permission_spec(p) for p in custom_permissions or []],
+            custom_permissions=[
+                _coerce_custom_permission(p, _srv_mod.parse_custom_permission_spec)
+                for p in custom_permissions or []
+            ],
             queries_packages=list(queries_packages or []),
             queries_actions=list(queries_actions or []),
             queries_authorities=list(queries_authorities or []),
-            meta_data=[_srv_mod.parse_meta_data_spec(m) for m in meta_data or []],
+            meta_data=[
+                _coerce_meta_data(m, _srv_mod.parse_meta_data_spec) for m in meta_data or []
+            ],
             activity_filters=[
-                _srv_mod.parse_intent_filter_spec(f, default_category=True) for f in activity_filters or []
+                _coerce_intent_filter(
+                    f, _srv_mod.parse_intent_filter_spec, default_category=True
+                )
+                for f in activity_filters or []
             ],
             receiver_filters=[
-                _srv_mod.parse_intent_filter_spec(f, default_category=False) for f in receiver_filters or []
+                _coerce_intent_filter(
+                    f, _srv_mod.parse_intent_filter_spec, default_category=False
+                )
+                for f in receiver_filters or []
             ],
             service_filters=[
-                _srv_mod.parse_intent_filter_spec(f, default_category=False) for f in service_filters or []
+                _coerce_intent_filter(
+                    f, _srv_mod.parse_intent_filter_spec, default_category=False
+                )
+                for f in service_filters or []
             ],
             sink_authority=authority,
             probe_activity_task_affinity=probe_task_affinity,
@@ -347,14 +576,18 @@ def catdroid_spawn(
             spawn_kwargs["build_only"] = True
         if output_path is not None:
             spawn_kwargs["output_path"] = output_path
-        return _compact_spawn_response(session.spawn(spec, **spawn_kwargs))
+        return _compact_spawn_response(
+            session.spawn(spec, **spawn_kwargs), include_permissions=include_permissions
+        )
 
     if op == "reconcile":
         session_kwargs = {"serial": serial}
         if user_id is not None:
             session_kwargs["user_id"] = user_id
         session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
-        return session.reconcile_probes()
+        return _compact_spawn_response(
+            session.reconcile_probes(), include_permissions=include_permissions
+        )
 
     if op == "despawn":
         # Treat the stock package name as "unspecified" so alias-based state cleanup works.
@@ -363,7 +596,10 @@ def catdroid_spawn(
         if user_id is not None:
             session_kwargs["user_id"] = user_id
         session = _track_session(_srv_mod.CatDroidSession(**session_kwargs))
-        return _compact_spawn_response(session.despawn(alias=alias, pkg=explicit_pkg))
+        return _compact_spawn_response(
+            session.despawn(alias=alias, pkg=explicit_pkg),
+            include_permissions=include_permissions,
+        )
 
     raise ValueError("catdroid_spawn action must be 'spawn', 'reconcile', or 'despawn'")
 
@@ -500,15 +736,24 @@ def catdroid_perm(
             keys=compact_keys,
         )
     if op == "request":
-        return session.perm_request(
-            perms=permissions,
-            presets=presets,
-            auto_morph=True if auto_morph is None else auto_morph,
-            auto_confirm=auto_confirm,
-            timeout_s=timeout_s,
-            install_timeout=install_timeout,
-            observe=observe,
-            observe_pkg=observe_pkg,
+        return _compact_perm_response(
+            session.perm_request(
+                perms=permissions,
+                presets=presets,
+                auto_morph=True if auto_morph is None else auto_morph,
+                auto_confirm=auto_confirm,
+                timeout_s=timeout_s,
+                install_timeout=install_timeout,
+                observe=observe,
+                observe_pkg=observe_pkg,
+            ),
+            include_permissions=include_permissions,
+            keys=(
+                *compact_keys,
+                "permissions",
+                "added_to_manifest",
+                "user_fixed_permissions",
+            ),
         )
     if op == "lease_acquire":
         return _compact_perm_response(
@@ -553,8 +798,447 @@ def catdroid_perm(
 
 
 # ---------------------------------------------------------------------------
-# 3. Recon
+# 3. Recon (with domain-aware surface / vis_package filtering & compaction)
 # ---------------------------------------------------------------------------
+
+
+def _is_comp_exported(comp: dict[str, Any], *, assume_exported: bool = False) -> bool:
+    exp = comp.get("exported")
+    if exp is not None:
+        return bool(exp)
+    if assume_exported:
+        return True
+    return bool(comp.get("intent_filters"))
+
+
+def _is_comp_unprotected(comp: dict[str, Any]) -> bool:
+    return not requires_protected_permission(comp)
+
+
+def _comp_matches_needle(comp: dict[str, Any], needle_low: str) -> bool:
+    if not needle_low:
+        return True
+    for str_key in (
+        "name",
+        "component",
+        "target_activity",
+        "authority",
+        "permission",
+        "read_permission",
+        "write_permission",
+    ):
+        val = comp.get(str_key)
+        if isinstance(val, str) and needle_low in val.lower():
+            return True
+    for auth in comp.get("authorities") or ():
+        if isinstance(auth, str) and needle_low in auth.lower():
+            return True
+    for flt in comp.get("intent_filters") or ():
+        if not isinstance(flt, dict):
+            continue
+        for list_key in ("actions", "categories", "schemes", "authorities", "paths", "mime_types"):
+            for item in flt.get(list_key) or ():
+                if isinstance(item, str) and needle_low in item.lower():
+                    return True
+        for data_item in flt.get("data") or ():
+            if isinstance(data_item, dict):
+                for dv in data_item.values():
+                    if isinstance(dv, str) and needle_low in dv.lower():
+                        return True
+    for pp in comp.get("path_permissions") or ():
+        if isinstance(pp, dict):
+            for pv in pp.values():
+                if isinstance(pv, str) and needle_low in pv.lower():
+                    return True
+    return False
+
+
+def _row_matches_needle(row: Any, needle_low: str) -> bool:
+    if not needle_low:
+        return True
+    if isinstance(row, dict):
+        return any(needle_low in str(v).lower() for v in row.values() if v is not None)
+    return needle_low in str(row).lower()
+
+
+def _trim_component_filters(comp: dict[str, Any], max_filters: int) -> dict[str, Any]:
+    flts = comp.get("intent_filters")
+    if not isinstance(flts, list) or len(flts) <= max_filters:
+        return comp
+    trimmed = dict(comp)
+    trimmed["intent_filters"] = flts[:max_filters]
+    trimmed["intent_filters_total"] = len(flts)
+    return trimmed
+
+
+def _compute_surface_summary_counts(data: dict[str, Any], mode_kind: str) -> dict[str, Any]:
+    counts: dict[str, Any] = {}
+    if mode_kind == "vis_package":
+        for kind in KINDS:
+            rows = [r for r in (data.get(kind) or ()) if isinstance(r, dict)]
+            exp = [r for r in rows if _is_comp_exported(r)]
+            unprot = [r for r in exp if _is_comp_unprotected(r)]
+            counts[kind] = {
+                "total": len(rows),
+                "exported": len(exp),
+                "unprotected_exported": len(unprot),
+            }
+    else:
+        manifest_comps = data.get("manifest_components")
+        sandbox_exp = (data.get("sandbox_comparison") or {}).get("exported_components_sandbox")
+        resolver_comps = data.get("resolver_components")
+        for kind in KINDS:
+            if isinstance(manifest_comps, dict) and isinstance(manifest_comps.get(kind), list):
+                rows = [r for r in manifest_comps[kind] if isinstance(r, dict)]
+                if kind == "activities" and isinstance(manifest_comps.get("activity_aliases"), list):
+                    rows = [
+                        *rows,
+                        *[r for r in manifest_comps["activity_aliases"] if isinstance(r, dict)],
+                    ]
+                exp = [r for r in rows if _is_comp_exported(r)]
+                unprot = [r for r in exp if _is_comp_unprotected(r)]
+                counts[kind] = {
+                    "total": len(rows),
+                    "exported": len(exp),
+                    "unprotected_exported": len(unprot),
+                }
+            elif isinstance(sandbox_exp, dict) and isinstance(sandbox_exp.get(kind), list):
+                rows = [r for r in sandbox_exp[kind] if isinstance(r, dict)]
+                unprot = [r for r in rows if _is_comp_unprotected(r)]
+                counts[kind] = {
+                    "total": len(rows),
+                    "exported": len(rows),
+                    "unprotected_exported": len(unprot),
+                }
+            elif isinstance(resolver_comps, dict) and isinstance(resolver_comps.get(kind), list):
+                rows = [r for r in resolver_comps[kind] if isinstance(r, dict)]
+                counts[kind] = {
+                    "total": len(rows),
+                    "exported": len(rows),
+                    "unprotected_exported": len(rows),
+                }
+            else:
+                counts[kind] = {"total": 0, "exported": 0, "unprotected_exported": 0}
+
+    for aux_key in (
+        "deeplinks",
+        "path_permissions",
+        "file_provider_paths",
+        "content_provider_authorities",
+        "defined_permissions",
+    ):
+        if isinstance(data.get(aux_key), list):
+            counts[aux_key] = len(data[aux_key])
+    return counts
+
+
+def _filter_component_list(
+    rows: list[Any],
+    *,
+    exported_only: bool,
+    unprotected_only: bool,
+    needle_low: str,
+    assume_exported: bool = False,
+    prioritize_unprotected: bool = False,
+) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        is_exp = _is_comp_exported(row, assume_exported=assume_exported)
+        if exported_only and not is_exp:
+            continue
+        if unprotected_only and not _is_comp_unprotected(row):
+            continue
+        if needle_low and not _comp_matches_needle(row, needle_low):
+            continue
+        matched.append(row)
+    if prioritize_unprotected:
+        matched.sort(
+            key=lambda c: (
+                0
+                if (
+                    _is_comp_exported(c, assume_exported=assume_exported)
+                    and _is_comp_unprotected(c)
+                )
+                else (1 if _is_comp_exported(c, assume_exported=assume_exported) else 2)
+            )
+        )
+    return matched
+
+
+def _filter_and_compact_recon_surface(
+    payload: dict[str, Any],
+    *,
+    mode_kind: str,
+    exported_only: bool | None,
+    unprotected_only: bool,
+    selected_kinds: list[str] | None,
+    filter_str: str,
+    offset: int,
+    limit: int,
+    include_permissions: bool,
+    default_limit_used: bool,
+) -> dict[str, Any]:
+    """Filter/paginate ``surface`` & ``vis_package`` and auto-compact >16KB payloads before budget.py."""
+    if not isinstance(payload, dict) or not payload.get("ok") or not isinstance(payload.get("data"), dict):
+        return payload
+
+    raw_data = payload["data"]
+    if mode_kind == "vis_package":
+        has_components = any(isinstance(raw_data.get(k), list) for k in KINDS)
+    else:
+        has_components = any(
+            isinstance(raw_data.get(k), dict)
+            for k in ("manifest_components", "resolver_components", "sandbox_comparison")
+        )
+
+    data = (
+        dict(raw_data)
+        if include_permissions
+        else _compact_mapping_permissions(
+            raw_data, ("requested_permissions", "declared_permissions")
+        )
+    )
+    out_payload = {**payload, "data": data}
+    if not has_components:
+        return out_payload
+
+    needle_low = filter_str.strip().lower()
+    explicit_query = (
+        (exported_only is not None)
+        or unprotected_only
+        or (selected_kinds is not None)
+        or bool(needle_low)
+        or (offset > 0)
+        or (not default_limit_used)
+    )
+    compact_chars = len(_compact_json(out_payload))
+    if not explicit_query and compact_chars <= _RECON_AUTO_COMPACT_THRESHOLD:
+        return out_payload
+
+    auto_compacted = (not explicit_query) and (compact_chars > _RECON_AUTO_COMPACT_THRESHOLD)
+    effective_exported_only = (
+        bool(exported_only)
+        if exported_only is not None
+        else bool(auto_compacted or unprotected_only)
+    )
+    active_kinds = selected_kinds if selected_kinds is not None else list(KINDS)
+    active_kind_set = set(active_kinds)
+    summary_counts = _compute_surface_summary_counts(raw_data, mode_kind)
+
+    matched_by_table: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    primary_matched_counts: dict[str, int] = {}
+
+    if mode_kind == "vis_package":
+        vis_matched: dict[str, list[dict[str, Any]]] = {}
+        for kind in active_kinds:
+            items = _filter_component_list(
+                list(data.get(kind) or ()),
+                exported_only=effective_exported_only,
+                unprotected_only=unprotected_only,
+                needle_low=needle_low,
+                prioritize_unprotected=auto_compacted,
+            )
+            vis_matched[kind] = items
+            primary_matched_counts[kind] = len(items)
+        matched_by_table["vis"] = vis_matched
+    else:
+        manifest_comps = data.get("manifest_components")
+        if isinstance(manifest_comps, dict):
+            m_matched: dict[str, list[dict[str, Any]]] = {}
+            for kind in active_kinds:
+                rows = list(manifest_comps.get(kind) or ())
+                items = _filter_component_list(
+                    rows,
+                    exported_only=effective_exported_only,
+                    unprotected_only=unprotected_only,
+                    needle_low=needle_low,
+                    prioritize_unprotected=auto_compacted,
+                )
+                m_matched[kind] = items
+                primary_matched_counts[kind] = len(items)
+            if "activities" in active_kind_set and isinstance(
+                manifest_comps.get("activity_aliases"), list
+            ):
+                alias_items = _filter_component_list(
+                    list(manifest_comps.get("activity_aliases") or ()),
+                    exported_only=effective_exported_only,
+                    unprotected_only=unprotected_only,
+                    needle_low=needle_low,
+                    prioritize_unprotected=auto_compacted,
+                )
+                m_matched["activity_aliases"] = alias_items
+                primary_matched_counts["activity_aliases"] = len(alias_items)
+            matched_by_table["manifest_components"] = m_matched
+
+        sandbox_cmp = data.get("sandbox_comparison")
+        if isinstance(sandbox_cmp, dict) and isinstance(
+            sandbox_cmp.get("exported_components_sandbox"), dict
+        ):
+            sb_raw = sandbox_cmp["exported_components_sandbox"]
+            sb_matched: dict[str, list[dict[str, Any]]] = {}
+            for kind in active_kinds:
+                items = _filter_component_list(
+                    list(sb_raw.get(kind) or ()),
+                    exported_only=effective_exported_only,
+                    unprotected_only=unprotected_only,
+                    needle_low=needle_low,
+                    assume_exported=True,
+                    prioritize_unprotected=auto_compacted,
+                )
+                sb_matched[kind] = items
+                primary_matched_counts.setdefault(kind, len(items))
+            matched_by_table["sandbox_exported"] = sb_matched
+
+        resolver_comps = data.get("resolver_components")
+        if isinstance(resolver_comps, dict):
+            r_matched: dict[str, list[dict[str, Any]]] = {}
+            for kind in active_kinds:
+                items = _filter_component_list(
+                    list(resolver_comps.get(kind) or ()),
+                    exported_only=False,
+                    unprotected_only=False,
+                    needle_low=needle_low,
+                    assume_exported=True,
+                )
+                r_matched[kind] = items
+                primary_matched_counts.setdefault(kind, len(items))
+            matched_by_table["resolver_components"] = r_matched
+
+    raw_deeplinks = [
+        row
+        for row in (data.get("deeplinks") or ())
+        if _row_matches_needle(row, needle_low)
+    ] if isinstance(data.get("deeplinks"), list) else None
+
+    def _build_candidate(
+        per_kind_cap: int,
+        *,
+        drop_redundant_tables: bool,
+        max_filters_per_comp: int | None,
+        deeplink_cap: int,
+    ) -> dict[str, Any]:
+        cand = dict(data)
+        cand["summary_counts"] = summary_counts
+        returned_counts: dict[str, int] = {}
+        has_more: dict[str, bool] = {}
+
+        def _slice_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+            sliced = items[offset : offset + per_kind_cap]
+            if max_filters_per_comp is not None:
+                sliced = [_trim_component_filters(c, max_filters_per_comp) for c in sliced]
+            return sliced, (offset + len(sliced)) < len(items)
+
+        if mode_kind == "vis_package":
+            for kind in KINDS:
+                if kind not in active_kind_set:
+                    cand.pop(kind, None)
+                    continue
+                items = matched_by_table["vis"].get(kind, [])
+                sliced, more = _slice_items(items)
+                cand[kind] = sliced
+                returned_counts[kind] = len(sliced)
+                has_more[kind] = more
+        else:
+            has_manifest_table = "manifest_components" in matched_by_table
+            if has_manifest_table:
+                m_out: dict[str, list[dict[str, Any]]] = {}
+                for k, items in matched_by_table["manifest_components"].items():
+                    sliced, more = _slice_items(items)
+                    m_out[k] = sliced
+                    returned_counts[k] = len(sliced)
+                    has_more[k] = more
+                cand["manifest_components"] = m_out
+
+            if "sandbox_exported" in matched_by_table:
+                sb_cmp = dict(cand.get("sandbox_comparison") or {})
+                if drop_redundant_tables and has_manifest_table:
+                    sb_cmp.pop("exported_components_sandbox", None)
+                    sb_cmp["exported_components_omitted_in_compact_view"] = True
+                else:
+                    sb_out: dict[str, list[dict[str, Any]]] = {}
+                    for k, items in matched_by_table["sandbox_exported"].items():
+                        sliced, more = _slice_items(items)
+                        sb_out[k] = sliced
+                        returned_counts.setdefault(k, len(sliced))
+                        has_more.setdefault(k, more)
+                    sb_cmp["exported_components_sandbox"] = sb_out
+                cand["sandbox_comparison"] = sb_cmp
+
+            if "resolver_components" in matched_by_table:
+                if drop_redundant_tables and has_manifest_table:
+                    cand.pop("resolver_components", None)
+                else:
+                    r_out: dict[str, list[dict[str, Any]]] = {}
+                    for k, items in matched_by_table["resolver_components"].items():
+                        sliced, more = _slice_items(items)
+                        r_out[k] = sliced
+                        returned_counts.setdefault(k, len(sliced))
+                        has_more.setdefault(k, more)
+                    cand["resolver_components"] = r_out
+
+            if raw_deeplinks is not None:
+                if selected_kinds is not None and "activities" not in active_kind_set:
+                    cand.pop("deeplinks", None)
+                else:
+                    dl_slice = raw_deeplinks[offset : offset + deeplink_cap]
+                    cand["deeplinks"] = dl_slice
+                    returned_counts["deeplinks"] = len(dl_slice)
+                    has_more["deeplinks"] = (offset + len(dl_slice)) < len(raw_deeplinks)
+
+            if needle_low:
+                for keep_key in ("path_permissions", "file_provider_paths"):
+                    if isinstance(cand.get(keep_key), list):
+                        cand[keep_key] = [
+                            r for r in cand[keep_key] if _row_matches_needle(r, needle_low)
+                        ]
+
+        cand["compaction"] = {
+            "auto_compacted": auto_compacted,
+            "exported_only_applied": effective_exported_only,
+            "unprotected_only": unprotected_only,
+            "kinds": active_kinds,
+            "filter_str": filter_str,
+            "offset": offset,
+            "limit": per_kind_cap,
+            "matched_counts": primary_matched_counts,
+            "returned_counts": returned_counts,
+            "has_more": has_more,
+            "drill_down_hint": (
+                "Use kinds=['providers'|'services'|'receivers'|'activities'], "
+                "unprotected_only=True, exported_only=True/False, filter_str='...', "
+                "offset=<N>, limit=<M> to paginate or inspect non-exported components."
+            ),
+        }
+        return {**payload, "data": cand}
+
+    first = _build_candidate(
+        limit,
+        drop_redundant_tables=False,
+        max_filters_per_comp=None,
+        deeplink_cap=limit,
+    )
+    if len(_compact_json(first)) <= _RECON_TARGET_BUDGET_CHARS:
+        return first
+
+    for cap_step, flt_cap, dl_cap in (
+        (min(limit, 50), 5, min(limit, 25)),
+        (min(limit, 25), 3, min(limit, 20)),
+        (min(limit, 15), 2, min(limit, 12)),
+        (min(limit, 10), 1, min(limit, 8)),
+        (min(limit, 6), 1, min(limit, 5)),
+    ):
+        attempt = _build_candidate(
+            max(1, cap_step),
+            drop_redundant_tables=True,
+            max_filters_per_comp=flt_cap,
+            deeplink_cap=max(1, dl_cap),
+        )
+        if len(_compact_json(attempt)) <= _RECON_TARGET_BUDGET_CHARS:
+            return attempt
+
+    return attempt
 
 
 @mcp_server.tool(
@@ -565,7 +1249,10 @@ def catdroid_perm(
         "see and resolve; mode='fs' probes paths/permissions/content; mode='surface' merges "
         "host dumpsys metadata, the sandbox visibility diff, and (with_manifest=true) the decoded "
         "APK manifest (defined permissions, path permissions, deeplinks) for one package. "
-        "mode='env' compacts large (>25) permission arrays to *_count unless include_permissions=true."
+        "For 'surface' and 'vis_package', supports exported_only, unprotected_only, kinds, "
+        "filter_str, offset, and limit, and automatically compacts >16KB apps to exported "
+        "unprotected-first components with summary_counts instead of blind truncation. "
+        "Large (>25) permission arrays compact to *_count unless include_permissions=true."
     ),
 )
 @_guard
@@ -578,6 +1265,10 @@ def catdroid_recon(
     filter_str: str = "",
     third_party_only: bool = False,
     limit: int = 100,
+    offset: int = 0,
+    exported_only: bool | None = None,
+    unprotected_only: bool = False,
+    kinds: list[str] | None = None,
     paths: list[str] | None = None,
     read_bytes: int = 0,
     list_dir: bool = False,
@@ -609,6 +1300,11 @@ def catdroid_recon(
             "catdroid_recon mode must be one of env, vis_packages, vis_package, "
             "vis_resolve, fs, surface"
         )
+    if offset < 0:
+        raise ValueError("catdroid_recon offset must be >= 0")
+    if limit < 1:
+        raise ValueError("catdroid_recon limit must be >= 1")
+    selected_kinds = normalize_kinds(kinds) if kinds is not None else None
 
     sess_kwargs: dict[str, Any] = {}
     if user_id is not None:
@@ -630,7 +1326,18 @@ def catdroid_recon(
             observe_pkg=observe_pkg,
         )
     if kind == "vis_package":
-        return session.vis_package(probe_pkg, observe=observe, observe_pkg=observe_pkg)
+        return _filter_and_compact_recon_surface(
+            session.vis_package(probe_pkg, observe=observe, observe_pkg=observe_pkg),
+            mode_kind="vis_package",
+            exported_only=exported_only,
+            unprotected_only=unprotected_only,
+            selected_kinds=selected_kinds,
+            filter_str=filter_str,
+            offset=offset,
+            limit=limit,
+            include_permissions=include_permissions,
+            default_limit_used=(limit == 100),
+        )
     if kind == "vis_resolve":
         return session.vis_resolve(
             kind=resolve_kind,
@@ -652,5 +1359,16 @@ def catdroid_recon(
             observe_pkg=observe_pkg,
         )
     if kind == "surface":
-        return session.surface(probe_pkg, with_agent=with_agent, with_manifest=with_manifest)
+        return _filter_and_compact_recon_surface(
+            session.surface(probe_pkg, with_agent=with_agent, with_manifest=with_manifest),
+            mode_kind="surface",
+            exported_only=exported_only,
+            unprotected_only=unprotected_only,
+            selected_kinds=selected_kinds,
+            filter_str=filter_str,
+            offset=offset,
+            limit=limit,
+            include_permissions=include_permissions,
+            default_limit_used=(limit == 100),
+        )
     raise AssertionError("unreachable: catdroid_recon mode validated above")
