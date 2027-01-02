@@ -227,10 +227,13 @@ class E2eSandbox:
         self.cwd = Path(__file__).resolve().parents[1]
 
         xdg_dir = sandbox_dir / "xdg_config"
+        xdg_cache_dir = sandbox_dir / "xdg_cache"
         xdg_dir.mkdir(parents=True, exist_ok=True)
+        xdg_cache_dir.mkdir(parents=True, exist_ok=True)
         self.env = os.environ.copy()
-        # Keep every state/lease/guard file inside the session sandbox, never ~/.config/catdroid/.
+        # Keep every state/cache/lease/guard file inside the session sandbox, never ~/.config or ~/.cache.
         self.env["XDG_CONFIG_HOME"] = str(xdg_dir)
+        self.env["XDG_CACHE_HOME"] = str(xdg_cache_dir)
         self.env["CATDROID_PERM_LEASE_FILE"] = str(sandbox_dir / "perm_leases.json")
         self.env["CATDROID_INSTALL_GUARD_FILE"] = str(sandbox_dir / "install_auth_cooldown.json")
         self.env["CATDROID_SERIAL"] = serial
@@ -581,6 +584,22 @@ def test_s2_recon_surface_ipc_sink_bait_and_observe(e2e_sandbox: E2eSandbox) -> 
     assert surface["ok"] is True
     assert surface["data"]["exists_on_device"] is True
 
+    # R2-C2: surface manifest AXML pull populates the cross-process disk cache under XDG_CACHE_HOME.
+    settings_surf = e2e_sandbox.run_cli(
+        "surface", "--alias", "default", "com.android.settings", "--json"
+    )
+    assert settings_surf["ok"] is True
+    manifest_cache = Path(e2e_sandbox.env["XDG_CACHE_HOME"]) / "catdroid" / "manifests"
+    assert any(manifest_cache.glob("*.axml"))
+
+    # R2-C4: scheme-only intent-filters synthesize sample deep-link URIs.
+    deeplinks = e2e_sandbox.run_cli(
+        "vis", "deeplinks", "--alias", "default", "com.android.settings", "--limit", "5", "--json"
+    )
+    assert deeplinks["ok"] is True
+    assert "skipped_without_authority" in deeplinks["data"]
+    assert len(deeplinks["data"]["results"]) > 0
+
     fs_res = e2e_sandbox.run_cli(
         "fs", "--alias", "default", env_res["data"]["files_dir"], "/system/build.prop", "--json"
     )
@@ -813,6 +832,45 @@ def test_s4_zero_reinstall_permissions_leases_and_campaign(e2e_sandbox: E2eSandb
         assert released["data"]["active_lease_count"] == 0
         lease_id = None
 
+        # R2-C1: default (user_id=None) and --user 0 share lease scope and refcounting.
+        acq_default = e2e_sandbox.run_cli(
+            "perm", "lease", "acquire", "CAMERA", "--ttl", "120", "--alias", "permbox", "--json"
+        )
+        assert acq_default["ok"] is True
+        lid_default = acq_default["data"]["lease_id"]
+        lease_id = lid_default
+        acq_u0 = e2e_sandbox.run_cli(
+            "perm",
+            "lease",
+            "acquire",
+            "CAMERA",
+            "--ttl",
+            "120",
+            "--user",
+            "0",
+            "--alias",
+            "permbox",
+            "--json",
+        )
+        assert acq_u0["ok"] is True
+        lid_u0 = acq_u0["data"]["lease_id"]
+        rel_first = e2e_sandbox.run_cli(
+            "perm", "lease", "release", lid_default, "--alias", "permbox", "--json"
+        )
+        assert rel_first["ok"] is True
+        assert "android.permission.CAMERA" in rel_first["data"]["still_held_by_other_leases"]
+        assert "android.permission.CAMERA" in rel_first["data"]["granted"]
+        assert rel_first["data"]["active_lease_count"] == 1
+        lease_id = lid_u0
+        rel_second = e2e_sandbox.run_cli(
+            "perm", "lease", "release", lid_u0, "--user", "0", "--alias", "permbox", "--json"
+        )
+        assert rel_second["ok"] is True
+        assert rel_second["data"]["environment_clean"] is True
+        assert rel_second["data"]["active_lease_count"] == 0
+        assert "android.permission.CAMERA" not in rel_second["data"]["granted"]
+        lease_id = None
+
         reset_res = e2e_sandbox.run_cli("perm", "reset", "--alias", "permbox", "--json")
         assert reset_res["ok"] is True
         assert reset_res["data"]["environment_clean"] is True
@@ -874,6 +932,26 @@ def test_s4_zero_reinstall_permissions_leases_and_campaign(e2e_sandbox: E2eSandb
         e2e_sandbox.remove_forwards_for_packages({PERMBOX_PKG})
 
 
+def _surface_activity_names(payload: dict[str, Any]) -> set[str]:
+    """Extract activity names from a ``catdroid_recon(mode='surface')`` payload."""
+    data = payload.get("data") or {}
+    for container in (
+        data.get("manifest_components"),
+        data.get("resolver_components"),
+        (data.get("sandbox_comparison") or {}).get("exported_components_sandbox"),
+    ):
+        if isinstance(container, dict) and isinstance(container.get("activities"), list):
+            names = {
+                str(row.get("name") or row.get("component") or "")
+                for row in container["activities"]
+                if isinstance(row, dict)
+            }
+            names.discard("")
+            if names:
+                return names
+    return set()
+
+
 def test_s5_mcp_stdio_end_to_end(e2e_sandbox: E2eSandbox) -> None:
     """S5: real MCP 2.0 stdio JSON-RPC (tools/resources counts, live tool calls, clean stdout)."""
     spawn_res = e2e_sandbox.spawn("--alias", "default")
@@ -922,3 +1000,51 @@ def test_s5_mcp_stdio_end_to_end(e2e_sandbox: E2eSandbox) -> None:
         assert client.last_wire_bytes <= 24_000
         assert settings_surface["data"].get("summary_counts")
         assert settings_surface.get("_truncated") is not True
+
+        # Round-2 MCP regressions: target_pkg hint, disjoint surface pagination, and batch aliases.
+        bad_recon_pkg = client.call_tool(
+            "catdroid_recon", {"mode": "surface", "package": "com.android.settings"}
+        )
+        assert bad_recon_pkg["ok"] is False
+        assert bad_recon_pkg["error"]["code"] == "ERR_INVALID_ARGS"
+        bad_recon_msg = str(bad_recon_pkg["error"]["message"])
+        assert "target_pkg" in bad_recon_msg
+        assert "'pkg'" not in bad_recon_msg
+
+        page1 = client.call_tool(
+            "catdroid_recon",
+            {"mode": "surface", "target_pkg": "com.android.settings", "limit": 6},
+        )
+        assert page1["ok"] is True
+        page2 = client.call_tool(
+            "catdroid_recon",
+            {
+                "mode": "surface",
+                "target_pkg": "com.android.settings",
+                "kinds": ["activities"],
+                "offset": 6,
+                "limit": 6,
+            },
+        )
+        assert page2["ok"] is True
+        p1_acts = _surface_activity_names(page1)
+        p2_acts = _surface_activity_names(page2)
+        assert p1_acts and p2_acts
+        assert p1_acts.isdisjoint(p2_acts), f"Duplicate activities across pages: {p1_acts & p2_acts}"
+
+        batch_alias = client.call_tool(
+            "catdroid_campaign",
+            {
+                "action": "batch",
+                "alias": "default",
+                "ops": [
+                    {
+                        "op": "provider_query",
+                        "params": {"uri": "content://settings/system", "limit": 2},
+                    }
+                ],
+            },
+        )
+        assert batch_alias["ok"] is True
+        assert batch_alias["count"] == 1
+        assert batch_alias["results"][0]["ok"] is True
