@@ -39,45 +39,17 @@ class _LifecycleMixin:
         user_id = getattr(self, "user_id", None)
 
         if build_only:
-            apk_bytes, meta = _session_mod.build_probe_apk(spec, fresh_key=fresh_key)
-            if output_path is not None:
-                out_path = Path(output_path).expanduser()
-            else:
-                out_path = (
-                    _session_mod.state.state_file_path().parent / "apks" / f"{spec.package_name}.apk"
-                )
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(apk_bytes)
-            return {
-                "ok": True,
-                "outcome": "allowed",
-                "serial": self.serial,
-                "alias": alias,
-                "package_name": spec.package_name,
-                "reused": False,
-                "built_only": True,
-                "apk_path": str(out_path),
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-                "apk": meta,
-                "install": {
-                    "installed": False,
-                    "built_only": True,
-                    "apk_path": str(out_path),
-                    "manual_install_cmd": f"adb -s {self.serial} install -r {out_path}",
-                },
-                "data": {
-                    "package_name": spec.package_name,
-                    "alias": alias,
-                    "reused": False,
-                    "built_only": True,
-                    "apk_path": str(out_path),
-                    "target_sdk": meta.get("target_sdk"),
-                    "process_name": meta.get("process_name"),
-                    "effective_process_name": meta.get("effective_process_name"),
-                    "permissions_count": len(meta.get("permissions") or []),
-                },
-                "error": None,
-            }
+            from catdroid.spawn.builder import build_probe_apk_file
+
+            return build_probe_apk_file(
+                spec,
+                alias=alias,
+                serial=self.serial,
+                fresh_key=fresh_key,
+                output_path=output_path,
+                build_fn=_session_mod.build_probe_apk,
+                default_apks_dir=_session_mod.state.state_file_path().parent / "apks",
+            )
 
         # Reuse-First: check live reconciled probes on the device before building or installing.
         reconcile_fn = getattr(self.adb, "reconcile_probes", None)

@@ -177,6 +177,22 @@ def surface(
     no_manifest: bool = typer.Option(
         False, "--no-manifest", help="Skip pulling/decoding the APK's binary AndroidManifest.xml"
     ),
+    exported_only: bool | None = typer.Option(
+        None,
+        "--exported-only/--all-components",
+        help="Filter components to exported-only (or force include non-exported)",
+    ),
+    unprotected_only: bool = typer.Option(
+        False, "--unprotected-only", help="Only keep exported components without a blocking permission"
+    ),
+    kind: list[str] = typer.Option(
+        [], "--kind", help="Component kinds to keep (activities/services/receivers/providers; repeatable)"
+    ),
+    filter_str: str = typer.Option(
+        "", "--filter", help="Case-insensitive substring filter across component names, authorities, actions"
+    ),
+    offset: int = typer.Option(0, "--offset", help="Pagination offset per component kind"),
+    limit: int | None = typer.Option(None, "--limit", help="Maximum items returned per component kind"),
 ) -> None:
     """Dual-perspective attack surface overview (ADB dumpsys metadata + sandbox visibility diff)."""
     import catdroid.cli.main as _main
@@ -184,8 +200,24 @@ def surface(
     opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
+        extra_kwargs: dict[str, Any] = {}
+        if exported_only is not None:
+            extra_kwargs["exported_only"] = exported_only
+        if unprotected_only:
+            extra_kwargs["unprotected_only"] = True
+        if kind:
+            extra_kwargs["kinds"] = list(kind)
+        if filter_str:
+            extra_kwargs["filter_str"] = filter_str
+        if offset:
+            extra_kwargs["offset"] = offset
+        if limit is not None:
+            extra_kwargs["limit"] = limit
         return _main._session_from(opts).surface(
-            target_pkg, with_agent=not no_agent, with_manifest=not no_manifest
+            target_pkg,
+            with_agent=not no_agent,
+            with_manifest=not no_manifest,
+            **extra_kwargs,
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title=f"Attack Surface: {target_pkg}")

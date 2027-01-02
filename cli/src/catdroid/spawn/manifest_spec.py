@@ -1,9 +1,15 @@
-"""Structured manifest specification and CLI DSL parsers for `catdroid spawn`."""
+"""Structured manifest specification, CLI DSL parsers, and JSON/dict coercers for `catdroid spawn`.
+
+Both the CLI (compact key=value strings) and the Python SDK / MCP server (strings or structured
+dicts) normalize manifest items through this single module so every surface enforces identical
+validation rules.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import re
+from typing import Any, Callable
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -19,6 +25,45 @@ LAUNCH_MODE_CODES: dict[str, int] = {
     "singleTask": 2,
     "singleInstance": 3,
 }
+
+# Canonical snake_case and camelCase data keys accepted by both CLI DSL and structured dicts.
+_FILTER_DATA_KEY_MAP: dict[str, str] = {
+    "scheme": "scheme",
+    "host": "host",
+    "port": "port",
+    "path": "path",
+    "path_prefix": "path_prefix",
+    "pathPrefix": "path_prefix",
+    "path_pattern": "path_pattern",
+    "pathPattern": "path_pattern",
+    "path_suffix": "path_suffix",
+    "pathSuffix": "path_suffix",
+    "path_advanced_pattern": "path_advanced_pattern",
+    "pathAdvancedPattern": "path_advanced_pattern",
+    "ssp": "ssp",
+    "ssp_prefix": "ssp_prefix",
+    "sspPrefix": "ssp_prefix",
+    "ssp_pattern": "ssp_pattern",
+    "sspPattern": "ssp_pattern",
+    "mime_type": "mime_type",
+    "mimeType": "mime_type",
+}
+
+_FILTER_ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "actions",
+        "category",
+        "categories",
+        "data",
+        "priority",
+        "auto_verify",
+        "autoVerify",
+        "no_default",
+        "noDefault",
+        *_FILTER_DATA_KEY_MAP,
+    }
+)
 # Java reserved words (plus contextual keywords) that are illegal as a package segment.
 _JAVA_KEYWORDS: frozenset[str] = frozenset(
     """
@@ -275,30 +320,8 @@ def parse_intent_filter_spec(raw: str, *, default_category: bool = False) -> Int
             priority = int(v)
         elif k == "autoVerify":
             auto_verify = v.lower() in {"1", "true", "yes"}
-        elif k in {
-            "scheme",
-            "host",
-            "port",
-            "path",
-            "mimeType",
-            "pathPrefix",
-            "pathPattern",
-            "pathSuffix",
-            "pathAdvancedPattern",
-            "ssp",
-            "sspPrefix",
-            "sspPattern",
-        }:
-            key_map = {
-                "mimeType": "mime_type",
-                "pathPrefix": "path_prefix",
-                "pathPattern": "path_pattern",
-                "pathSuffix": "path_suffix",
-                "pathAdvancedPattern": "path_advanced_pattern",
-                "sspPrefix": "ssp_prefix",
-                "sspPattern": "ssp_pattern",
-            }
-            data_kwargs[key_map.get(k, k)] = v
+        elif k in _FILTER_DATA_KEY_MAP:
+            data_kwargs[_FILTER_DATA_KEY_MAP[k]] = v
         else:
             raise ValueError(f"Unsupported key {k!r} in intent-filter spec")
 
@@ -329,3 +352,160 @@ def parse_custom_permission_spec(raw: str) -> CustomPermissionSpec:
         name, level = raw.rsplit(":", 1)
         return CustomPermissionSpec(name=name.strip(), protection_level=level.strip())
     return CustomPermissionSpec(name=raw.strip())
+
+
+# ---------------------------------------------------------------------------
+# Structured JSON/dict coercion (shared by SDK, CLI, and MCP)
+# ---------------------------------------------------------------------------
+
+
+def _as_string_list(val: Any, *, field_name: str) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        stripped = val.strip()
+        return [stripped] if stripped else []
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return [x.strip() for x in val if x.strip()]
+    raise ValueError(f"intent-filter {field_name!r} must be a string or list of strings")
+
+
+def coerce_custom_permission_spec(
+    item: str | dict[str, Any] | CustomPermissionSpec,
+    *,
+    parser_fn: Callable[[str], CustomPermissionSpec] = parse_custom_permission_spec,
+) -> CustomPermissionSpec:
+    """Accept a DSL string, JSON object, or :class:`CustomPermissionSpec`."""
+    if isinstance(item, str):
+        return parser_fn(item)
+    if isinstance(item, CustomPermissionSpec):
+        return item
+    if isinstance(item, dict):
+        allowed = {"name", "protection_level", "protectionLevel", "protection"}
+        unknown = set(item) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported keys in custom_permissions object: {sorted(unknown)}")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError("custom_permissions object requires a non-empty 'name'")
+        level = (
+            item.get("protection_level")
+            or item.get("protectionLevel")
+            or item.get("protection")
+            or "normal"
+        )
+        return CustomPermissionSpec(name=name, protection_level=str(level).strip())
+    raise ValueError("custom_permissions items must be DSL strings or JSON objects")
+
+
+def coerce_meta_data_spec(
+    item: str | dict[str, Any] | MetaDataSpec,
+    *,
+    parser_fn: Callable[[str], MetaDataSpec] = parse_meta_data_spec,
+) -> MetaDataSpec:
+    """Accept a ``name=value`` string, JSON object, or :class:`MetaDataSpec`."""
+    if isinstance(item, str):
+        return parser_fn(item)
+    if isinstance(item, MetaDataSpec):
+        return item
+    if isinstance(item, dict):
+        allowed = {"name", "value", "resource"}
+        unknown = set(item) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported keys in meta_data object: {sorted(unknown)}")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError("meta_data object requires a non-empty 'name'")
+        val = item.get("value")
+        res = item.get("resource")
+        if val is None and res is None:
+            raise ValueError("meta_data object requires 'value' or 'resource'")
+        return MetaDataSpec(
+            name=name,
+            value=None if val is None else str(val),
+            resource=None if res is None else int(res),
+        )
+    raise ValueError("meta_data items must be 'name=value' strings or JSON objects")
+
+
+def coerce_data_spec(raw_data: Any) -> DataSpec:
+    """Validate and coerce an intent-filter ``data`` object into :class:`DataSpec`."""
+    if isinstance(raw_data, DataSpec):
+        return raw_data
+    if not isinstance(raw_data, dict):
+        raise ValueError("intent-filter 'data' entries must be JSON objects")
+    unknown = set(raw_data) - set(_FILTER_DATA_KEY_MAP)
+    if unknown:
+        raise ValueError(f"Unsupported keys in intent-filter data object: {sorted(unknown)}")
+    mapped: dict[str, str] = {}
+    for k, v in raw_data.items():
+        if v is not None:
+            mapped[_FILTER_DATA_KEY_MAP[k]] = str(v)
+    return DataSpec(**mapped)
+
+
+def coerce_intent_filter_spec(
+    item: str | dict[str, Any] | IntentFilterSpec,
+    *,
+    default_category: bool = False,
+    parser_fn: Callable[..., IntentFilterSpec] = parse_intent_filter_spec,
+) -> IntentFilterSpec:
+    """Accept a CLI DSL string, structured JSON object, or :class:`IntentFilterSpec`."""
+    if isinstance(item, str):
+        return parser_fn(item, default_category=default_category)
+    if isinstance(item, IntentFilterSpec):
+        return item
+    if not isinstance(item, dict):
+        raise ValueError("intent-filter items must be DSL strings or JSON objects")
+    unknown = set(item) - _FILTER_ALLOWED_TOP_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported keys in intent-filter object: {sorted(unknown)}")
+
+    actions: list[str] = []
+    for tok in [
+        *_as_string_list(item.get("action"), field_name="action"),
+        *_as_string_list(item.get("actions"), field_name="actions"),
+    ]:
+        if tok not in actions:
+            actions.append(tok)
+
+    categories: list[str] = []
+    for tok in [
+        *_as_string_list(item.get("category"), field_name="category"),
+        *_as_string_list(item.get("categories"), field_name="categories"),
+    ]:
+        if tok not in categories:
+            categories.append(tok)
+
+    no_default = bool(item.get("no_default") or item.get("noDefault"))
+    if default_category and not categories and not no_default:
+        categories.append("android.intent.category.DEFAULT")
+
+    data_specs: list[DataSpec] = []
+    inline_data: dict[str, str] = {}
+    for raw_key, snake_key in _FILTER_DATA_KEY_MAP.items():
+        if raw_key in item and item[raw_key] is not None:
+            inline_data[snake_key] = str(item[raw_key])
+    if inline_data:
+        data_specs.append(DataSpec(**inline_data))
+
+    nested_data = item.get("data")
+    if isinstance(nested_data, dict):
+        data_specs.append(coerce_data_spec(nested_data))
+    elif isinstance(nested_data, list):
+        data_specs.extend(coerce_data_spec(entry) for entry in nested_data)
+    elif nested_data is not None:
+        raise ValueError("intent-filter 'data' must be an object or list of objects")
+
+    priority_raw = item.get("priority")
+    priority = None if priority_raw is None else int(priority_raw)
+    auto_verify = bool(
+        item["auto_verify"] if "auto_verify" in item else item.get("autoVerify", False)
+    )
+    return IntentFilterSpec(
+        actions=actions,
+        categories=categories,
+        data=data_specs,
+        priority=priority,
+        auto_verify=auto_verify,
+    )

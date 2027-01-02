@@ -45,8 +45,10 @@ from catdroid.cli.cmd_sink_bait import bait_app, sink_app
 from catdroid.cli.cmd_ui import ui_app
 from catdroid.protocol import format_tool_error
 from catdroid.sdk import CatDroidSession
+from catdroid.sdk import CatDroidSession as _SDKCatDroidSession
 from catdroid.spawn import (
     ManifestSpec,
+    build_probe_apk_file,
     derive_package_for_alias,
     parse_custom_permission_spec,
     parse_intent_filter_spec,
@@ -470,19 +472,28 @@ def spawn(
     resolved_pkg = pkg if pkg else derive_package_for_alias(alias)
 
     def _run() -> dict[str, Any]:
-        session_kwargs: dict[str, Any] = {
-            "serial": opts["serial"], "pkg": resolved_pkg, "timeout_s": opts["timeout"]
-        }
-        if opts.get("user") is not None:
-            session_kwargs["user_id"] = opts["user"]
-        session = CatDroidSession(**session_kwargs)
-        if reconcile_only:
-            return session.reconcile_probes()
         static_presets, dynamic_presets = split_dynamic_presets(perm_preset)
         want_universal = "universal" in dynamic_presets
         want_device_normal = bool(
             device_normal_perms or "normal-all" in dynamic_presets or want_universal
         )
+        can_build_offline = (
+            build_only
+            and not reconcile_only
+            and not want_device_normal
+            and not want_universal
+            and CatDroidSession is _SDKCatDroidSession
+        )
+        session: Any = None
+        if not can_build_offline:
+            session_kwargs: dict[str, Any] = {
+                "serial": opts["serial"], "pkg": resolved_pkg, "timeout_s": opts["timeout"]
+            }
+            if opts.get("user") is not None:
+                session_kwargs["user_id"] = opts["user"]
+            session = CatDroidSession(**session_kwargs)
+        if reconcile_only:
+            return session.reconcile_probes()
         extra_perms = list(perm)
         if want_device_normal:
             extra_perms = [
@@ -521,6 +532,14 @@ def spawn(
             sink_read_permission=sink_read_perm,
             sink_write_permission=sink_write_perm,
         )
+        if can_build_offline:
+            return build_probe_apk_file(
+                spec,
+                alias=alias,
+                serial=opts["serial"],
+                fresh_key=fresh_key,
+                output_path=out,
+            )
         spawn_kwargs: dict[str, Any] = {
             "alias": alias,
             "fresh_key": fresh_key,

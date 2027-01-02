@@ -101,6 +101,7 @@ catdroid vis package --alias hunt1 com.target.app --json
 catdroid vis resolve --alias hunt1 --action android.intent.action.VIEW --data-uri myapp://home --json
 catdroid vis deeplinks --alias hunt1 com.target.app --limit 25 --json
 catdroid surface --alias hunt1 com.target.app --json        # merges dumpsys + AXML manifest + sandbox visibility diff
+catdroid surface --alias hunt1 com.target.app --exported-only --unprotected-only --kind providers --limit 20 --json
 ```
 
 Use `--observe`, `--observe-pkg <pkg>`, `--observe-delay-ms <ms>`, and `--observe-filter <substr>` on any probe command to capture a bounded host-side `logcat` / `avc: denied` / top-Activity / crash window alongside the sandbox result.

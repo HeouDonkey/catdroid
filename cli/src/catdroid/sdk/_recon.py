@@ -339,8 +339,27 @@ class _ReconMixin:
     ) -> dict[str, Any]:
         return self._call("spike.hidden_api", {}, observe=observe, observe_pkg=observe_pkg)
 
-    def surface(self, target_pkg: str, *, with_agent: bool = True, with_manifest: bool = True) -> dict[str, Any]:
+    def surface(
+        self,
+        target_pkg: str,
+        *,
+        with_agent: bool = True,
+        with_manifest: bool = True,
+        exported_only: bool | None = None,
+        unprotected_only: bool = False,
+        kinds: list[str] | None = None,
+        filter_str: str = "",
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
         import catdroid.sdk.session as _session_mod
+        from catdroid.adb.surface_filter import filter_and_compact_surface, normalize_kinds
+
+        if offset < 0:
+            raise ValueError("surface offset must be >= 0")
+        if limit is not None and limit < 1:
+            raise ValueError("surface limit must be >= 1")
+        selected_kinds = normalize_kinds(kinds) if kinds is not None else None
 
         t0 = time.monotonic()
         raw_dump = self.adb.dumpsys_package(target_pkg)
@@ -357,7 +376,7 @@ class _ReconMixin:
             manifest_data = pull_manifest(target_pkg) if callable(pull_manifest) else None
             parsed = _session_mod.merge_manifest_surface(parsed, manifest_data)
 
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "outcome": "allowed" if parsed.get("exists_on_device") else "not_found",
             "serial": self.serial,
@@ -366,6 +385,28 @@ class _ReconMixin:
             "data": parsed,
             "error": None,
         }
+        has_filter_query = (
+            exported_only is not None
+            or unprotected_only
+            or selected_kinds is not None
+            or bool(filter_str.strip())
+            or offset > 0
+            or limit is not None
+        )
+        if not has_filter_query:
+            return result
+        return filter_and_compact_surface(
+            result,
+            mode_kind="surface",
+            exported_only=exported_only,
+            unprotected_only=unprotected_only,
+            selected_kinds=selected_kinds,
+            filter_str=filter_str,
+            offset=offset,
+            limit=limit if limit is not None else 10_000,
+            include_permissions=True,
+            default_limit_used=False,
+        )
 
     def deeplink_probe(
         self,

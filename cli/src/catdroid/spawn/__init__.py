@@ -1,13 +1,17 @@
 """Pure-Python probe APK morphing, binary AXML compilation, and APK Sig v2 signing."""
 
 from catdroid.spawn.axml_parser import ParsedElement, parse_axml, parse_file_provider_paths_axml, parse_manifest_axml
-from catdroid.spawn.builder import build_probe_apk
+from catdroid.spawn.builder import build_probe_apk, build_probe_apk_file
 from catdroid.spawn.manifest_spec import (
     CustomPermissionSpec,
     DataSpec,
     IntentFilterSpec,
     ManifestSpec,
     MetaDataSpec,
+    coerce_custom_permission_spec,
+    coerce_data_spec,
+    coerce_intent_filter_spec,
+    coerce_meta_data_spec,
     derive_package_for_alias,
     parse_custom_permission_spec,
     parse_intent_filter_spec,
@@ -52,6 +56,11 @@ __all__ = [
     "SPECIAL_PERMISSION_APPOPS",
     "appop_for_permission",
     "build_probe_apk",
+    "build_probe_apk_file",
+    "coerce_custom_permission_spec",
+    "coerce_data_spec",
+    "coerce_intent_filter_spec",
+    "coerce_meta_data_spec",
     "derive_package_for_alias",
     "evaluate_probe_reuse",
     "filter_scanned_dangerous_permissions",

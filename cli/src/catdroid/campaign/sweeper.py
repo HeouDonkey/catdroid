@@ -13,25 +13,13 @@ import time
 from typing import Any
 
 from catdroid.adb import AdbError
+from catdroid.adb.surface_filter import KINDS, normalize_kinds, requires_protected_permission
 from catdroid.protocol import ProtocolError
-
-KINDS: tuple[str, ...] = ("activities", "services", "receivers", "providers")
 
 # When sweeping multiple component kinds under a finite --limit budget, schedule round-robin
 # in higher-risk-first order so large apps with 100+ exported Activities do not starve Providers
 # and Services out of the probe budget.
 _SWEEP_PRIORITY: tuple[str, ...] = ("providers", "services", "receivers", "activities")
-
-_KIND_ALIASES = {
-    "activity": "activities",
-    "activities": "activities",
-    "service": "services",
-    "services": "services",
-    "receiver": "receivers",
-    "receivers": "receivers",
-    "provider": "providers",
-    "providers": "providers",
-}
 
 _ACCESSIBLE = "allowed"
 _DENIED = "denied"
@@ -41,28 +29,9 @@ _SUMMARY_KEYS = ("accessible", "denied", "exceptions", "not_found", "errors")
 
 
 # ---------------------------------------------------------------------------
-# Kind / component normalization
+# Component helpers (KINDS / normalize_kinds / requires_protected_permission
+# are defined in catdroid.adb.surface_filter and re-exported here)
 # ---------------------------------------------------------------------------
-
-
-def normalize_kinds(kinds: list[str] | tuple[str, ...] | None = None) -> list[str]:
-    """Normalize singular/plural/comma-separated kind tokens to canonical plural names."""
-    if not kinds:
-        return list(KINDS)
-    out: list[str] = []
-    for raw in kinds:
-        for token in str(raw).split(","):
-            key = token.strip().lower()
-            if not key:
-                continue
-            canonical = _KIND_ALIASES.get(key)
-            if canonical is None:
-                raise ValueError(
-                    f"Unknown component kind {token.strip()!r}; expected one of {', '.join(KINDS)}"
-                )
-            if canonical not in out:
-                out.append(canonical)
-    return out or list(KINDS)
 
 
 def flatten_component(target_pkg: str, name: str | None) -> str:
@@ -84,13 +53,6 @@ def _string(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def requires_protected_permission(entry: dict[str, Any]) -> bool:
-    """True when the component clearly demands a permission the sandbox does not hold."""
-    if _string(entry.get("permission")):
-        return True
-    return bool(_string(entry.get("read_permission")) and _string(entry.get("write_permission")))
 
 
 def _is_exported(row: dict[str, Any]) -> bool:
