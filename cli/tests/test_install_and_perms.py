@@ -20,6 +20,7 @@ from catdroid.adb import (
     try_auto_confirm_once,
 )
 from catdroid.cli import main as cli_main
+from catdroid.demo import DemoRunner
 from catdroid.protocol import ProtocolError
 from catdroid.sdk import CatDroidSession
 from catdroid.spawn import (
@@ -199,6 +200,121 @@ def test_try_auto_confirm_once_respects_cooldown_and_auth() -> None:
     )
     res_auth = try_auto_confirm_once(auth_adb, kind="install")
     assert res_auth["status"] == "auth_required"
+
+
+def test_coloros_install_guide_targets_inline_continue_and_ignores_ad_card() -> None:
+    install_guide_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.widget.FrameLayout" bounds="[0,0][1272,2800]">'
+        '<node resource-id="com.oplus.appdetail:id/content_layout" class="android.view.ViewGroup" bounds="[0,0][1272,2744]">'
+        '<node resource-id="com.oplus.appdetail:id/nsv_content" class="android.widget.ScrollView" bounds="[0,0][1272,1551]">'
+        '<node class="android.widget.LinearLayout" bounds="[0,323][1272,1551]">'
+        '<node class="android.view.ViewGroup" bounds="[56,659][1216,963]">'
+        '<node resource-id="com.oplus.appdetail:id/tv_card_title" class="android.widget.TextView" text="开发者身份未验证" clickable="false" bounds="[112,715][1160,781]" />'
+        '<node resource-id="com.oplus.appdetail:id/tv_adv_desc" class="android.widget.TextView" '
+        'text="此应用开发者未通过身份验证，出现问题时可能无法追溯责任方，请谨慎安装使用。继续安装" '
+        'clickable="false" enabled="true" bounds="[112,792][1160,907]" />'
+        "</node>"
+        '<node resource-id="com.oplus.appdetail:id/suggest_A_scroll_layout" class="android.widget.LinearLayout" bounds="[56,1019][1216,1495]">'
+        '<node resource-id="com.oplus.appdetail:id/recommend_card_title_layout" class="android.widget.LinearLayout" bounds="[56,1019][1216,1439]">'
+        '<node resource-id="com.oplus.appdetail:id/install_done_suggest_A_title" class="android.widget.LinearLayout" bounds="[112,1068][1160,1152]">'
+        '<node resource-id="com.oplus.appdetail:id/tv_card_title" class="android.widget.TextView" text="大家还喜欢" clickable="false" bounds="[112,1075][971,1145]" />'
+        '<node resource-id="com.oplus.appdetail:id/tv_recommend" class="android.widget.TextView" text="更多" clickable="true" bounds="[1027,1075][1111,1145]" />'
+        "</node>"
+        '<node resource-id="com.oplus.appdetail:id/install_done_suggest_A" class="android.widget.FrameLayout" bounds="[56,1152][1216,1439]">'
+        '<node class="android.view.ViewGroup" clickable="true" bounds="[56,1152][1216,1439]">'
+        '<node resource-id="com.oplus.appdetail:id/tv_name" class="android.widget.TextView" text="推荐应用" clickable="false" bounds="[350,1184][759,1254]" />'
+        '<node resource-id="com.oplus.appdetail:id/btn_install" class="android.widget.Button" text="安装" clickable="true" enabled="true" bounds="[978,1236][1160,1334]" />'
+        "</node>"
+        "</node>"
+        "</node>"
+        "</node>"
+        "</node>"
+        "</node>"
+        '<node resource-id="com.oplus.appdetail:id/bottom_view" class="android.view.ViewGroup" bounds="[0,2478][1272,2744]">'
+        '<node resource-id="com.oplus.appdetail:id/btn_left" class="android.widget.Button" text="取消安装" clickable="true" enabled="true" bounds="[84,2506][622,2660]" />'
+        '<node resource-id="com.oplus.appdetail:id/btn_right" class="android.widget.Button" text="搜索相关应用" clickable="true" enabled="true" bounds="[650,2506][1188,2660]" />'
+        "</node>"
+        "</node>"
+        "</node>"
+        "</hierarchy>"
+    )
+
+    target = find_confirm_target(install_guide_xml, kind="install")
+    assert target is not None
+    assert target["label"] == "继续安装"
+    assert target["step_kind"] == "confirm"
+    assert target["resource_id"] == "com.oplus.appdetail:id/tv_adv_desc"
+    assert (target["x"], target["y"]) != (1069, 1285)
+    # Coordinates must land on the inline "继续安装" span on line 2 ([660, 861][823, 899]).
+    assert 660 <= target["x"] <= 823
+    assert 861 <= target["y"] <= 899
+
+    # Ad-only dialog without "继续安装" must NEVER click recommendation "安装" / btn_install.
+    ad_only_xml = (
+        '<hierarchy rotation="0">'
+        '<node class="android.view.ViewGroup" bounds="[0,0][1272,2744]">'
+        '<node class="android.widget.ScrollView" bounds="[0,0][1272,1551]">'
+        '<node class="android.widget.LinearLayout" bounds="[56,1019][1216,1495]">'
+        '<node class="android.widget.TextView" text="大家还喜欢" clickable="false" bounds="[112,1075][971,1145]" />'
+        '<node resource-id="com.oplus.appdetail:id/btn_install" class="android.widget.Button" text="安装" clickable="true" enabled="true" bounds="[978,1236][1160,1334]" />'
+        "</node>"
+        '<node class="android.widget.LinearLayout" bounds="[56,1520][1216,1800]">'
+        '<node class="android.widget.TextView" text="猜你喜欢" clickable="false" bounds="[112,1540][971,1600]" />'
+        '<node class="android.widget.Button" text="安装" clickable="true" enabled="true" bounds="[978,1620][1160,1720]" />'
+        "</node>"
+        "</node>"
+        '<node class="android.widget.Button" text="取消安装" clickable="true" enabled="true" bounds="[84,2506][622,2660]" />'
+        "</node>"
+        "</hierarchy>"
+    )
+    assert find_confirm_target(ad_only_xml, kind="install") is None
+
+    # Auth prompt alongside "继续安装" still blocks cleanly (and PIN regex works with `import re`).
+    taps: list[tuple[int, int]] = []
+
+    class _FakeAuthAdb:
+        def top_activity(self) -> str:
+            return "com.oplus.appdetail/.model.guide.ui.InstallGuideActivity"
+
+        def dump_ui_hierarchy(self) -> str:
+            return (
+                '<hierarchy rotation="0">'
+                '<node text="Enter PIN to install" clickable="false" bounds="[100,400][900,500]" />'
+                '<node resource-id="com.oplus.appdetail:id/tv_adv_desc" '
+                'text="此应用开发者未通过身份验证，请谨慎安装使用。继续安装" bounds="[112,792][1160,907]" />'
+                "</hierarchy>"
+            )
+
+        def tap(self, x: int, y: int) -> None:
+            taps.append((x, y))
+
+    auth_res = try_auto_confirm_once(_FakeAuthAdb(), kind="install")
+    assert auth_res["status"] == "auth_required"
+    assert taps == []
+
+    # Second ColorOS prompt: risk-aware checkbox must be checked BEFORE tapping "仍然安装".
+    risk_dialog_template = (
+        '<hierarchy rotation="0">'
+        '<node resource-id="com.oplus.appdetail:id/alertTitle" text="未验证应用提醒" bounds="[140,1513][1132,1598]" />'
+        '<node resource-id="com.oplus.appdetail:id/checkbox_risk_aware" class="android.widget.CompoundButton" '
+        'text="已知悉应用风险" clickable="true" enabled="true" checkable="true" checked="{checked}" '
+        'bounds="[140,2352][546,2436]" />'
+        '<node resource-id="android:id/button2" text="暂不安装" clickable="true" enabled="true" bounds="[112,2478][622,2632]" />'
+        '<node resource-id="android:id/button1" text="仍然安装" clickable="true" enabled="true" bounds="[650,2478][1160,2632]" />'
+        "</hierarchy>"
+    )
+    step_check = find_confirm_target(risk_dialog_template.format(checked="false"), kind="install")
+    assert step_check is not None
+    assert step_check["label"] == "已知悉应用风险"
+    assert step_check["step_kind"] == "check"
+    assert (step_check["x"], step_check["y"]) == (343, 2394)
+
+    step_confirm = find_confirm_target(risk_dialog_template.format(checked="true"), kind="install")
+    assert step_confirm is not None
+    assert step_confirm["label"] == "仍然安装"
+    assert step_confirm["step_kind"] == "confirm"
+    assert (step_confirm["x"], step_confirm["y"]) == (905, 2555)
 
 
 # ---------------------------------------------------------------------------
@@ -696,3 +812,128 @@ def test_session_oem_shell_denied_ui_fallback_and_clean_reinstall(
     assert box["uninstalled"] == ["dev.catdroid.permtest"]
     assert s_zero["data"]["declared"] == []
     assert s_zero["data"]["granted"] == []
+
+
+def test_resolve_unlock_pin_file_precedence_and_wireless_ro_serialno(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from catdroid.adb import LockscreenController
+
+    pin_dir = tmp_path / "pins"
+    pin_dir.mkdir(parents=True)
+    explicit_pin = tmp_path / "explicit.pin"
+    explicit_pin.write_text("112233\n", encoding="utf-8")
+    env_pin = tmp_path / "env.pin"
+    env_pin.write_text("112233\n", encoding="utf-8")
+    usb_pin = pin_dir / "usb_dev_1.pin"
+    usb_pin.write_text("112233\n", encoding="utf-8")
+    hw_pin = pin_dir / "8dc3679c.pin"
+    hw_pin.write_text("112233\n", encoding="utf-8")
+
+    monkeypatch.setenv("CATDROID_PIN_DIR", str(pin_dir))
+
+    wireless_client = AdbClient(serial="192.168.7.206:35047", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(
+        wireless_client.transport,
+        "shell",
+        lambda cmd, timeout=5.0: subprocess.CompletedProcess(
+            ["shell", cmd], 0, "8dc3679c\n", ""
+        ),
+    )
+
+    # 1) Explicit arg wins over env var and pin_dir
+    monkeypatch.setenv("CATDROID_UNLOCK_PIN_FILE", str(env_pin))
+    assert wireless_client.resolve_unlock_pin_file(explicit_pin) == explicit_pin
+
+    # 2) Env var wins over pin_dir
+    assert wireless_client.resolve_unlock_pin_file() == env_pin
+
+    # 3) Wireless ip:port falls back safely via ro.serialno -> <pin_dir>/8dc3679c.pin
+    monkeypatch.delenv("CATDROID_UNLOCK_PIN_FILE", raising=False)
+    assert wireless_client.resolve_unlock_pin_file() == hw_pin
+
+    # 4) Direct serial <pin_dir>/<serial>.pin wins without querying ro.serialno
+    usb_client = AdbClient(serial="usb_dev_1", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(
+        usb_client.transport,
+        "shell",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected shell call")),
+    )
+    assert usb_client.resolve_unlock_pin_file() == usb_pin
+
+
+def test_install_apk_auto_resolves_pin_file_from_ro_serialno_when_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pin_dir = tmp_path / "pins"
+    pin_dir.mkdir(parents=True)
+    hw_pin = pin_dir / "8dc3679c.pin"
+    hw_pin.write_text("112233\n", encoding="utf-8")
+    monkeypatch.setenv("CATDROID_PIN_DIR", str(pin_dir))
+
+    client = AdbClient(serial="192.168.7.206:35047", adb_path="/usr/bin/adb")
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 37)
+    monkeypatch.setattr(
+        client.transport,
+        "shell",
+        lambda cmd, timeout=5.0: subprocess.CompletedProcess(
+            ["shell", cmd], 0, "8dc3679c\n" if "ro.serialno" in cmd else "", ""
+        ),
+    )
+    monkeypatch.setattr(client.lockscreen, "is_screen_locked", lambda: True)
+    unlock_calls: list[Any] = []
+    monkeypatch.setattr(
+        client.lockscreen,
+        "unlock_device",
+        lambda p: (
+            unlock_calls.append(p)
+            or {"attempted": True, "unlocked": True, "still_locked": False}
+        ),
+    )
+
+    monkeypatch.setattr(
+        client.transport,
+        "run",
+        lambda args, timeout=20.0: subprocess.CompletedProcess(args, 0, "Success\n", ""),
+    )
+
+    res = client.install_apk(b"fake-apk", auto_confirm=False)
+    assert res["installed"] is True
+    assert res["unlock"]["unlocked"] is True
+    assert unlock_calls == [hw_pin]
+
+
+def test_demo_runner_auto_resolves_pin_file_when_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_transport: Any
+) -> None:
+    from catdroid.adb import LockscreenController
+
+    pin_dir = tmp_path / "pins"
+    pin_dir.mkdir(parents=True)
+    serial_pin = pin_dir / "FAKE_SERIAL.pin"
+    serial_pin.write_text("112233\n", encoding="utf-8")
+    monkeypatch.setenv("CATDROID_PIN_DIR", str(pin_dir))
+
+    fake_transport.locked = True
+    lock = LockscreenController(fake_transport)
+    seen_pins: list[Any] = []
+
+    def _fake_unlock(pin_file: str | Path) -> dict[str, Any]:
+        seen_pins.append(pin_file)
+        fake_transport.locked = False
+        return {"attempted": True, "unlocked": True, "still_locked": False}
+
+    fake_transport.resolve_unlock_pin_file = lock.resolve_unlock_pin_file
+    fake_transport.unlock_device = _fake_unlock
+
+    out_dir = tmp_path / "demo-out"
+    out_dir.mkdir()
+    runner = DemoRunner(
+        fake_transport,
+        {"steps": [{"op": "sleep", "seconds": 0}]},
+        out_dir,
+        no_record=True,
+    )
+    trace = runner.run()
+    assert trace["passed"] is True
+    assert seen_pins == [serial_pin]

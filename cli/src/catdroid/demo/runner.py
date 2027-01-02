@@ -392,9 +392,15 @@ class DemoRunner:
         unlocked = False
         unlock_res: dict[str, Any] | None = None
         unlock_err: str | None = None
-        if self.unlock_pin_file and hasattr(self.adb, "unlock_device"):
+        pin_file = self.unlock_pin_file
+        if not pin_file and hasattr(self.adb, "resolve_unlock_pin_file"):
             try:
-                raw_unlock = self.adb.unlock_device(self.unlock_pin_file)
+                pin_file = self.adb.resolve_unlock_pin_file()
+            except Exception:
+                pin_file = None
+        if pin_file and hasattr(self.adb, "unlock_device"):
+            try:
+                raw_unlock = self.adb.unlock_device(pin_file)
                 if isinstance(raw_unlock, dict):
                     unlock_res = raw_unlock
                 unlocked = (

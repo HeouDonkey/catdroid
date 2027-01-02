@@ -1102,3 +1102,67 @@ def test_inspect_installed_probe_ignores_implicit_ungranted_post_notifications_o
     assert client.inspect_installed_probe("dev.catdroid.agent.pn35")["permissions"] == [
         "android.permission.POST_NOTIFICATIONS"
     ]
+
+
+def test_install_conflict_refuses_to_uninstall_real_non_catdroid_app(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """P0 safety boundary: reinstall_on_conflict=True must NEVER uninstall a real user app."""
+    client = AdbClient(serial="SER_REAL_APP_GUARD")
+    monkeypatch.setattr(client.inventory, "sdk_int", lambda: 37)
+    monkeypatch.setattr(client.lockscreen, "resolve_unlock_pin_file", lambda: None)
+
+    uninstall_calls: list[str] = []
+    monkeypatch.setattr(
+        client.installer,
+        "uninstall",
+        lambda pkg: (uninstall_calls.append(pkg), {"uninstalled": True})[1],
+    )
+    monkeypatch.setattr(
+        client.installer,
+        "_run_install_command",
+        lambda *a, **k: (1, "", "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]", []),
+    )
+    # Real app (no BootstrapProvider)
+    monkeypatch.setattr(
+        client.inventory,
+        "inspect_installed_probe",
+        lambda pkg: {"package_name": pkg, "exists_on_device": True, "is_catdroid_probe": False},
+    )
+
+    dummy_apk = tmp_path / "spoof.apk"
+    dummy_apk.write_bytes(b"PK\x03\x04")
+
+    with pytest.raises(AdbError) as exc_info:
+        client.install_apk(
+            dummy_apk,
+            package_name="com.tencent.mm",
+            reinstall_on_conflict=True,
+            probe_only_conflict_uninstall=True,
+        )
+    assert exc_info.value.code == "ERR_INSTALL_CONFLICT_REAL_APP"
+    assert uninstall_calls == []
+
+    # Already-installed CatDroid probe under a custom pkg IS still safe to replace on conflict
+    monkeypatch.setattr(
+        client.inventory,
+        "inspect_installed_probe",
+        lambda pkg: {"package_name": pkg, "exists_on_device": True, "is_catdroid_probe": True},
+    )
+    seq = iter(
+        [
+            (1, "", "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]", []),
+            (0, "Success", "", []),
+        ]
+    )
+    monkeypatch.setattr(client.installer, "_run_install_command", lambda *a, **k: next(seq))
+    res = client.install_apk(
+        dummy_apk,
+        package_name="com.example.empty_slot",
+        reinstall_on_conflict=True,
+        probe_only_conflict_uninstall=True,
+    )
+    assert res["installed"] is True
+    assert res["reinstalled_after_conflict"] is True
+    assert uninstall_calls == ["com.example.empty_slot"]

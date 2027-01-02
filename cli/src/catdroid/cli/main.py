@@ -660,9 +660,12 @@ def unlock_cmd(
         session = CatDroidSession(**session_kwargs)
         if state_only:
             return session.lock_state()
-        if not unlock_pin_file:
+        pin_file = unlock_pin_file
+        if not pin_file and hasattr(getattr(session, "adb", None), "resolve_unlock_pin_file"):
+            pin_file = session.adb.resolve_unlock_pin_file()
+        if not pin_file:
             raise ValueError("Pass --unlock-pin-file <path> (or '-') or --state-only")
-        return session.unlock_device(pin_file=unlock_pin_file)
+        return session.unlock_device(pin_file=pin_file)
 
     _run_with_errors(_run, as_json=opts["json"], title="Device Unlock")
 

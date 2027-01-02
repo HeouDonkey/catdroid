@@ -275,6 +275,9 @@ class AdbClient:
     def _raise_unlock_failed(self, unlock_res: dict[str, Any], *, stage: str) -> None:
         self.lockscreen._raise_unlock_failed(unlock_res, stage=stage)
 
+    def resolve_unlock_pin_file(self, explicit: str | Path | None = None) -> str | Path | None:
+        return self.lockscreen.resolve_unlock_pin_file(explicit)
+
     def unlock_device(self, pin_file: str | Path) -> dict[str, Any]:
         return self.lockscreen.unlock_device(pin_file)
 
@@ -316,6 +319,7 @@ class AdbClient:
         bypass_low_target_sdk: bool | None = None,
         grant_permissions: bool = False,
         reinstall_on_conflict: bool = False,
+        probe_only_conflict_uninstall: bool = False,
         auto_confirm: bool = True,
         install_timeout: float = 35.0,
         unlock_pin_file: str | Path | None = None,
@@ -327,6 +331,7 @@ class AdbClient:
             bypass_low_target_sdk=bypass_low_target_sdk,
             grant_permissions=grant_permissions,
             reinstall_on_conflict=reinstall_on_conflict,
+            probe_only_conflict_uninstall=probe_only_conflict_uninstall,
             auto_confirm=auto_confirm,
             install_timeout=install_timeout,
             unlock_pin_file=unlock_pin_file,

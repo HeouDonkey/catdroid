@@ -166,7 +166,7 @@ class _LifecycleMixin:
                     alias,
                     cand_meta,
                     user_id=user_id,
-                    preserve_existing_aliases=is_shared_alias,
+                    preserve_existing_aliases=True,
                 )
                 self.alias = alias
                 self.pkg = cand_pkg
@@ -310,6 +310,7 @@ class _LifecycleMixin:
             "grant_permissions": grant_permissions,
             # Never auto-uninstall an existing mutable slot on conflict; preserve the installed slot.
             "reinstall_on_conflict": False if replaced_slot else reinstall_on_conflict,
+            "probe_only_conflict_uninstall": True,
             "auto_confirm": auto_confirm,
             "install_timeout": install_timeout,
         }
@@ -444,6 +445,7 @@ class _LifecycleMixin:
             "bypass_low_target_sdk": bypass_low_target_sdk,
             "grant_permissions": grant_permissions,
             "reinstall_on_conflict": reinstall_on_conflict,
+            "probe_only_conflict_uninstall": True,
             "auto_confirm": auto_confirm,
             "install_timeout": install_timeout,
         }

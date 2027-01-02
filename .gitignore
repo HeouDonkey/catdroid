@@ -19,6 +19,7 @@ build/
 
 # Runtime / Local state
 .catdroid/
+inbox/
 .DS_Store
 *.swp
 *.swo

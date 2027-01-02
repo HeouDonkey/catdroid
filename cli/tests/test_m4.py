@@ -20,6 +20,7 @@ from catdroid.dex import DexCompileError, DexResult
 from catdroid.mcp import server as mcp_server_module
 from catdroid.mcp.budget import truncate_for_llm
 from catdroid.mcp.server import mcp_server
+from catdroid.mcp.tools_core import _compact_spawn_response
 from catdroid.protocol import ProtocolError
 from catdroid.protocol.client import format_tool_error
 
@@ -582,6 +583,7 @@ def test_stdio_server_round_trip() -> None:
 
     call = responses[2]["result"]
     assert call.get("isError") is not True
+    assert "structuredContent" not in call
     text = call["content"][0]["text"]
     payload = json.loads(text)
     assert payload["ok"] is True
@@ -818,3 +820,75 @@ def test_sdk_dex_run_java_rejects_ambiguous_inputs() -> None:
         session.dex_run_java(code="class X {}", file="X.java")
     with pytest.raises(ValueError):
         session.dex_run_java(dex_file="/tmp/classes.dex")
+
+
+def test_mcp_omits_duplicate_structured_content_and_compacts_spawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Dev:
+        serial = "DEV1"
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"serial": "DEV1", "state": "device"}
+
+    monkeypatch.setattr(mcp_server_module, "list_devices", lambda: [_Dev()])
+    result = asyncio.run(mcp_server.call_tool("catdroid_devices", {}))
+    if isinstance(result, list):
+        content = result
+    else:
+        assert getattr(result, "structured_content", None) is None
+        assert getattr(result, "structuredContent", None) is None
+        content = result.content
+    assert len(content) == 1
+    assert json.loads(content[0].text)["devices"][0]["serial"] == "DEV1"
+
+    class _FakeVerboseSpawnSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def spawn(self, spec: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "outcome": "allowed",
+                "alias": "atk",
+                "apk": {
+                    "package_name": spec.package_name,
+                    "manifest_spec": {
+                        "package_name": spec.package_name,
+                        "target_sdk": spec.target_sdk,
+                        "permissions": list(spec.permissions),
+                        "queries_packages": list(spec.queries_packages),
+                        "queries_actions": [],
+                        "sink_authority": None,
+                        "probe_activity_task_affinity": spec.probe_activity_task_affinity,
+                        "extra_empty": {},
+                        "empty_str": "",
+                    },
+                },
+            }
+
+    monkeypatch.setattr(mcp_server_module, "CatDroidSession", _FakeVerboseSpawnSession)
+    payload = mcp_server_module.catdroid_spawn(
+        "spawn",
+        alias="atk",
+        target_sdk=35,
+        permissions=["INTERNET"],
+        queries_packages=["com.target"],
+        probe_task_affinity="",
+    )
+    compact_spec = payload["apk"]["manifest_spec"]
+    assert compact_spec["package_name"] == "dev.catdroid.agent.atk"
+    assert compact_spec["queries_packages"] == ["com.target"]
+    assert compact_spec["permissions"] == ["android.permission.INTERNET"]
+    assert compact_spec["probe_activity_task_affinity"] == ""
+    assert "queries_actions" not in compact_spec
+    assert "sink_authority" not in compact_spec
+    assert "extra_empty" not in compact_spec
+    assert "empty_str" not in compact_spec
+
+
+@pytest.mark.parametrize("key", ["task_affinity", "probe_activity_task_affinity", "label", "version_name"])
+def test_compact_spawn_response_preserves_manifest_empty_strings(key: str) -> None:
+    for value, expected in [("", {key: ""}), (None, {})]:
+        payload = {"apk": {"manifest_spec": {key: value, "empty_str": ""}}}
+        assert _compact_spawn_response(payload)["apk"]["manifest_spec"] == expected

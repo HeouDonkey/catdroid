@@ -8,6 +8,7 @@ Every tool module resolves the SDK-facing names (``_session``, ``CatDroidSession
 from __future__ import annotations
 
 import functools
+import inspect
 import threading
 from typing import Any, Callable
 
@@ -22,7 +23,21 @@ from catdroid.mcp.budget import truncate_for_llm
 from catdroid.protocol import ProtocolError, format_tool_error, parse_parcel_arg
 from catdroid.sdk import CatDroidSession
 
-mcp_server = _MCPServer(
+_TOOL_SUPPORTS_STRUCTURED_OUTPUT = (
+    "structured_output" in inspect.signature(_MCPServer.tool).parameters
+)
+
+
+class _CompactMCPServer(_MCPServer):
+    """Default structured_output=False to avoid emitting duplicate JSON in both text and structuredContent."""
+
+    def tool(self, *args: Any, **kwargs: Any) -> Any:
+        if _TOOL_SUPPORTS_STRUCTURED_OUTPUT:
+            kwargs.setdefault("structured_output", False)
+        return super().tool(*args, **kwargs)
+
+
+mcp_server = _CompactMCPServer(
     "catdroid",
     instructions=(
         "CatDroid probes Android IPC/Binder/sockets/DEX from a real third-party app sandbox "

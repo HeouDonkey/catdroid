@@ -178,9 +178,14 @@ class ApkInstaller:
                         if res.get("status") == "auth_required":
                             locked = self.lockscreen.is_screen_locked()
                             lockscreen = locked or is_lockscreen_auth_reason(res.get("reason"))
-                            if lockscreen and unlock_pin_file is not None and not unlock_attempted:
+                            active_pin_file = (
+                                unlock_pin_file
+                                if unlock_pin_file is not None
+                                else (self.lockscreen.resolve_unlock_pin_file() if lockscreen else None)
+                            )
+                            if lockscreen and active_pin_file is not None and not unlock_attempted:
                                 unlock_attempted = True
-                                in_flight_unlock = self.lockscreen.unlock_device(unlock_pin_file)
+                                in_flight_unlock = self.lockscreen.unlock_device(active_pin_file)
                                 if not in_flight_unlock.get("unlocked") or in_flight_unlock.get("still_locked"):
                                     proc.kill()
                                     try:
@@ -293,6 +298,7 @@ class ApkInstaller:
         bypass_low_target_sdk: bool | None = None,
         grant_permissions: bool = False,
         reinstall_on_conflict: bool = False,
+        probe_only_conflict_uninstall: bool = False,
         auto_confirm: bool = True,
         install_timeout: float = 35.0,
         unlock_pin_file: str | Path | None = None,
@@ -369,9 +375,16 @@ class ApkInstaller:
             args.append(str(apk_path))
             return args
 
+        effective_pin_file = (
+            unlock_pin_file
+            if unlock_pin_file is not None
+            else self.lockscreen.resolve_unlock_pin_file()
+        )
         unlock_res: dict[str, Any] | None = None
-        if unlock_pin_file is not None:
-            unlock_res = self.lockscreen.unlock_device(unlock_pin_file)
+        if effective_pin_file is not None and (
+            unlock_pin_file is not None or self.lockscreen.is_screen_locked()
+        ):
+            unlock_res = self.lockscreen.unlock_device(effective_pin_file)
             if not unlock_res.get("unlocked") or unlock_res.get("still_locked"):
                 self.lockscreen._raise_unlock_failed(unlock_res, stage="pre_install")
             install_guard.clear_cooldown(self.transport.serial, only_if_lockscreen=True)
@@ -386,7 +399,7 @@ class ApkInstaller:
                 use_bypass=use_bypass,
                 install_timeout=install_timeout,
                 auto_confirm=auto_confirm,
-                unlock_pin_file=unlock_pin_file,
+                unlock_pin_file=effective_pin_file,
             )
             all_steps.extend(steps)
             combined = f"{out}\n{err}".strip()
@@ -399,7 +412,7 @@ class ApkInstaller:
                     use_bypass=True,
                     install_timeout=install_timeout,
                     auto_confirm=auto_confirm,
-                    unlock_pin_file=unlock_pin_file,
+                    unlock_pin_file=effective_pin_file,
                 )
                 all_steps.extend(steps)
                 combined = f"{out}\n{err}".strip()
@@ -413,6 +426,38 @@ class ApkInstaller:
                     self._infer_apk_package_name(apk_path) if temp_apk is None else None
                 )
                 if conflict_pkg:
+                    if probe_only_conflict_uninstall:
+                        # Safety boundary: NEVER auto-uninstall an existing real user/system app on
+                        # signature/downgrade conflict! Only allow auto-uninstall if the package is
+                        # inside dev.catdroid.agent* or the currently installed package is already a
+                        # CatDroid probe (BootstrapProvider).
+                        is_safe_probe_pkg = (
+                            conflict_pkg == "dev.catdroid.agent"
+                            or conflict_pkg.startswith("dev.catdroid.agent.")
+                        )
+                        if not is_safe_probe_pkg:
+                            try:
+                                live_existing = self.inventory.inspect_installed_probe(conflict_pkg)
+                                is_safe_probe_pkg = bool(
+                                    live_existing.get("exists_on_device")
+                                    and live_existing.get("is_catdroid_probe")
+                                )
+                            except Exception:
+                                is_safe_probe_pkg = False
+                        if not is_safe_probe_pkg:
+                            raise AdbError(
+                                "ERR_INSTALL_CONFLICT_REAL_APP",
+                                (
+                                    f"Refusing to auto-uninstall existing non-CatDroid app "
+                                    f"'{conflict_pkg}' on install conflict ({combined}); that package "
+                                    "name is already occupied by a real installed app."
+                                ),
+                                {
+                                    "package_name": conflict_pkg,
+                                    "adb_output": combined,
+                                    "reinstalled_after_conflict": False,
+                                },
+                            )
                     self.uninstall(conflict_pkg)
                     reinstalled_after_conflict = True
                     rc, out, err, steps = self._run_install_command(
@@ -421,7 +466,7 @@ class ApkInstaller:
                         use_bypass=use_bypass,
                         install_timeout=install_timeout,
                         auto_confirm=auto_confirm,
-                        unlock_pin_file=unlock_pin_file,
+                        unlock_pin_file=effective_pin_file,
                     )
                     all_steps.extend(steps)
                     combined = f"{out}\n{err}".strip()

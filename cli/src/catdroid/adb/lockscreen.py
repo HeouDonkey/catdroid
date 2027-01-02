@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import subprocess
@@ -53,6 +54,7 @@ _DIGIT_BUTTON_RE = re.compile(
     re.IGNORECASE,
 )
 _DEFAULT_SCREEN_SIZE = (1080, 2400)
+_SAFE_SERIAL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _is_pin_keypad_visible(ui_xml: str) -> bool:
@@ -240,6 +242,37 @@ class LockscreenController:
                 details,
             )
         raise AdbError("ERR_UNLOCK_FAILED", f"Device unlock failed ({stage}): {reason}", details)
+
+    def resolve_unlock_pin_file(self, explicit: str | Path | None = None) -> str | Path | None:
+        """Resolve an unlock PIN file via explicit arg, env var, or local per-serial config."""
+        if explicit is not None and str(explicit).strip():
+            return explicit
+        env_file = (os.environ.get("CATDROID_UNLOCK_PIN_FILE") or "").strip()
+        if env_file:
+            return Path(env_file).expanduser()
+        pin_dir_raw = (os.environ.get("CATDROID_PIN_DIR") or "").strip()
+        pin_dir = (
+            Path(pin_dir_raw).expanduser()
+            if pin_dir_raw
+            else Path.home() / ".config" / "catdroid" / "pins"
+        )
+        if not pin_dir.is_dir():
+            return None
+        serial = str(getattr(self.transport, "serial", "") or "").strip()
+        if serial and _SAFE_SERIAL_RE.fullmatch(serial):
+            direct = pin_dir / f"{serial}.pin"
+            if direct.is_file():
+                return direct
+        try:
+            proc = self.transport.shell("getprop ro.serialno", timeout=5.0)
+            hw_serial = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        except Exception:
+            hw_serial = ""
+        if hw_serial and hw_serial != serial and _SAFE_SERIAL_RE.fullmatch(hw_serial):
+            by_hw = pin_dir / f"{hw_serial}.pin"
+            if by_hw.is_file():
+                return by_hw
+        return None
 
     def unlock_device(self, pin_file: str | Path) -> dict[str, Any]:
         """Dismiss a secure keyguard with a PIN read from ``pin_file`` (or stdin when ``-``)."""

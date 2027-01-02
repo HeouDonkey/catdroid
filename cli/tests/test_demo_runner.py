@@ -313,15 +313,12 @@ def test_validate_scenario_top_level_options() -> None:
 
 
 def test_validate_example_poc_demo() -> None:
-    path = Path(
-        "/home/heou/work/hunting/verification/.agents/skills/aerondight/assets/demo-templates/"
-        "example-poc-demo.json"
-    )
+    path = Path(__file__).resolve().parents[2] / "examples" / "demo_scenario.json"
     scenario = load_scenario_file(path)
     assert validate_scenario(scenario) == []
     _, variables, unresolved = apply_scenario_variables(scenario, [])
     assert unresolved == []
-    assert variables["poc_package"] == "com.aerondight.headerattack"
+    assert variables["poc_package"] == "com.example.poc"
 
 
 def test_load_scenario_file_errors(tmp_path: Path) -> None:

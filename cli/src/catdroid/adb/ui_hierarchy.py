@@ -18,7 +18,25 @@ _CONTAINER_CLASS_SUFFIXES = (
     "ViewPager",
     "ViewPager2",
 )
+_SCROLLABLE_ANCESTOR_SUFFIXES = (
+    "ScrollView",
+    "NestedScrollView",
+    "RecyclerView",
+    "ListView",
+)
 _MAX_ANCESTOR_SCREEN_FRACTION = 0.60
+
+
+def _has_scrollable_ancestor(node: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur = parent_map.get(node)
+    while cur is not None:
+        if cur.attrib.get("scrollable", "false").lower() == "true":
+            return True
+        cls = cur.attrib.get("class", "")
+        if any(cls == suffix or cls.endswith(f".{suffix}") for suffix in _SCROLLABLE_ANCESTOR_SUFFIXES):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 def parse_bounds(bounds: str) -> tuple[int, int, int, int] | None:
@@ -174,6 +192,7 @@ def parse_ui_nodes(xml_text: str) -> list[dict[str, Any]]:
                 "checked": node.attrib.get("checked", "false").lower() == "true",
                 "selected": node.attrib.get("selected", "false").lower() == "true",
                 "scrollable": node.attrib.get("scrollable", "false").lower() == "true",
+                "in_scrollable": _has_scrollable_ancestor(node, parent_map),
                 "bounds": list(bounds) if bounds is not None else None,
                 "center": center,
                 "tap_bounds": tap_bounds,
