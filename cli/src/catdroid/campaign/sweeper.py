@@ -17,6 +17,11 @@ from catdroid.protocol import ProtocolError
 
 KINDS: tuple[str, ...] = ("activities", "services", "receivers", "providers")
 
+# When sweeping multiple component kinds under a finite --limit budget, schedule round-robin
+# in higher-risk-first order so large apps with 100+ exported Activities do not starve Providers
+# and Services out of the probe budget.
+_SWEEP_PRIORITY: tuple[str, ...] = ("providers", "services", "receivers", "activities")
+
 _KIND_ALIASES = {
     "activity": "activities",
     "activities": "activities",
@@ -464,6 +469,42 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _select_round_robin(
+    candidates: dict[str, list[dict[str, Any]]],
+    selected_kinds: list[str],
+    cap: int,
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, int]]:
+    """Distribute ``cap`` probes round-robin across non-empty kinds in priority order."""
+    ordered_kinds = [k for k in _SWEEP_PRIORITY if k in selected_kinds]
+    for kind in selected_kinds:
+        if kind not in ordered_kinds:
+            ordered_kinds.append(kind)
+    queues: dict[str, list[dict[str, Any]]] = {
+        kind: list(candidates.get(kind) or []) for kind in ordered_kinds
+    }
+    offsets: dict[str, int] = {kind: 0 for kind in ordered_kinds}
+    planned: list[tuple[str, dict[str, Any]]] = []
+    while len(planned) < cap:
+        progressed = False
+        for kind in ordered_kinds:
+            idx = offsets[kind]
+            bucket = queues[kind]
+            if idx < len(bucket):
+                planned.append((kind, bucket[idx]))
+                offsets[kind] = idx + 1
+                progressed = True
+                if len(planned) >= cap:
+                    break
+        if not progressed:
+            break
+    truncated_by_kind = {
+        kind: len(queues[kind]) - offsets[kind]
+        for kind in ordered_kinds
+        if len(queues[kind]) > offsets[kind]
+    }
+    return planned, truncated_by_kind
+
+
 def sweep_surface(
     session: Any,
     target_pkg: str,
@@ -492,6 +533,8 @@ def sweep_surface(
     sandbox_visible = (surf_data.get("sandbox_comparison") or {}).get("visible_from_sandbox")
 
     if not surf_data.get("exists_on_device"):
+        empty_summary = summarize_results([])
+        empty_summary["truncated_by_kind"] = {}
         return {
             "ok": True,
             "outcome": "not_found",
@@ -501,7 +544,7 @@ def sweep_surface(
             "data": {
                 "exists_on_device": False,
                 "total_probed": 0,
-                "summary": summarize_results([]),
+                "summary": empty_summary,
                 "results": [],
             },
             "error": None,
@@ -510,27 +553,23 @@ def sweep_surface(
     candidates = collect_exported_components(
         surf_data, target_pkg, kinds=selected, include_protected=include_protected
     )
+    planned, truncated_by_kind = _select_round_robin(candidates, selected, cap)
 
-    results: list[dict[str, Any]] = []
-    for kind in selected:
-        for entry in candidates.get(kind) or []:
-            if len(results) >= cap:
-                break
-            results.append(
-                probe_component(
-                    session,
-                    target_pkg,
-                    kind,
-                    entry,
-                    active=active,
-                    launch_activities=launch_activities,
-                    observe=observe,
-                )
-            )
-        if len(results) >= cap:
-            break
+    results: list[dict[str, Any]] = [
+        probe_component(
+            session,
+            target_pkg,
+            kind,
+            entry,
+            active=active,
+            launch_activities=launch_activities,
+            observe=observe,
+        )
+        for kind, entry in planned
+    ]
 
     summary = summarize_results(results)
+    summary["truncated_by_kind"] = truncated_by_kind
     return {
         "ok": True,
         "outcome": "allowed",

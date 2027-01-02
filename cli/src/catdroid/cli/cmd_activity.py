@@ -6,23 +6,13 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveDelayOpt,
-    ObserveFilterOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-    _intent_from,
-)
+from catdroid.cli._common import _intent_from, with_session_options
 
 activity_app = typer.Typer(help="Launch Activities directly or through the BAL-bypass trampoline.")
 
 
 @activity_app.command("start")
+@with_session_options(observe=True)
 def activity_start(
     ctx: typer.Context,
     action: str = typer.Option("", "--action", "-A", help="Intent action"),
@@ -44,31 +34,11 @@ def activity_start(
     ),
     auto_read_uri: bool = typer.Option(False, "--auto-read-uri", help="Auto-open and hash Intent data URIs"),
     max_uri_bytes: int = typer.Option(0, "--max-uri-bytes", help="Per-URI read cap (0 = default)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Start an Activity with a typed Intent, optionally through the two-phase trampoline."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = _intent_from(

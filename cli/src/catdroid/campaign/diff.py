@@ -24,10 +24,78 @@ from catdroid.campaign.sweeper import (
 
 MODES: tuple[str, ...] = ("surface", "sweep", "op")
 
+# Public SDK/CLI operation names mapped to internal Java CommandRouter NDJSON ops so callers
+# of `diff(mode="op")` and `batch` do not need to memorize private dot-separated wire names.
+PUBLIC_OP_ALIASES: dict[str, str] = {
+    "ping": "ping",
+    "env": "env.info",
+    "env_info": "env.info",
+    "vis_packages": "vis.packages",
+    "vis_package": "vis.package",
+    "vis_resolve": "vis.resolve",
+    "fs": "fs.check",
+    "fs_check": "fs.check",
+    "spike_hidden_api": "spike.hidden_api",
+    "hidden_api": "spike.hidden_api",
+    "activity_start": "activity.start",
+    "activity_prepare": "activity.prepare",
+    "activity_await": "activity.await",
+    "broadcast_send": "broadcast.send",
+    "broadcast_listen": "broadcast.listen",
+    "provider_query": "provider.query",
+    "provider_insert": "provider.insert",
+    "provider_update": "provider.update",
+    "provider_delete": "provider.delete",
+    "provider_call": "provider.call",
+    "provider_read": "provider.read",
+    "provider_write": "provider.write",
+    "service_start": "service.start",
+    "service_stop": "service.stop",
+    "service_bind": "service.bind",
+    "service_msg": "service.msg",
+    "handle_list": "handle.list",
+    "handle_release": "handle.release",
+    "sink_events": "sink.events",
+    "sink_clear": "sink.clear",
+    "sink_pending_intents": "sink.pending_intents",
+    "sink_fire_pending_intent": "sink.fire_pending_intent",
+    "bait_set_provider": "bait.set_provider",
+    "bait_set_activity": "bait.set_activity",
+    "bait_get": "bait.get",
+    "bait_clear": "bait.clear",
+    "binder_list": "binder.list",
+    "binder_ping": "binder.ping",
+    "binder_inspect": "binder.inspect",
+    "binder_invoke": "binder.invoke",
+    "binder_transact": "binder.transact",
+    "socket_probe": "socket.probe",
+    "dex_run": "dex.run",
+    "dex_status": "dex.status",
+    "dex_reset": "dex.reset",
+}
+
+_FILTER_PARAM_OPS = frozenset({"vis.packages", "binder.list", "binder.inspect"})
+_PACKAGE_PARAM_OPS = frozenset({"vis.package", "vis.resolve"})
+
 # Volatile keys that routinely differ between two identical probes and would only add noise.
 _VOLATILE_DATA_KEYS = frozenset(
     {"id", "epoch", "pid", "duration_ms", "ts", "timestamp", "handle_id", "launch_id", "generated_at"}
 )
+
+
+def normalize_agent_op(
+    op: str,
+    params: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Map an ergonomic public op alias (e.g. ``env``, ``vis_packages``) to its wire op & params."""
+    raw_op = str(op or "").strip()
+    resolved = PUBLIC_OP_ALIASES.get(raw_op.lower(), raw_op)
+    call_params = dict(params or {})
+    if resolved in _FILTER_PARAM_OPS and "filter_str" in call_params and "filter" not in call_params:
+        call_params["filter"] = call_params.pop("filter_str")
+    if resolved in _PACKAGE_PARAM_OPS and "target_pkg" in call_params and "package" not in call_params:
+        call_params["package"] = call_params.pop("target_pkg")
+    return resolved, call_params
 
 
 def _session_identity(session: Any) -> dict[str, Any]:
@@ -175,6 +243,7 @@ def run_diff(
     active: bool = False,
     launch_activities: bool = False,
     include_protected: bool = False,
+    include_raw: bool = False,
 ) -> dict[str, Any]:
     """Run a surface, sweep, or operation diff between two live sessions."""
     started = time.monotonic()
@@ -193,6 +262,7 @@ def run_diff(
     left_result: dict[str, Any] | None = None
     right_result: dict[str, Any] | None = None
     sweep_summary: dict[str, Any] = {}
+    resolved_op: str | None = str(op).strip() if op else None
 
     if normalized_mode == "surface":
         left_view = _surface_view(
@@ -253,19 +323,46 @@ def run_diff(
         }
 
     else:
-        call_params = dict(params or {})
-        left_result = left_session._call(str(op), dict(call_params))
-        right_result = right_session._call(str(op), dict(call_params))
+        resolved_op, call_params = normalize_agent_op(str(op), params)
+        left_result = left_session._call(resolved_op, dict(call_params))
+        right_result = right_session._call(resolved_op, dict(call_params))
         outcome_diffs = _compare_op_results(left_result, right_result)
+
+    # Never report ok=True or identical=True when either side failed (e.g. both returned ERR_UNKNOWN_OP).
+    left_ok = isinstance(left_result, dict) and bool(left_result.get("ok", True))
+    right_ok = isinstance(right_result, dict) and bool(right_result.get("ok", True))
+    both_ok = left_ok and right_ok
+
+    top_error: dict[str, Any] | None = None
+    if not both_ok:
+        side_errors: dict[str, Any] = {}
+        if not left_ok:
+            side_errors["left"] = (
+                left_result.get("error") if isinstance(left_result, dict) else None
+            ) or {"code": "ERR_DIFF_SIDE_FAILED", "message": "Left diff side failed"}
+        if not right_ok:
+            side_errors["right"] = (
+                right_result.get("error") if isinstance(right_result, dict) else None
+            ) or {"code": "ERR_DIFF_SIDE_FAILED", "message": "Right diff side failed"}
+        failed_sides = "/".join(side_errors)
+        first_err = next(iter(side_errors.values()))
+        first_msg = first_err.get("message") if isinstance(first_err, dict) else str(first_err)
+        top_error = {
+            "code": "ERR_DIFF_FAILED",
+            "message": f"Diff {failed_sides} side failed: {first_msg}",
+            "details": side_errors,
+        }
 
     changed = bool(only_left or only_right or outcome_diffs or visibility_diffs or sandbox_visibility.get("changed"))
     summary: dict[str, Any] = {
         "mode": normalized_mode,
+        "left_ok": left_ok,
+        "right_ok": right_ok,
         "only_left_accessible": len(only_left),
         "only_right_accessible": len(only_right),
         "outcome_diffs": len(outcome_diffs),
         "visibility_diffs": len(visibility_diffs),
-        "identical": not changed,
+        "identical": (not changed) if both_ok else False,
     }
     if "changed" in sandbox_visibility:
         summary["sandbox_visibility_changed"] = bool(sandbox_visibility["changed"])
@@ -283,25 +380,29 @@ def run_diff(
             list(((right_result.get("data") or {}).get("results") or []))
         )
 
+    data: dict[str, Any] = {
+        "mode": normalized_mode,
+        "target_pkg": target_pkg,
+        "op": resolved_op,
+        "kinds": selected,
+        "left": _session_identity(left_session),
+        "right": _session_identity(right_session),
+        "sandbox_visibility": sandbox_visibility,
+        "only_left_accessible": only_left,
+        "only_right_accessible": only_right,
+        "outcome_diffs": outcome_diffs,
+        "visibility_diffs": visibility_diffs,
+        "summary": summary,
+    }
+    # Raw left/right payloads (especially full `surface` dumps) can exceed 1.5 MB; omit by default.
+    if include_raw:
+        data["left_result"] = left_result
+        data["right_result"] = right_result
+
     return {
-        "ok": True,
-        "outcome": "allowed",
+        "ok": both_ok,
+        "outcome": "allowed" if both_ok else "error",
         "duration_ms": int((time.monotonic() - started) * 1000),
-        "data": {
-            "mode": normalized_mode,
-            "target_pkg": target_pkg,
-            "op": str(op) if op else None,
-            "kinds": selected,
-            "left": _session_identity(left_session),
-            "right": _session_identity(right_session),
-            "sandbox_visibility": sandbox_visibility,
-            "only_left_accessible": only_left,
-            "only_right_accessible": only_right,
-            "outcome_diffs": outcome_diffs,
-            "visibility_diffs": visibility_diffs,
-            "summary": summary,
-            "left_result": left_result,
-            "right_result": right_result,
-        },
-        "error": None,
+        "data": data,
+        "error": top_error,
     }

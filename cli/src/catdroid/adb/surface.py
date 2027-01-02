@@ -220,13 +220,18 @@ def parse_dumpsys_package(raw: str, target_pkg: str) -> dict[str, Any]:
                     continue
 
             if in_install_perms:
-                if stripped.startswith(("firstInstallTime=", "lastUpdateTime=", "versionCode=", "versionName=", "codePath=", "sharedUser=", "flags=[")):
+                if stripped.startswith(("firstInstallTime=", "lastUpdateTime=", "versionCode=", "versionName=", "codePath=", "sharedUser=", "processName=", "flags=[")):
                     in_install_perms = False
                 elif stripped.startswith("User ") or stripped.endswith(":"):
                     in_install_perms = False
                     continue
                 else:
                     continue
+
+            if "processName=" in stripped and "process_name" not in result["metadata"]:
+                m_proc = re.search(r"\bprocessName=([^\s]+)", stripped)
+                if m_proc:
+                    result["metadata"]["process_name"] = m_proc.group(1).strip()
 
             if stripped.startswith("versionCode="):
                 for key in ("versionCode", "minSdk", "targetSdk"):

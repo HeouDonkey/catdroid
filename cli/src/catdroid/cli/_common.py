@@ -1,9 +1,13 @@
-"""Shared Typer option aliases, JSON emitters, and error handling for CatDroid CLI commands."""
+"""Shared Typer option aliases, session-option injection, JSON emitters, and error handling."""
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import sys
+import typing
+from collections.abc import Callable
 from typing import Annotated, Any
 
 import typer
@@ -40,6 +44,74 @@ UserOpt = Annotated[int | None, typer.Option("--user", help="Android user id (e.
 
 console = Console()
 err_console = Console(stderr=True)
+
+_SESSION_BASE_PARAMS: tuple[inspect.Parameter, ...] = (
+    inspect.Parameter("serial", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=SerialOpt),
+    inspect.Parameter("pkg", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=PkgOpt),
+    inspect.Parameter("alias", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=AliasOpt),
+    inspect.Parameter("user", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=UserOpt),
+    inspect.Parameter("timeout", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=TimeoutOpt),
+    inspect.Parameter("json_out", inspect.Parameter.KEYWORD_ONLY, default=False, annotation=JsonOpt),
+)
+_SESSION_OBSERVE_PARAMS: tuple[inspect.Parameter, ...] = (
+    inspect.Parameter("observe", inspect.Parameter.KEYWORD_ONLY, default=False, annotation=ObserveOpt),
+    inspect.Parameter("observe_pkg", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=ObservePkgOpt),
+    inspect.Parameter("observe_delay_ms", inspect.Parameter.KEYWORD_ONLY, default=0, annotation=ObserveDelayOpt),
+    inspect.Parameter("observe_filter", inspect.Parameter.KEYWORD_ONLY, default=[], annotation=ObserveFilterOpt),
+)
+
+
+def with_session_options(
+    *, observe: bool = False
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Inject canonical session-scoped CLI options onto a Typer command from one single source.
+
+    Merges trailing subcommand flags into ``ctx.obj`` via ``catdroid.cli.main._ctx_opts`` before
+    invoking the command handler so every session command consistently accepts ``--serial``,
+    ``--pkg``, ``--alias``, ``--user``, ``--timeout``, and ``--json`` (plus ``--observe*`` when
+    ``observe=True``) without duplicating boilerplate across 50+ command signatures.
+    """
+    extra_params = (
+        (*_SESSION_BASE_PARAMS[:4], *_SESSION_OBSERVE_PARAMS, *_SESSION_BASE_PARAMS[4:])
+        if observe
+        else _SESSION_BASE_PARAMS
+    )
+    extra_names = frozenset(p.name for p in extra_params)
+
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        hints = typing.get_type_hints(fn, include_extras=True)
+        orig_sig = inspect.signature(fn)
+        new_params: list[inspect.Parameter] = []
+        new_annotations: dict[str, Any] = {}
+        for name, param in orig_sig.parameters.items():
+            ann = hints.get(name, param.annotation)
+            new_params.append(param.replace(annotation=ann))
+            if ann is not inspect.Parameter.empty:
+                new_annotations[name] = ann
+        for ep in extra_params:
+            if ep.name not in orig_sig.parameters:
+                new_params.append(ep)
+                new_annotations[ep.name] = ep.annotation
+        if "return" in hints:
+            new_annotations["return"] = hints["return"]
+
+        @functools.wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            import catdroid.cli.main as _main
+
+            session_kw = {k: kwargs.pop(k) for k in list(kwargs) if k in extra_names}
+            ctx = kwargs.get("ctx")
+            if ctx is None and args and hasattr(args[0], "obj"):
+                ctx = args[0]
+            if ctx is not None and hasattr(ctx, "obj"):
+                ctx.obj = _main._ctx_opts(ctx, **session_kw)
+            return fn(*args, **kwargs)
+
+        _wrapper.__signature__ = orig_sig.replace(parameters=new_params)  # type: ignore[attr-defined]
+        _wrapper.__annotations__ = new_annotations
+        return _wrapper
+
+    return _decorator
 
 
 def _ctx_opts(

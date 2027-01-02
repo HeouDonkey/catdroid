@@ -8,15 +8,7 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-    UserOpt,
-)
+from catdroid.cli._common import JsonOpt, TimeoutOpt, with_session_options
 from catdroid.protocol import format_tool_error, parse_json_object
 
 DEFAULT_KINDS = "activities,services,receivers,providers"
@@ -42,6 +34,7 @@ def _session_opts(
     return opts
 
 
+@with_session_options(observe=True)
 def sweep_cmd(
     ctx: typer.Context,
     target_pkg: str = typer.Argument(..., help="Target package whose exported components to sweep"),
@@ -63,27 +56,11 @@ def sweep_cmd(
     out_dir: Path | None = typer.Option(
         None, "--out-dir", help="Also export evidence.json + report.md into this directory"
     ),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    user: UserOpt = None,
-    observe: ObserveOpt = False,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Sweep the exported attack surface of a package with bounded, low-risk probes."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        user=user,
-        observe=observe,
-        timeout=timeout,
-        json_out=json_out,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         session = _main._session_from(opts)
@@ -128,19 +105,23 @@ def diff_cmd(
     left_user: int | None = typer.Option(None, "--left-user", help="Left Android user id"),
     right_user: int | None = typer.Option(None, "--right-user", help="Right Android user id"),
     mode: str = typer.Option("surface", "--mode", help="surface | sweep | op"),
-    op: str = typer.Option("", "--op", help="Agent operation to replay for --mode op"),
+    op: str = typer.Option("", "--op", help="Agent operation to replay for --mode op (public alias or wire op)"),
     params_json: str = typer.Option("", "--params-json", help="JSON object of params for --mode op"),
     kinds: list[str] = typer.Option([], "--kinds", help="Component kinds to compare (repeatable)"),
     limit: int = typer.Option(30, "--limit", help="Maximum probes per side in --mode sweep"),
     active: bool = typer.Option(False, "--active", help="Use active probes in --mode sweep"),
-    observe: ObserveOpt = False,
+    include_raw: bool = typer.Option(
+        False,
+        "--include-raw",
+        help="Include full raw left_result and right_result payloads (omitted by default to avoid MB-scale output)",
+    ),
     timeout: TimeoutOpt = None,
     json_out: JsonOpt = False,
 ) -> None:
     """Compare a target package across two probe sessions (visibility, sweep outcomes, or one op)."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, observe=observe, timeout=timeout, json_out=json_out)
+    opts = _main._ctx_opts(ctx, timeout=timeout, json_out=json_out)
 
     def _run() -> dict[str, Any]:
         left_opts = _session_opts(
@@ -160,11 +141,13 @@ def diff_cmd(
             kinds=_kinds_option(kinds),
             limit=limit,
             active=active,
+            include_raw=include_raw,
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title=f"Differential Analysis: {target_pkg}")
 
 
+@with_session_options(observe=True)
 def report_cmd(
     ctx: typer.Context,
     target: str = typer.Option("", "--target", help="Target package to audit (defaults to the probe package)"),
@@ -190,20 +173,11 @@ def report_cmd(
         False, "--include-protected", help="Include permission-protected components during --include-sweep"
     ),
     title: str | None = typer.Option(None, "--title", help="Custom report title"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    user: UserOpt = None,
-    observe: ObserveOpt = False,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Collect env/surface/sweep/sink evidence and export a defensive audit report."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, user=user, observe=observe, timeout=timeout, json_out=json_out
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _collect(label: str, fn: Any) -> dict[str, Any]:
         try:
@@ -215,7 +189,13 @@ def report_cmd(
 
     def _run() -> dict[str, Any]:
         session = _main._session_from(opts)
-        audit_target = target or opts.get("pkg") or ""
+        # Fall back to the resolved session.pkg (including --alias resolution) so omitting --target
+        # matches --help instead of silently skipping surface & sweep with target="".
+        audit_target = (
+            (target or "").strip()
+            or (opts.get("pkg") or "").strip()
+            or str(getattr(session, "pkg", None) or "").strip()
+        )
         payload: dict[str, Any] = {
             "target": audit_target,
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

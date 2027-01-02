@@ -6,17 +6,7 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveDelayOpt,
-    ObserveFilterOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-)
+from catdroid.cli._common import with_session_options
 from catdroid.protocol import build_intent_spec, parse_extras
 
 service_app = typer.Typer(help="Start, stop, bind, and message Android Services.")
@@ -44,6 +34,7 @@ def _service_intent(
 
 
 @service_app.command("start")
+@with_session_options(observe=True)
 def service_start(
     ctx: typer.Context,
     action: str = typer.Option("", "--action", "-A", help="Intent action"),
@@ -53,31 +44,11 @@ def service_start(
     target_pkg: str = typer.Option("", "--target-pkg", help="Restrict to an explicit package"),
     component: str = typer.Option("", "--component", "-n", help="Explicit pkg/.Cls component"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Typed extra key=value (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Start a Service from the probe."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = _service_intent(action, data_uri, mime_type, category, target_pkg, component, extra)
@@ -89,6 +60,7 @@ def service_start(
 
 
 @service_app.command("stop")
+@with_session_options(observe=True)
 def service_stop(
     ctx: typer.Context,
     action: str = typer.Option("", "--action", "-A", help="Intent action"),
@@ -98,31 +70,11 @@ def service_stop(
     target_pkg: str = typer.Option("", "--target-pkg", help="Restrict to an explicit package"),
     component: str = typer.Option("", "--component", "-n", help="Explicit pkg/.Cls component"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Typed extra key=value (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Stop a Service from the probe."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = _service_intent(action, data_uri, mime_type, category, target_pkg, component, extra)
@@ -134,6 +86,7 @@ def service_stop(
 
 
 @service_app.command("bind")
+@with_session_options(observe=True)
 def service_bind(
     ctx: typer.Context,
     action: str = typer.Option("", "--action", "-A", help="Intent action"),
@@ -145,31 +98,11 @@ def service_bind(
     extra: list[str] = typer.Option([], "--extra", "-e", help="Typed extra key=value (repeatable)"),
     flag: list[str] = typer.Option([], "--flag", help="bindService flag name (repeatable)"),
     timeout_ms: int = typer.Option(5000, "--timeout-ms", help="Connection timeout"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Bind a Service and retain its IBinder as a typed handle."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = _service_intent(action, data_uri, mime_type, category, target_pkg, component, extra)
@@ -185,6 +118,7 @@ def service_bind(
 
 
 @service_app.command("msg")
+@with_session_options(observe=True)
 def service_msg(
     ctx: typer.Context,
     handle_id: str = typer.Option("", "--handle-id", "-H", help="Existing sc_ handle from service bind"),
@@ -197,31 +131,11 @@ def service_msg(
     data: list[str] = typer.Option([], "--data", "-e", help="Typed Bundle data key=value (repeatable)"),
     expect_reply: bool = typer.Option(False, "--expect-reply", help="Await a reply Message from replyTo"),
     timeout_ms: int = typer.Option(5000, "--timeout-ms", help="Bind/reply timeout"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Send a Messenger Message to a bound remote Service and optionally capture its reply."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = (
@@ -246,40 +160,26 @@ def service_msg(
 
 
 @handle_app.command("list")
-def handle_list(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options()
+def handle_list(ctx: typer.Context) -> None:
     """List live binder and service-connection handles held by the probe."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(lambda: _main._session_from(opts).handle_list(), as_json=opts["json"], title="Live Handles")
 
 
 @handle_app.command("release")
+@with_session_options()
 def handle_release(
     ctx: typer.Context,
     handle_id: str = typer.Argument("", help="Handle id (b_### or sc_###) to release"),
     all_handles: bool = typer.Option(False, "--all", "--all-handles", help="Release every live handle in the probe"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Release one live handle, or every handle with --all."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         if all_handles:

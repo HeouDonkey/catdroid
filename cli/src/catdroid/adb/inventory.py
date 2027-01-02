@@ -18,6 +18,7 @@ from catdroid.adb import install_guard
 from catdroid.adb.surface import parse_dumpsys_package
 from catdroid.adb.transport import AdbTransport, _resolve_adb, parse_adb_devices_output
 from catdroid.core.errors import AdbError
+from catdroid.spawn.axml_parser import parse_manifest_axml
 from catdroid.spawn.reuse import is_mutable_slot_package, probe_install_signature
 
 _PM_USER_RE = re.compile(r"UserInfo\{(\d+):([^}]*):([0-9a-fA-F]+)\}")
@@ -229,6 +230,23 @@ def parse_dumpsys_runtime_permissions(
     return {}
 
 
+def _normalize_probe_process_name(raw_proc: str | None, pkg: str) -> str | None:
+    """Normalize an observed ``android:process`` name into ManifestSpec form.
+
+    Default process names equal to ``pkg`` normalize to ``None``, and ``dumpsys``-expanded
+    private suffixes (``<pkg>:worker``) normalize back to ``:worker`` so Reuse-First matches
+    regardless of whether the value came from ``dumpsys package`` or decoded AXML.
+    """
+    if not isinstance(raw_proc, str):
+        return None
+    proc = raw_proc.strip()
+    if not proc or proc == pkg:
+        return None
+    if proc.startswith(f"{pkg}:"):
+        return proc[len(pkg):]
+    return proc
+
+
 def _derive_alias_from_pkg(pkg: str, taken: set[str]) -> str:
     if pkg == _DEFAULT_PROBE_PKG and "default" not in taken:
         return "default"
@@ -380,6 +398,7 @@ class DeviceInventory:
                 "debuggable": None,
                 "last_update_time": None,
                 "first_install_time": None,
+                "process_name": None,
                 "permissions": [],
                 "defined_permissions": [],
                 "authorities": {},
@@ -416,6 +435,22 @@ class DeviceInventory:
             and not bool((runtime_perms.get("android.permission.POST_NOTIFICATIONS") or {}).get("granted"))
         ):
             raw_perms = []
+        raw_proc = meta.get("process_name")
+        process_name_verified = raw_proc is not None
+        # Modern Android `dumpsys package` often omits `processName=`; for verified CatDroid
+        # probes, fall back to the cached binary AndroidManifest.xml so `reconcile` without
+        # `state.json` still recovers `android:process` and preserves Reuse-First matching.
+        if raw_proc is None and is_probe and parsed.get("exists_on_device"):
+            manifest_bytes = self.pull_package_manifest_axml(pkg)
+            if manifest_bytes:
+                try:
+                    manifest_info = parse_manifest_axml(manifest_bytes)
+                    raw_proc = manifest_info.get("process_name")
+                    process_name_verified = True
+                except Exception:
+                    pass
+        process_name = _normalize_probe_process_name(raw_proc, pkg)
+
         live: dict[str, Any] = {
             "package_name": pkg,
             "exists_on_device": bool(parsed.get("exists_on_device")),
@@ -427,11 +462,14 @@ class DeviceInventory:
             "debuggable": meta.get("debuggable"),
             "last_update_time": meta.get("last_update_time"),
             "first_install_time": meta.get("first_install_time"),
+            "process_name": process_name,
             "permissions": raw_perms,
             "defined_permissions": list(parsed.get("defined_permissions") or []),
             "authorities": authorities,
             "resolver_components": dict(parsed.get("resolver_components") or {}),
         }
+        if process_name_verified:
+            live["process_name_verified"] = True
         if is_mutable_slot_package(pkg):
             live["mutable_slot"] = True
         live["install_signature"] = probe_install_signature(live)
@@ -591,11 +629,14 @@ class DeviceInventory:
                     "min_sdk": live.get("min_sdk"),
                     "version_code": live.get("version_code"),
                     "last_update_time": live.get("last_update_time"),
+                    "process_name": live.get("process_name"),
                     "permissions": list(live.get("permissions") or []),
                     "authorities": dict(live.get("authorities") or {}),
                     "defined_permissions": list(live.get("defined_permissions") or []),
                     "resolver_components": dict(live.get("resolver_components") or {}),
                 }
+                if live.get("mutable_slot"):
+                    synced["mutable_slot"] = True
             item = dict(synced)
             item["installed"] = True
             item["install_signature"] = live.get("install_signature")

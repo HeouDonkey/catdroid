@@ -116,7 +116,7 @@ class _SessionBase:
         except (AdbError, _session_mod.ProtocolError) as exc:
             err_code = getattr(exc, "code", "")
             if (
-                err_code in {"ERR_WAKEUP_FAILED", "ERR_AGENT_UNREACHABLE"}
+                err_code in {"ERR_WAKEUP_FAILED", "ERR_AGENT_UNREACHABLE", "ERR_PROBE_NOT_INSTALLED"}
                 and not getattr(self, "_pkg_explicit", True)
                 and not getattr(self, "_reconciled_default", False)
                 and self._ensure_reconciled_default(force=True)
