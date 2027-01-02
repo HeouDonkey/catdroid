@@ -66,6 +66,42 @@ class UnknownAliasError(CatDroidError, KeyError):
         return self.message
 
 
+def _format_validation_error(err: Exception) -> str:
+    """Format a Pydantic ``ValidationError`` into a single-line message without doc-URL noise."""
+    errors_fn = getattr(err, "errors", None)
+    if callable(errors_fn):
+        parts: list[str] = []
+        try:
+            items = errors_fn()
+        except Exception:
+            items = ()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            loc = ".".join(str(seg) for seg in (item.get("loc") or ()) if seg is not None)
+            raw_msg = str(item.get("msg") or "").strip()
+            for prefix in ("Value error, ", "Assertion failed, "):
+                if raw_msg.startswith(prefix):
+                    raw_msg = raw_msg[len(prefix) :].strip()
+                    break
+            clean_msg = " ".join(
+                line.strip()
+                for line in raw_msg.splitlines()
+                if line.strip() and "errors.pydantic.dev" not in line
+            )
+            if not clean_msg:
+                continue
+            parts.append(f"{loc}: {clean_msg}" if loc else clean_msg)
+        if parts:
+            return "; ".join(parts)
+    lines = [
+        line.strip()
+        for line in str(err).splitlines()
+        if line.strip() and "errors.pydantic.dev" not in line
+    ]
+    return " ".join(lines) or type(err).__name__
+
+
 def format_tool_error(err: Exception) -> dict[str, Any]:
     """Convert any exception into CatDroid's canonical failure envelope."""
     if isinstance(err, (CatDroidError, AdbError, ProtocolError)):
@@ -76,6 +112,12 @@ def format_tool_error(err: Exception) -> dict[str, Any]:
         if callable(to_dict):
             err_dict = dict(to_dict())
             err_dict.setdefault("type", type(err).__name__)
+        elif type(err).__name__ == "ValidationError" and callable(getattr(err, "errors", None)):
+            err_dict = {
+                "code": "ERR_INVALID_ARGS",
+                "message": _format_validation_error(err),
+                "type": type(err).__name__,
+            }
         elif isinstance(err, ValueError):
             err_dict = {
                 "code": "ERR_INVALID_ARGS",

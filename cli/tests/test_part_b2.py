@@ -265,7 +265,9 @@ def test_sweep_respects_limit_across_kinds() -> None:
     result = sweep_surface(session, TARGET, limit=2)
     assert result["data"]["total_probed"] == 2
     assert len(result["data"]["results"]) == 2
-    assert [c[0] for c in session.calls].count("vis_resolve") == 2
+    assert [r["kind"] for r in result["data"]["results"]] == ["providers", "services"]
+    assert result["data"]["summary"]["truncated_by_kind"] == {"receivers": 1, "activities": 1}
+    assert [c[0] for c in session.calls] == ["surface", "provider_query", "vis_resolve"]
 
 
 def test_sweep_filters_protected_components_unless_requested() -> None:
@@ -399,8 +401,15 @@ def test_diff_surface_reports_visibility_and_exported_differences() -> None:
         f"{TARGET}/.RightOnly",
     }
     assert data["summary"]["identical"] is False
-    assert data["left_result"]["ok"] is True
-    assert data["right_result"]["ok"] is True
+    assert data["summary"]["left_ok"] is True
+    assert data["summary"]["right_ok"] is True
+    # Raw left/right payloads are omitted by default to keep diff output compact; opt in with include_raw=True.
+    assert "left_result" not in data
+    assert "right_result" not in data
+
+    raw_result = run_diff(left, right, TARGET, mode="surface", include_raw=True)
+    assert raw_result["data"]["left_result"]["ok"] is True
+    assert raw_result["data"]["right_result"]["ok"] is True
 
 
 def test_diff_sweep_compares_per_component_outcomes() -> None:

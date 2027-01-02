@@ -120,6 +120,26 @@ def _save_raw(data: dict[str, Any], path: Path | None = None) -> None:
         _save_raw_unlocked(data, locked_target)
 
 
+def _is_slot_anchor_alias(
+    alias: str,
+    pkg: str,
+    rec: dict[str, Any],
+    meta: dict[str, Any],
+    explicit_anchors: set[str],
+) -> bool:
+    """Return True when an existing alias is a persistent mutable-slot anchor rather than a borrower."""
+    from catdroid.spawn.reuse import is_mutable_slot_alias, is_mutable_slot_package
+
+    if rec.get("slot_anchor") is True:
+        return True
+    if alias in explicit_anchors:
+        return True
+    is_slot_pkg_or_marked = bool(
+        meta.get("mutable_slot") or rec.get("mutable_slot") or is_mutable_slot_package(pkg)
+    )
+    return bool(is_slot_pkg_or_marked and is_mutable_slot_alias(alias))
+
+
 def record_spawn(
     serial: str,
     alias: str,
@@ -128,21 +148,13 @@ def record_spawn(
     *,
     user_id: int | None = None,
     preserve_existing_aliases: bool = False,
+    preserve_anchor_aliases: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     with _locked_state_file(path) as target:
         data = _load_raw_unlocked(target)
         dev = data["devices"].setdefault(serial, {})
         pkg = str(meta["package_name"])
         key = _scoped_key(alias, user_id)
-        # Ensure a package isn't duplicated under another stale alias on the same device and user
-        if not preserve_existing_aliases:
-            stale_aliases = [
-                k
-                for k, v in dev.items()
-                if isinstance(v, dict) and v.get("package_name") == pkg and _in_scope(v, user_id) and k != key
-            ]
-            for k in stale_aliases:
-                del dev[k]
 
         record: dict[str, Any] = {
             "alias": alias,
@@ -168,9 +180,38 @@ def record_spawn(
             "reused_from_alias",
             "process_name",
             "mutable_slot",
+            "slot_anchor",
         ):
             if opt_key in meta and meta[opt_key] is not None:
                 record[opt_key] = meta[opt_key]
+
+        # When replacing a package in-place, prune stale borrowing aliases on the same device/user
+        # but preserve persistent mutable-slot anchors and synchronize their metadata with the
+        # newly installed binary so `despawn --alias <borrower>` never uninstalls the slot itself.
+        if not preserve_existing_aliases:
+            explicit_anchors = {
+                str(a).strip() for a in (preserve_anchor_aliases or ()) if str(a).strip()
+            }
+            for k, v in list(dev.items()):
+                if not (
+                    isinstance(v, dict)
+                    and v.get("package_name") == pkg
+                    and _in_scope(v, user_id)
+                    and k != key
+                ):
+                    continue
+                rec_alias = str(v.get("alias") or k)
+                if _is_slot_anchor_alias(rec_alias, pkg, v, meta, explicit_anchors):
+                    synced_anchor = dict(record)
+                    synced_anchor["alias"] = rec_alias
+                    synced_anchor["mutable_slot"] = True
+                    synced_anchor["slot_anchor"] = True
+                    synced_anchor.pop("reused_alias", None)
+                    synced_anchor.pop("reused_from_alias", None)
+                    dev[k] = synced_anchor
+                else:
+                    del dev[k]
+
         dev[key] = record
         _save_raw_unlocked(data, target)
         return record
@@ -248,12 +289,23 @@ def sync_probe_record(
         if existing is None:
             drifted = True
         else:
-            for field in ("target_sdk", "version_code", "last_update_time", "process_name"):
+            for field in ("target_sdk", "version_code", "last_update_time"):
                 live_val = live_meta.get(field)
                 prev_val = existing.get(field)
                 if live_val is not None and prev_val is not None and live_val != prev_val:
                     drifted = True
                     break
+            if not drifted:
+                live_proc = live_meta.get("process_name")
+                prev_proc = existing.get("process_name")
+                if live_proc is not None and live_proc != prev_proc:
+                    drifted = True
+                elif (
+                    live_proc is None
+                    and prev_proc is not None
+                    and live_meta.get("process_name_verified") is True
+                ):
+                    drifted = True
             live_perms = sorted(str(p) for p in (live_meta.get("permissions") or []))
             prev_perms = sorted(str(p) for p in (existing.get("permissions") or []))
             if live_meta.get("exists_on_device") and prev_perms and not (set(prev_perms) <= set(live_perms)):
@@ -276,10 +328,19 @@ def sync_probe_record(
             record["last_update_time"] = live_meta["last_update_time"]
         if live_meta.get("process_name") is not None:
             record["process_name"] = live_meta["process_name"]
+        elif live_meta.get("process_name_verified") is True:
+            record.pop("process_name", None)
         if live_meta.get("mutable_slot") is not None:
             record["mutable_slot"] = bool(live_meta["mutable_slot"])
         elif existing is not None and existing.get("mutable_slot") is not None:
             record["mutable_slot"] = bool(existing["mutable_slot"])
+        if existing is not None and existing.get("slot_anchor") is not None:
+            record["slot_anchor"] = bool(existing["slot_anchor"])
+        elif record.get("mutable_slot"):
+            from catdroid.spawn.reuse import is_mutable_slot_alias
+
+            if is_mutable_slot_alias(alias):
+                record["slot_anchor"] = True
         if live_meta.get("exists_on_device"):
             record["permissions"] = live_perms_list
             if live_meta.get("authorities"):
@@ -370,15 +431,24 @@ def _remove_probe_in_dev(
     alias: str | None,
     pkg: str | None,
     user_id: int | None,
+    remove_all_for_pkg: bool = False,
 ) -> dict[str, Any] | None:
     key = _scoped_key(alias, user_id) if alias else ""
+    primary: dict[str, Any] | None = None
     if alias and key in dev and isinstance(dev[key], dict) and _in_scope(dev[key], user_id):
-        return dev.pop(key)
+        primary = dev.pop(key)
+        if not remove_all_for_pkg:
+            return primary
     if pkg:
+        # Remove every alias bound to the uninstalled package so no dangling state remains.
         for k, v in list(dev.items()):
             if isinstance(v, dict) and v.get("package_name") == pkg and _in_scope(v, user_id):
-                return dev.pop(k)
-    return None
+                popped = dev.pop(k)
+                if primary is None:
+                    primary = popped
+                if not remove_all_for_pkg and alias is not None:
+                    break
+    return primary
 
 
 def remove_probe(
@@ -388,13 +458,26 @@ def remove_probe(
     pkg: str | None = None,
     path: Path | None = None,
     user_id: int | None = None,
+    remove_all_for_pkg: bool = False,
 ) -> dict[str, Any] | None:
     with _locked_state_file(path) as target:
         data = _load_raw_unlocked(target)
         dev = data["devices"].get(serial, {})
-        removed = _remove_probe_in_dev(dev, alias=alias, pkg=pkg, user_id=user_id)
+        removed = _remove_probe_in_dev(
+            dev,
+            alias=alias,
+            pkg=pkg,
+            user_id=user_id,
+            remove_all_for_pkg=remove_all_for_pkg or (alias is None and pkg is not None),
+        )
         if removed is None and user_id == 0:
-            removed = _remove_probe_in_dev(dev, alias=alias, pkg=pkg, user_id=None)
+            removed = _remove_probe_in_dev(
+                dev,
+                alias=alias,
+                pkg=pkg,
+                user_id=None,
+                remove_all_for_pkg=remove_all_for_pkg or (alias is None and pkg is not None),
+            )
         if not dev and serial in data["devices"]:
             del data["devices"][serial]
         if removed is not None or target.is_file():

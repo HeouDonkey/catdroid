@@ -302,6 +302,29 @@ class _LifecycleMixin:
             {"package_name": effective_spec.package_name, "alias": alias}
         ):
             meta["mutable_slot"] = True
+            existing_alias_rec = _session_mod.state.get_probe_record(
+                self.serial, alias=alias, user_id=user_id
+            )
+            # Only the persistent slot identity (initial slot creation or an anchor alias itself)
+            # becomes a slot anchor; borrowing aliases created via in-place slot replace stay
+            # non-anchor so future morphs prune them while keeping the anchor intact.
+            is_self_anchor = bool(
+                not replaced_slot
+                or _session_mod.is_mutable_slot_alias(alias)
+                or (
+                    isinstance(existing_alias_rec, dict)
+                    and existing_alias_rec.get("package_name") == effective_spec.package_name
+                    and existing_alias_rec.get("slot_anchor") is True
+                )
+            )
+            if is_self_anchor:
+                meta["slot_anchor"] = True
+
+        preserve_anchors: set[str] | None = None
+        if replaced_slot and explicit_slot_requested and isinstance(reuse_slot, str):
+            requested_target = reuse_slot.strip()
+            if requested_target and requested_target != effective_spec.package_name:
+                preserve_anchors = {requested_target}
 
         install_kwargs: dict[str, Any] = {
             "package_name": effective_spec.package_name,
@@ -344,7 +367,10 @@ class _LifecycleMixin:
                 pass
 
         self.adb.remove_forward_for_socket(f"catdroid_{effective_spec.package_name}")
-        rec = _session_mod.state.record_spawn(self.serial, alias, meta, user_id=user_id)
+        record_kwargs: dict[str, Any] = {"user_id": user_id}
+        if preserve_anchors:
+            record_kwargs["preserve_anchor_aliases"] = preserve_anchors
+        rec = _session_mod.state.record_spawn(self.serial, alias, meta, **record_kwargs)
 
         self.alias = alias
         self.pkg = effective_spec.package_name
@@ -483,7 +509,25 @@ class _LifecycleMixin:
         target_pkg = _session_mod.state.resolve_package(self.serial, pkg=pkg, alias=alias, user_id=user_id)
         if pkg is None and alias:
             aliases = _session_mod.state.aliases_for_package(self.serial, target_pkg, user_id=user_id)
-            if len(aliases) > 1:
+            rec = _session_mod.state.get_probe_record(
+                self.serial, alias=alias, pkg=target_pkg, user_id=user_id
+            )
+            # Despawning a borrowing alias unbinds only that alias and leaves the mutable slot
+            # package installed; despawning the persistent slot anchor itself tears down the slot.
+            is_slot_anchor = bool(
+                isinstance(rec, dict)
+                and (
+                    rec.get("slot_anchor") is True
+                    or (
+                        (
+                            rec.get("mutable_slot") is True
+                            or _session_mod.is_mutable_slot_package(target_pkg)
+                        )
+                        and _session_mod.is_mutable_slot_alias(alias)
+                    )
+                )
+            )
+            if len(aliases) > 1 and not is_slot_anchor:
                 removed_state = _session_mod.state.remove_probe(
                     self.serial,
                     alias=alias,
@@ -521,6 +565,7 @@ class _LifecycleMixin:
             alias=alias if pkg is None else None,
             pkg=target_pkg,
             user_id=user_id,
+            remove_all_for_pkg=True,
         )
         uninstalled = bool(uninstall_res.get("uninstalled"))
         if uninstalled:

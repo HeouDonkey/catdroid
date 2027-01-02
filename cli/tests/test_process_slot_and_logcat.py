@@ -389,8 +389,16 @@ def test_session_spawn_in_place_mutable_slot_replaces_and_syncs_state(
     assert res2["package_name"] == "dev.catdroid.agent.slot"
     assert res2["probe_ping"]["process_name"] == "com.example.otherproc"
     assert len(installed_calls) == 2
-    # Stale aliases pointing to old spec on the replaced slot are pruned
+    # Stale non-anchor borrowing aliases pointing to old spec on the replaced slot are pruned,
+    # while the persistent `slot` anchor alias stays intact and synced to the latest morph!
     assert state.get_probe_record(serial, alias="pm_proc") is None
+    slot_anchor_rec = state.get_probe_record(serial, alias="slot")
+    assert slot_anchor_rec is not None
+    assert slot_anchor_rec["package_name"] == "dev.catdroid.agent.slot"
+    assert slot_anchor_rec["process_name"] == "com.example.otherproc"
+    assert slot_anchor_rec["target_sdk"] == 29
+    assert slot_anchor_rec["mutable_slot"] is True
+    assert slot_anchor_rec["slot_anchor"] is True
 
 
 def test_mutable_slot_creation_never_reuses_protected_default_probe(

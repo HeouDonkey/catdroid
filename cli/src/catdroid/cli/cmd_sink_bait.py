@@ -6,17 +6,7 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveDelayOpt,
-    ObserveFilterOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-)
+from catdroid.cli._common import with_session_options
 from catdroid.protocol import build_intent_spec, parse_json_array, parse_json_object
 
 sink_app = typer.Typer(help="Read or clear the in-probe interception sink event log.")
@@ -24,23 +14,17 @@ bait_app = typer.Typer(help="Configure the exported bait provider/activity used 
 
 
 @sink_app.command("events")
+@with_session_options()
 def sink_events(
     ctx: typer.Context,
     limit: int = typer.Option(50, "--limit", help="Maximum events returned"),
     since_seq: int = typer.Option(0, "--since-seq", help="Only return events after this sequence number"),
     component: str = typer.Option("", "--component", help="Filter: provider | service | receiver | activity"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Read the probe's interception sink event log."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(
         lambda: _main._session_from(opts).sink_events(limit=limit, since_seq=since_seq, component=component),
         as_json=opts["json"],
@@ -49,21 +33,12 @@ def sink_events(
 
 
 @sink_app.command("pending-intents")
-def sink_pending_intents(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options(observe=True)
+def sink_pending_intents(ctx: typer.Context) -> None:
     """List PendingIntents captured by the probe's sink components (pi_001, pi_002, ...)."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(
         lambda: _main._session_from(opts).sink_pending_intents(observe=opts["observe"]),
         as_json=opts["json"],
@@ -72,6 +47,7 @@ def sink_pending_intents(
 
 
 @sink_app.command("fire-pi")
+@with_session_options(observe=True)
 def sink_fire_pi(
     ctx: typer.Context,
     pi_id: str = typer.Argument(..., help="Captured PendingIntent id, e.g. pi_001"),
@@ -80,31 +56,11 @@ def sink_fire_pi(
     data_uri: str = typer.Option("", "--data-uri", "-d", help="Fill-in Intent data URI"),
     component: str = typer.Option("", "--component", "-n", help="Fill-in Intent explicit pkg/.Cls component"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Fill-in Intent typed extra (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Fire a captured PendingIntent from the probe, optionally merging a fill-in Intent."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = (
@@ -124,24 +80,17 @@ def sink_fire_pi(
 
 
 @sink_app.command("clear")
-def sink_clear(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options()
+def sink_clear(ctx: typer.Context) -> None:
     """Clear the probe's interception sink event log."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(lambda: _main._session_from(opts).sink_clear(), as_json=opts["json"], title="Sink Clear")
 
 
 @bait_app.command("provider")
+@with_session_options()
 def bait_provider(
     ctx: typer.Context,
     path: str = typer.Option("*", "--path", help="Route path prefix, or * for all"),
@@ -159,18 +108,11 @@ def bait_provider(
         "--apply-updates/--no-apply-updates",
         help="Mutate configured bait rows in-place when update() is called",
     ),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Configure the bait provider's route, rows, file payload, and call() reply."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         rows = parse_json_array(rows_json, what="--rows-json")
@@ -196,6 +138,7 @@ def bait_provider(
 
 
 @bait_app.command("activity")
+@with_session_options()
 def bait_activity(
     ctx: typer.Context,
     result_code: int = typer.Option(0, "--result-code", help="setResult result code"),
@@ -203,18 +146,11 @@ def bait_activity(
     action: str = typer.Option("", "--action", "-A", help="Result Intent action"),
     data_uri: str = typer.Option("", "--data-uri", "-d", help="Result Intent data URI"),
     extra: list[str] = typer.Option([], "--extra", "-e", help="Result Intent typed extra (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Configure the result Intent that the bait activity returns to its caller."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = (
@@ -230,39 +166,25 @@ def bait_activity(
 
 
 @bait_app.command("show")
-def bait_show(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options()
+def bait_show(ctx: typer.Context) -> None:
     """Show the current bait provider and bait activity configuration."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(lambda: _main._session_from(opts).bait_get(), as_json=opts["json"], title="Bait Configuration")
 
 
 @bait_app.command("clear")
+@with_session_options()
 def bait_clear(
     ctx: typer.Context,
     target: str = typer.Option("all", "--target", help="all | provider | activity"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Clear bait provider routes, bait activity reply, or both."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, timeout=timeout
-    )
+    opts = _main._ctx_opts(ctx)
     _main._run_with_errors(
         lambda: _main._session_from(opts).bait_clear(target=target), as_json=opts["json"], title="Bait Clear"
     )

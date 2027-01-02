@@ -6,23 +6,13 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveDelayOpt,
-    ObserveFilterOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-    _intent_from,
-)
+from catdroid.cli._common import _intent_from, with_session_options
 
 broadcast_app = typer.Typer(help="Send broadcasts and capture broadcast deliveries in probes.")
 
 
 @broadcast_app.command("send")
+@with_session_options(observe=True)
 def broadcast_send(
     ctx: typer.Context,
     action: str = typer.Option("", "--action", "-A", help="Intent action"),
@@ -38,31 +28,11 @@ def broadcast_send(
     ordered: bool = typer.Option(False, "--ordered", help="Send as an ordered broadcast and capture result"),
     receiver_permission: str = typer.Option("", "--receiver-permission", help="Required receiver permission"),
     timeout_ms: int = typer.Option(5000, "--timeout-ms", help="Ordered broadcast result timeout"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Send a normal or ordered broadcast from the probe."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         spec = _intent_from(
@@ -90,6 +60,7 @@ def broadcast_send(
 
 
 @broadcast_app.command("listen")
+@with_session_options(observe=True)
 def broadcast_listen(
     ctx: typer.Context,
     action: list[str] = typer.Option(..., "--action", "-A", help="Action to listen for (repeatable)"),
@@ -100,31 +71,11 @@ def broadcast_listen(
     duration_ms: int = typer.Option(5000, "--duration-ms", help="Capture window duration"),
     max_events: int = typer.Option(20, "--max-events", help="Stop after N captured broadcasts"),
     auto_read_uri: bool = typer.Option(False, "--auto-read-uri", help="Auto-open and hash delivered data URIs"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Register a dynamic receiver in the probe and stream captured broadcasts."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).broadcast_listen(

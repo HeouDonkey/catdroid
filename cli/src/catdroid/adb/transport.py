@@ -265,6 +265,15 @@ class AdbTransport:
                     continue
                 raise
             combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            lowered = combined.lower()
+            if "could not find provider" in lowered or "unknown provider" in lowered:
+                raise AdbError(
+                    "ERR_PROBE_NOT_INSTALLED",
+                    f"Probe package {pkg!r} is not installed on device {self.serial} "
+                    f"(bootstrap provider {pkg}.catdroid.bootstrap not found). "
+                    "Run `catdroid spawn` or `catdroid reconcile` first.",
+                    {"package_name": pkg, "serial": self.serial, "uri": uri},
+                )
             if proc.returncode != 0 or "Error" in combined or "Exception" in combined or "Result: null" in combined:
                 if attempt + 1 < attempts:
                     time.sleep(0.3)

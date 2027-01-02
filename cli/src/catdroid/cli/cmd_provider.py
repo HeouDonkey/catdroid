@@ -6,24 +6,14 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveDelayOpt,
-    ObserveFilterOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-    _values_from,
-)
+from catdroid.cli._common import _values_from, with_session_options
 from catdroid.protocol import parse_extras
 
 provider_app = typer.Typer(help="Query, mutate, call, and open files on ContentProviders.")
 
 
 @provider_app.command("query")
+@with_session_options(observe=True)
 def provider_query(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to query"),
@@ -32,31 +22,11 @@ def provider_query(
     selection_arg: list[str] = typer.Option([], "--selection-arg", help="Selection argument (repeatable)"),
     sort_order: str = typer.Option("", "--sort-order", help="SQL ORDER BY clause"),
     limit: int = typer.Option(50, "--limit", help="Maximum rows returned"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Query a ContentProvider from the zero-permission sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_query(
@@ -74,36 +44,17 @@ def provider_query(
 
 
 @provider_app.command("audit")
+@with_session_options(observe=True)
 def provider_audit(
     ctx: typer.Context,
     authority_or_uri: str = typer.Argument(..., help="Provider authority or content:// URI"),
     path: list[str] = typer.Option([], "--path", help="Extra probe path (repeatable; default safe read-only set)"),
     check_write: bool = typer.Option(False, "--check-write", help="Also probe benign call() and a /catdroid_probe write"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Audit a ContentProvider's read/write boundary with safe, non-destructive probes."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_audit(
@@ -118,36 +69,17 @@ def provider_audit(
 
 
 @provider_app.command("insert")
+@with_session_options(observe=True)
 def provider_insert(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to insert into"),
     values: list[str] = typer.Option([], "--values", "-v", help="Typed column=value (repeatable)"),
     values_json: str = typer.Option("", "--values-json", help="ContentValues as a JSON object"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Insert a row through a ContentProvider."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_insert(
@@ -158,6 +90,7 @@ def provider_insert(
 
 
 @provider_app.command("update")
+@with_session_options(observe=True)
 def provider_update(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to update"),
@@ -165,31 +98,11 @@ def provider_update(
     values_json: str = typer.Option("", "--values-json", help="ContentValues as a JSON object"),
     selection: str = typer.Option("", "--selection", help="SQL WHERE selection"),
     selection_arg: list[str] = typer.Option([], "--selection-arg", help="Selection argument (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Update rows through a ContentProvider."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_update(
@@ -205,36 +118,17 @@ def provider_update(
 
 
 @provider_app.command("delete")
+@with_session_options(observe=True)
 def provider_delete(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to delete from"),
     selection: str = typer.Option("", "--selection", help="SQL WHERE selection"),
     selection_arg: list[str] = typer.Option([], "--selection-arg", help="Selection argument (repeatable)"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Delete rows through a ContentProvider."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_delete(
@@ -249,6 +143,7 @@ def provider_delete(
 
 
 @provider_app.command("call")
+@with_session_options(observe=True)
 def provider_call(
     ctx: typer.Context,
     uri: str | None = typer.Argument(None, help="Content URI (authority) to call"),
@@ -263,15 +158,6 @@ def provider_call(
         "--uri-extra/--no-uri-extra",
         help="Inject positional URI into extras['uri'] (default: auto when URI has a non-empty path)",
     ),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Invoke ContentProvider.call() with a typed extras Bundle.
 
@@ -283,18 +169,7 @@ def provider_call(
     """
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         if uri and uri_opt and uri != uri_opt:
@@ -319,36 +194,17 @@ def provider_call(
 
 
 @provider_app.command("read")
+@with_session_options(observe=True)
 def provider_read(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to open for reading"),
     mode: str = typer.Option("r", "--mode", help="ParcelFileDescriptor open mode"),
     max_bytes: int = typer.Option(65536, "--max-bytes", help="Maximum bytes to capture"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Open a provider file descriptor and capture bytes/hash."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_read(
@@ -359,37 +215,18 @@ def provider_read(
 
 
 @provider_app.command("write")
+@with_session_options(observe=True)
 def provider_write(
     ctx: typer.Context,
     uri: str = typer.Argument(..., help="Content URI to open for writing"),
     text: str | None = typer.Option(None, "--text", help="UTF-8 text payload to write"),
     data_b64: str | None = typer.Option(None, "--data-b64", help="Base64 payload to write"),
     mode: str = typer.Option("w", "--mode", help="ParcelFileDescriptor open mode"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    observe_delay_ms: ObserveDelayOpt = 0,
-    observe_filter: ObserveFilterOpt = [],
-    timeout: TimeoutOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Open a provider file descriptor for writing and push a payload."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx,
-        serial=serial,
-        pkg=pkg,
-        alias=alias,
-        json_out=json_out,
-        observe=observe,
-        observe_pkg=observe_pkg,
-        observe_delay_ms=observe_delay_ms,
-        observe_filter=observe_filter,
-        timeout=timeout,
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).provider_write(

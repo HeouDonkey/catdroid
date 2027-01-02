@@ -6,59 +6,47 @@ from typing import Any
 
 import typer
 
-from catdroid.cli._common import (
-    AliasOpt,
-    JsonOpt,
-    ObserveOpt,
-    ObservePkgOpt,
-    PkgOpt,
-    SerialOpt,
-    TimeoutOpt,
-)
+from catdroid.cli._common import with_session_options
 
 vis_app = typer.Typer(help="Inspect packages and Intent resolution from the zero-permission sandbox.")
 spike_app = typer.Typer(help="Diagnostic capability spikes for target Android ART versions.")
 
 
 @vis_app.command("packages")
+@with_session_options(observe=True)
 def vis_packages(
     ctx: typer.Context,
     filter_str: str = typer.Option("", "--filter", help="Substring filter on package name"),
     third_party: bool = typer.Option(False, "--third-party", help="Exclude system apps"),
     limit: int = typer.Option(200, "--limit", help="Maximum returned packages"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
 ) -> None:
     """Enumerate packages visible from the zero-permission sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).vis_packages(
-            filter_str=filter_str, third_party_only=third_party, limit=limit, observe=opts["observe"]
+            filter_str=filter_str,
+            third_party_only=third_party,
+            limit=limit,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title="Visible Packages")
 
 
 @vis_app.command("package")
+@with_session_options(observe=True)
 def vis_package(
     ctx: typer.Context,
     target_pkg: str = typer.Argument(..., help="Target package name to inspect from sandbox"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
 ) -> None:
     """Inspect exported components and permissions of a package from the sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).vis_package(
@@ -69,6 +57,7 @@ def vis_package(
 
 
 @vis_app.command("resolve")
+@with_session_options(observe=True)
 def vis_resolve(
     ctx: typer.Context,
     kind: str = typer.Option("activity", "--kind", help="activity | service | receiver | provider"),
@@ -79,16 +68,11 @@ def vis_resolve(
     target_pkg: str = typer.Option("", "--target-pkg"),
     component: str = typer.Option("", "--component"),
     default_only: bool = typer.Option(False, "--default-only"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
 ) -> None:
     """Resolve an Intent from the zero-permission sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).vis_resolve(
@@ -108,21 +92,17 @@ def vis_resolve(
 
 
 @vis_app.command("deeplinks")
+@with_session_options(observe=True)
 def vis_deeplinks(
     ctx: typer.Context,
     target_pkg: str = typer.Argument(..., help="Target package whose deep links to probe"),
     launch: bool = typer.Option(False, "--launch", help="Also launch each resolvable URI through the trampoline"),
     limit: int = typer.Option(25, "--limit", help="Maximum sample URIs to probe"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
 ) -> None:
     """Synthesize sample deep-link URIs for a package and resolve them from the sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).deeplink_probe(
@@ -133,40 +113,27 @@ def vis_deeplinks(
 
 
 @spike_app.command("hidden-api")
-def spike_hidden_api(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options(observe=True)
+def spike_hidden_api(ctx: typer.Context) -> None:
     """Run the Android ART HiddenApiBypass + ServiceManager diagnostic spike."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
-        return _main._session_from(opts).spike_hidden_api(observe=opts["observe"])
+        return _main._session_from(opts).spike_hidden_api(
+            observe=opts["observe"], observe_pkg=opts["observe_pkg"]
+        )
 
     _main._run_with_errors(_run, as_json=opts["json"], title="HiddenApiBypass Spike")
 
 
-def env(
-    ctx: typer.Context,
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    observe_pkg: ObservePkgOpt = None,
-    json_out: JsonOpt = False,
-) -> None:
+@with_session_options(observe=True)
+def env(ctx: typer.Context) -> None:
     """Inspect UID/PID/SELinux context, granted permissions, and sandbox dirs from the probe."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(
-        ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe, observe_pkg=observe_pkg
-    )
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).env(observe=opts["observe"], observe_pkg=opts["observe_pkg"])
@@ -174,30 +141,31 @@ def env(
     _main._run_with_errors(_run, as_json=opts["json"], title="Sandbox Environment")
 
 
+@with_session_options(observe=True)
 def fs(
     ctx: typer.Context,
     paths: list[str] = typer.Argument(..., help="One or more device paths to probe from the sandbox"),
     read_bytes: int = typer.Option(0, "--read-bytes", help="Preview up to N bytes (max 65536)"),
     list_dir: bool = typer.Option(False, "--list-dir", help="List up to 100 entries for directories"),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    observe: ObserveOpt = False,
-    json_out: JsonOpt = False,
 ) -> None:
     """Probe filesystem existence, mode, symlinks, access, and content preview from the sandbox."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out, observe=observe)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).fs_check(
-            list(paths), read_bytes=read_bytes, list_dir=list_dir, observe=opts["observe"]
+            list(paths),
+            read_bytes=read_bytes,
+            list_dir=list_dir,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title="Sandbox Filesystem Probe")
 
 
+@with_session_options(observe=True)
 def surface(
     ctx: typer.Context,
     target_pkg: str = typer.Argument(..., help="Target package name to inspect"),
@@ -205,15 +173,11 @@ def surface(
     no_manifest: bool = typer.Option(
         False, "--no-manifest", help="Skip pulling/decoding the APK's binary AndroidManifest.xml"
     ),
-    serial: SerialOpt = None,
-    pkg: PkgOpt = None,
-    alias: AliasOpt = None,
-    json_out: JsonOpt = False,
 ) -> None:
     """Dual-perspective attack surface overview (ADB dumpsys metadata + sandbox visibility diff)."""
     import catdroid.cli.main as _main
 
-    opts = _main._ctx_opts(ctx, serial=serial, pkg=pkg, alias=alias, json_out=json_out)
+    opts = _main._ctx_opts(ctx)
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).surface(
