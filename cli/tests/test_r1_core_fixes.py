@@ -720,7 +720,6 @@ def test_p1_cli_session_options_consistent_across_all_commands(
     observable_cmds = {
         ("env",),
         ("fs",),
-        ("surface",),
         ("vis", "packages"),
         ("vis", "package"),
         ("vis", "resolve"),
@@ -761,9 +760,11 @@ def test_p1_cli_session_options_consistent_across_all_commands(
         missing = observe_required - leaves[cmd_path]
         assert not missing, f"Observable command {' '.join(cmd_path)} missing {sorted(missing)}"
 
-    # diff drops dead --observe and exposes --include-raw
+    # diff and surface drop dead --observe flags; diff exposes --include-raw
     assert "--observe" not in leaves[("diff",)]
     assert "--include-raw" in leaves[("diff",)]
+    assert "--observe" not in leaves[("surface",)]
+    assert "--observe-pkg" not in leaves[("surface",)]
 
     # End-to-end CliRunner verification of trailing --user & --observe-filter
     captured_inits: list[dict[str, Any]] = []

@@ -184,11 +184,11 @@ def test_agent_client_keep_alive_reuse_and_eof_reconnect() -> None:
     conn_counts = {"accepted": 0, "reqs": []}
 
     def server_loop() -> None:
-        # Conn 1 serves 2 keep-alive requests cleanly then closes (EOF)
+        # Conn 1 serves 2 keep-alive requests cleanly then closes (EOF).
+        # Close the makefile wrapper alongside c1 so Python actually releases the fd and sends FIN.
         c1, _ = srv.accept()
         conn_counts["accepted"] += 1
-        with c1:
-            r1 = c1.makefile("rb")
+        with c1, c1.makefile("rb") as r1:
             for _ in range(2):
                 raw = r1.readline()
                 req = json.loads(raw.decode("utf-8"))
@@ -209,8 +209,8 @@ def test_agent_client_keep_alive_reuse_and_eof_reconnect() -> None:
         # Conn 2 accepts after silent reconnect on stale EOF
         c2, _ = srv.accept()
         conn_counts["accepted"] += 1
-        with c2:
-            raw = c2.makefile("rb").readline()
+        with c2, c2.makefile("rb") as r2:
+            raw = r2.readline()
             req = json.loads(raw.decode("utf-8"))
             conn_counts["reqs"].append(req["op"])
             resp = {

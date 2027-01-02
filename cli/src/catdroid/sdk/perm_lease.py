@@ -64,8 +64,15 @@ def validate_ttl_s(ttl_s: float) -> float:
 
 
 def normalize_user_id(user_id: int | None) -> int | None:
-    """Normalize optional Android user_id for scope matching."""
-    return None if user_id is None else int(user_id)
+    """Normalize optional Android user_id for scope matching.
+
+    User 0 is Android's primary owner user (equivalent to omitting ``--user`` in ``state.py``);
+    collapsing ``0 -> None`` ensures default and ``--user 0`` share one scope lock and refcount.
+    """
+    if user_id is None:
+        return None
+    uid = int(user_id)
+    return None if uid == 0 else uid
 
 
 def lease_file_path() -> Path:
@@ -201,7 +208,7 @@ def _coerce_optional_user_id(val: Any) -> tuple[bool, int | None]:
         return True, None
     if isinstance(val, bool) or not isinstance(val, int):
         return False, None
-    return True, int(val)
+    return True, normalize_user_id(val)
 
 
 def _sanitize_lease_record(raw: Any) -> dict[str, Any] | None:

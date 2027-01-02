@@ -161,6 +161,20 @@ def _isolate_catdroid_perm_leases(
     perm_lease.clear_all_leases()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_catdroid_manifest_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Any:
+    """Isolate cross-process manifest AXML disk cache and in-memory LRU per test."""
+    from catdroid.adb import inventory
+
+    cache_dir = tmp_path_factory.mktemp("catdroid_cache")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    inventory.clear_manifest_cache()
+    yield
+    inventory.clear_manifest_cache()
+
+
 @pytest.fixture
 def fake_transport() -> FakeAdbTransport:
     """Provide a fresh :class:`FakeAdbTransport` double."""

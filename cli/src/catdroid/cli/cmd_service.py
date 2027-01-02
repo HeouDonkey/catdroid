@@ -121,7 +121,7 @@ def service_bind(
 @with_session_options(observe=True)
 def service_msg(
     ctx: typer.Context,
-    handle_id: str = typer.Option("", "--handle-id", "-H", help="Existing sc_ handle from service bind"),
+    handle_id: str = typer.Option("", "--handle-id", "--handle", "-H", help="Existing sc_ handle from service bind"),
     action: str = typer.Option("", "--action", "-A", help="Intent action for one-shot bind"),
     target_pkg: str = typer.Option("", "--target-pkg", help="Restrict to an explicit package"),
     component: str = typer.Option("", "--component", "-n", help="Explicit pkg/.Cls component"),

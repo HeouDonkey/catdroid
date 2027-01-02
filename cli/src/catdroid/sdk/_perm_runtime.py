@@ -602,6 +602,12 @@ class _PermRuntimeMixin:
                     close_fn()
                 except Exception:
                     pass
+            invalidate_fn = getattr(self.adb, "invalidate_forward_cache", None)
+            if callable(invalidate_fn):
+                try:
+                    invalidate_fn(f"catdroid_{self.pkg}")
+                except Exception:
+                    pass
 
         if shell_denied_runtime:
             self_res = self._revoke_via_self_kill(

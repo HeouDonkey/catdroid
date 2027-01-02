@@ -10,6 +10,24 @@ VIEW_ACTION = "android.intent.action.VIEW"
 SAMPLE_TOKEN = "catdroid"
 DEFAULT_DEEPLINK_LIMIT = 25
 
+# Standard opaque URI schemes that use `scheme:ssp` rather than `scheme://host`.
+_OPAQUE_SCHEMES: frozenset[str] = frozenset(
+    {
+        "mailto",
+        "tel",
+        "sms",
+        "smsto",
+        "mms",
+        "mmsto",
+        "geo",
+        "package",
+        "about",
+        "data",
+        "urn",
+        "sip",
+    }
+)
+
 _DUMPSYS_PATH_TYPES = {
     "LITERAL": "path",
     "PREFIX": "path_prefix",
@@ -99,48 +117,92 @@ def _ensure_leading_slash(path: str) -> str:
     return path if path.startswith("/") else "/" + path
 
 
-def _sample_from_row(scheme: str, host: str, port: str, row: dict[str, Any]) -> str | None:
+def _sample_from_row(
+    scheme: str,
+    host: str,
+    port: str,
+    row: dict[str, Any],
+    *,
+    probe_pkg: str = "",
+) -> tuple[str | None, bool]:
+    """Return ``(sample_uri, is_scheme_only_fallback)`` for one deeplink filter row."""
     scheme = (scheme or "").strip()
     if not scheme:
-        return None
+        return None, False
     if row.get("ssp"):
-        return f"{scheme}:{row['ssp']}"
+        return f"{scheme}:{row['ssp']}", False
     if row.get("ssp_prefix"):
-        return f"{scheme}:{str(row['ssp_prefix']).rstrip('/')}test"
+        return f"{scheme}:{str(row['ssp_prefix']).rstrip('/')}test", False
     if row.get("ssp_pattern"):
         sample = sample_from_pattern(str(row["ssp_pattern"]))
-        return f"{scheme}:{sample}" if sample else None
+        return (f"{scheme}:{sample}" if sample else None), False
     authority = (host or "").strip()
-    if port and port not in ("-1",):
-        authority = f"{authority}:{port}" if authority else ""
-    if not authority:
-        return None
-    return f"{scheme}://{authority}{_sample_path(row)}"
+    port_clean = (port or "").strip()
+    if port_clean and port_clean not in ("-1",):
+        if not authority:
+            return None, False
+        authority = f"{authority}:{port_clean}"
+    if authority:
+        return f"{scheme}://{authority}{_sample_path(row)}", False
+    # Scheme-only `<data android:scheme="..."/>` (common in system apps such as `package:` or
+    # `tel:`/`mailto:`): synthesize a minimal valid sample instead of silently dropping it.
+    scheme_low = scheme.lower()
+    if scheme_low == "package":
+        return f"package:{probe_pkg or 'dev.catdroid.agent'}", True
+    if scheme_low in _OPAQUE_SCHEMES:
+        return f"{scheme}:{SAMPLE_TOKEN}", True
+    return f"{scheme}://{SAMPLE_TOKEN}{_sample_path(row)}", True
 
 
-def synthesize_deeplink_uris(surface_data: dict[str, Any] | None, *, limit: int = DEFAULT_DEEPLINK_LIMIT) -> list[dict[str, str]]:
-    """Collect concrete sample URIs from ``deeplinks`` rows and dumpsys activity intent filters.
+def _synthesize_deeplink_candidates(
+    surface_data: dict[str, Any] | None,
+    *,
+    limit: int = DEFAULT_DEEPLINK_LIMIT,
+    probe_pkg: str = "",
+) -> tuple[list[dict[str, str]], int]:
+    """Collect sample deep-link URIs plus count of rows skipped without scheme/authority.
 
-    Returns an ordered, de-duplicated list of ``{uri, mime_type, component}`` candidates (bounded
-    by ``limit``) that can be probed with an ``android.intent.action.VIEW`` Intent.
+    Explicit host/ssp deep links are ordered ahead of scheme-only fallbacks so concrete routes
+    are never crowded out under ``limit``.
     """
     cap = max(1, int(limit))
-    out: list[dict[str, str]] = []
+    specific: list[dict[str, str]] = []
+    scheme_only: list[dict[str, str]] = []
     seen: set[str] = set()
+    skipped_without_authority = 0
 
-    def push(uri: str | None, mime_type: str = "", component: str = "") -> None:
-        if not uri or uri in seen or len(out) >= cap:
+    def push(
+        uri: str | None,
+        *,
+        is_fallback: bool,
+        mime_type: str = "",
+        component: str = "",
+    ) -> None:
+        nonlocal skipped_without_authority
+        if not uri:
+            skipped_without_authority += 1
+            return
+        if uri in seen:
             return
         seen.add(uri)
-        out.append({"uri": uri, "mime_type": mime_type or "", "component": component or ""})
+        bucket = scheme_only if is_fallback else specific
+        bucket.append({"uri": uri, "mime_type": mime_type or "", "component": component or ""})
 
     for row in (surface_data or {}).get("deeplinks") or []:
         if not isinstance(row, dict):
             continue
+        uri, is_fallback = _sample_from_row(
+            str(row.get("scheme") or ""),
+            str(row.get("host") or ""),
+            str(row.get("port") or ""),
+            row,
+            probe_pkg=probe_pkg,
+        )
         push(
-            _sample_from_row(str(row.get("scheme") or ""), str(row.get("host") or ""), str(row.get("port") or ""), row),
-            str(row.get("mime_type") or ""),
-            str(row.get("component") or ""),
+            uri,
+            is_fallback=is_fallback,
+            mime_type=str(row.get("mime_type") or ""),
+            component=str(row.get("component") or ""),
         )
 
     activities = ((surface_data or {}).get("resolver_components") or {}).get("activities") or []
@@ -150,7 +212,7 @@ def synthesize_deeplink_uris(surface_data: dict[str, Any] | None, *, limit: int 
             actions = [str(a).strip('"') for a in flt.get("actions") or []]
             if VIEW_ACTION not in actions:
                 continue
-            schemes = [ _unquote_dumpsys(str(s)) for s in flt.get("schemes") or []]
+            schemes = [_unquote_dumpsys(str(s)) for s in flt.get("schemes") or []]
             hosts: list[tuple[str, str]] = [parse_dumpsys_authority(str(a)) for a in flt.get("authorities") or []]
             path_specs: list[tuple[str, str]] = [parse_dumpsys_path(str(p)) for p in flt.get("paths") or []]
             mimes = [_unquote_dumpsys(str(m)) for m in flt.get("mime_types") or []]
@@ -163,8 +225,28 @@ def synthesize_deeplink_uris(surface_data: dict[str, Any] | None, *, limit: int 
                     for kind, value in path_specs:
                         row = {kind: value} if kind else {}
                         for mime in mimes or [""]:
-                            push(_sample_from_row(scheme, host, port, row), mime, component)
-    return out
+                            uri, is_fallback = _sample_from_row(
+                                scheme, host, port, row, probe_pkg=probe_pkg
+                            )
+                            push(uri, is_fallback=is_fallback, mime_type=mime, component=component)
+    return (specific + scheme_only)[:cap], skipped_without_authority
+
+
+def synthesize_deeplink_uris(
+    surface_data: dict[str, Any] | None,
+    *,
+    limit: int = DEFAULT_DEEPLINK_LIMIT,
+    probe_pkg: str = "",
+) -> list[dict[str, str]]:
+    """Collect concrete sample URIs from ``deeplinks`` rows and dumpsys activity intent filters.
+
+    Returns an ordered, de-duplicated list of ``{uri, mime_type, component}`` candidates (bounded
+    by ``limit``) that can be probed with an ``android.intent.action.VIEW`` Intent.
+    """
+    candidates, _ = _synthesize_deeplink_candidates(
+        surface_data, limit=limit, probe_pkg=probe_pkg
+    )
+    return candidates
 
 
 class _ReconMixin:
@@ -292,6 +374,7 @@ class _ReconMixin:
         launch: bool = False,
         limit: int = DEFAULT_DEEPLINK_LIMIT,
         observe: bool = False,
+        observe_pkg: str | None = None,
     ) -> dict[str, Any]:
         """Resolve (and optionally launch) concrete sample URIs for a package's exported deep links.
 
@@ -302,8 +385,13 @@ class _ReconMixin:
         t0 = time.monotonic()
         surface_res = self.surface(target_pkg, with_agent=True, with_manifest=True)
         surface_data = surface_res.get("data") or {}
-        candidates = synthesize_deeplink_uris(surface_data, limit=limit)
+        candidates, skipped_without_authority = _synthesize_deeplink_candidates(
+            surface_data,
+            limit=limit,
+            probe_pkg=str(getattr(self, "pkg", "") or ""),
+        )
 
+        eff_observe_pkg = observe_pkg or target_pkg
         results: list[dict[str, Any]] = []
         for cand in candidates:
             uri = cand["uri"]
@@ -316,7 +404,7 @@ class _ReconMixin:
                     mime_type=cand.get("mime_type") or "",
                     target_pkg=target_pkg,
                     observe=observe,
-                    observe_pkg=target_pkg,
+                    observe_pkg=eff_observe_pkg,
                 )
                 matches = (resolved.get("data") or {}).get("matches") or []
                 entry["resolve_outcome"] = resolved.get("outcome")
@@ -328,6 +416,8 @@ class _ReconMixin:
                 ]
                 if resolved.get("error"):
                     entry["resolve_error"] = resolved.get("error")
+                if observe and resolved.get("observation") is not None:
+                    entry["resolve_observation"] = resolved["observation"]
             except Exception as exc:
                 entry["resolve_outcome"] = "error"
                 entry["resolved"] = False
@@ -338,11 +428,13 @@ class _ReconMixin:
                         {"action": VIEW_ACTION, "data_uri": uri, "package": target_pkg},
                         mode="trampoline",
                         observe=observe,
-                        observe_pkg=target_pkg,
+                        observe_pkg=eff_observe_pkg,
                     )
                     entry["launch_outcome"] = launched.get("outcome")
                     if launched.get("error"):
                         entry["launch_error"] = launched.get("error")
+                    if observe and launched.get("observation") is not None:
+                        entry["launch_observation"] = launched["observation"]
                 except Exception as exc:
                     entry["launch_outcome"] = "error"
                     entry["launch_error"] = {"code": "ERR_DEEPLINK_LAUNCH", "message": str(exc)}
@@ -360,6 +452,7 @@ class _ReconMixin:
                 "uris_probed": [r["uri"] for r in results],
                 "launch": bool(launch),
                 "limit": int(limit),
+                "skipped_without_authority": skipped_without_authority,
                 "results": results,
             },
             "error": None,

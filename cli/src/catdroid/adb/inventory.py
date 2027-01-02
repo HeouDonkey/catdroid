@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -30,12 +31,94 @@ _DEFAULT_PROBE_PKG = "dev.catdroid.agent"
 _MANIFEST_CACHE_LOCK = threading.Lock()
 _MANIFEST_CACHE: OrderedDict[tuple[str, int | None, str, str], bytes] = OrderedDict()
 _MANIFEST_CACHE_MAX_ENTRIES = 32
+_MANIFEST_DISK_CACHE_MAX_ENTRIES = 64
 
 
-def clear_manifest_cache() -> None:
-    """Clear the bounded in-memory AndroidManifest.xml AXML cache."""
+def manifest_cache_dir() -> Path:
+    """Return the cross-process on-disk cache directory for extracted ``AndroidManifest.xml`` AXML."""
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "catdroid" / "manifests"
+
+
+def _norm_manifest_user_id(user_id: int | None) -> int | None:
+    if user_id is None:
+        return None
+    uid = int(user_id)
+    return None if uid == 0 else uid
+
+
+def _manifest_disk_cache_path(
+    serial: str,
+    user_id: int | None,
+    pkg: str,
+    apk_path: str,
+) -> Path:
+    norm_uid = _norm_manifest_user_id(user_id)
+    raw_key = f"{serial}\x00{'' if norm_uid is None else norm_uid}\x00{pkg}\x00{apk_path}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    return manifest_cache_dir() / f"{digest}.axml"
+
+
+def _read_disk_manifest(path: Path) -> bytes | None:
+    try:
+        if not path.is_file():
+            return None
+        data = path.read_bytes()
+        if not data:
+            return None
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        return data
+    except OSError:
+        return None
+
+
+def _write_disk_manifest(path: Path, data: bytes) -> None:
+    """Persist extracted AXML bytes atomically and evict oldest entries beyond 64 files."""
+    if not data:
+        return
+    cache_dir = path.parent
+    tmp_name: str | None = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".axml_", suffix=".tmp", dir=str(cache_dir))
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+        tmp_name = None
+        entries = [p for p in cache_dir.glob("*.axml") if p.is_file()]
+        if len(entries) > _MANIFEST_DISK_CACHE_MAX_ENTRIES:
+            def _mtime_key(entry: Path) -> tuple[float, str]:
+                try:
+                    return (entry.stat().st_mtime, entry.name)
+                except OSError:
+                    return (0.0, entry.name)
+
+            entries.sort(key=_mtime_key)
+            for victim in entries[: len(entries) - _MANIFEST_DISK_CACHE_MAX_ENTRIES]:
+                victim.unlink(missing_ok=True)
+    except OSError:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def clear_manifest_cache(*, include_disk: bool = False) -> None:
+    """Clear the bounded in-memory AndroidManifest.xml AXML cache (and optionally disk cache)."""
     with _MANIFEST_CACHE_LOCK:
         _MANIFEST_CACHE.clear()
+    if include_disk:
+        cache_dir = manifest_cache_dir()
+        if cache_dir.is_dir():
+            for entry in cache_dir.glob("*.axml"):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
 _RESTRICTIVE_PROTECTION_FLAGS = frozenset(
     {
         "signature",
@@ -672,12 +755,23 @@ class DeviceInventory:
             if not apk_path:
                 return None
 
-            cache_key = (self.transport.serial, self.transport.user_id, pkg, apk_path)
+            norm_uid = _norm_manifest_user_id(self.transport.user_id)
+            cache_key = (self.transport.serial, norm_uid, pkg, apk_path)
             with _MANIFEST_CACHE_LOCK:
                 cached = _MANIFEST_CACHE.get(cache_key)
                 if cached is not None:
                     _MANIFEST_CACHE.move_to_end(cache_key)
                     return cached
+
+            disk_path = _manifest_disk_cache_path(self.transport.serial, norm_uid, pkg, apk_path)
+            disk_cached = _read_disk_manifest(disk_path)
+            if disk_cached is not None:
+                with _MANIFEST_CACHE_LOCK:
+                    _MANIFEST_CACHE[cache_key] = disk_cached
+                    _MANIFEST_CACHE.move_to_end(cache_key)
+                    while len(_MANIFEST_CACHE) > _MANIFEST_CACHE_MAX_ENTRIES:
+                        _MANIFEST_CACHE.popitem(last=False)
+                return disk_cached
 
             fd, tmp_name = tempfile.mkstemp(prefix="catdroid_", suffix=".apk")
             os.close(fd)
@@ -687,6 +781,7 @@ class DeviceInventory:
                 return None
             with zipfile.ZipFile(temp_apk) as apk:
                 manifest_bytes = apk.read("AndroidManifest.xml")
+            _write_disk_manifest(disk_path, manifest_bytes)
             with _MANIFEST_CACHE_LOCK:
                 _MANIFEST_CACHE[cache_key] = manifest_bytes
                 _MANIFEST_CACHE.move_to_end(cache_key)

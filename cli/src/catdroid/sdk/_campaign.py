@@ -95,24 +95,35 @@ class _CampaignMixin:
         started = time.monotonic()
         results: list[Any] = []
         stopped_early = False
-        for item in ops:
+        for idx, item in enumerate(ops):
+            op_label = ""
             if not isinstance(item, dict) or not isinstance(item.get("op"), str) or not item["op"].strip():
-                results.append(
-                    format_tool_error(ValueError("each batch op requires a non-empty string 'op'"))
+                raw_entry: Any = format_tool_error(
+                    ValueError("each batch op requires a non-empty string 'op'")
                 )
             else:
+                op_label = item["op"].strip()
                 params = item.get("params")
                 if params is not None and not isinstance(params, dict):
-                    results.append(
-                        format_tool_error(ValueError("batch op 'params' must be an object when provided"))
+                    raw_entry = format_tool_error(
+                        ValueError("batch op 'params' must be an object when provided")
                     )
                 else:
                     resolved_op, resolved_params = normalize_agent_op(item["op"], params)
+                    op_label = resolved_op
                     try:
-                        results.append(self._call(resolved_op, resolved_params))
+                        raw_entry = self._call(resolved_op, resolved_params)
                     except Exception as exc:  # noqa: BLE001 - one failing op must not abort the batch
-                        results.append(format_tool_error(exc))
-            if stop_on_error and not (isinstance(results[-1], dict) and results[-1].get("ok", False)):
+                        raw_entry = format_tool_error(exc)
+            entry = (
+                dict(raw_entry)
+                if isinstance(raw_entry, dict)
+                else {"ok": False, "outcome": "error", "data": raw_entry}
+            )
+            entry["index"] = idx
+            entry["op"] = op_label
+            results.append(entry)
+            if stop_on_error and not entry.get("ok", False):
                 stopped_early = True
                 break
 

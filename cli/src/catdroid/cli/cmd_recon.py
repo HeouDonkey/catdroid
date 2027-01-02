@@ -106,7 +106,11 @@ def vis_deeplinks(
 
     def _run() -> dict[str, Any]:
         return _main._session_from(opts).deeplink_probe(
-            target_pkg, launch=launch, limit=limit, observe=opts["observe"]
+            target_pkg,
+            launch=launch,
+            limit=limit,
+            observe=opts["observe"],
+            observe_pkg=opts["observe_pkg"],
         )
 
     _main._run_with_errors(_run, as_json=opts["json"], title=f"Deep Links: {target_pkg}")
@@ -165,7 +169,7 @@ def fs(
     _main._run_with_errors(_run, as_json=opts["json"], title="Sandbox Filesystem Probe")
 
 
-@with_session_options(observe=True)
+@with_session_options()
 def surface(
     ctx: typer.Context,
     target_pkg: str = typer.Argument(..., help="Target package name to inspect"),

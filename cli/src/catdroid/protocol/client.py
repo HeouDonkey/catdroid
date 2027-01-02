@@ -56,6 +56,21 @@ IDEMPOTENT_OPS: frozenset[str] = frozenset({
     "dex.status",
 })
 
+# Fast read-only ops expected to reply in milliseconds when the probe is awake. Using a short
+# pre-wakeup probe timeout lets an Android Cached-App-Freezer frozen socket fail fast (~1.5s)
+# and immediately wake BootstrapProvider instead of stalling for the full 10-20s timeout.
+_FAST_PRE_WAKEUP_OPS: frozenset[str] = frozenset({
+    "ping",
+    "env.info",
+    "vis.packages",
+    "vis.package",
+    "vis.resolve",
+    "fs.check",
+    "binder.list",
+    "binder.ping",
+})
+_PRE_WAKEUP_FAST_TIMEOUT_S = 1.5
+
 
 class AgentClient:
     """Communicates with a specific installed CatDroid probe package over adb-forwarded NDJSON.
@@ -341,21 +356,32 @@ class AgentClient:
 
         port = self._ensure_forward()
         conn = self._take_conn(port)
-        # A reused keep-alive socket may be stale (server closed it), so allow exactly one
-        # silent reconnect before the wakeup path; fresh connections get a single try, as before.
+        # A reused keep-alive socket may be stale (server closed it), so allow one silent
+        # reconnect on EOF/I/O errors before wakeup. Timeouts (e.g. Cached App Freezer) must
+        # never retry without calling wakeup_provider first.
         attempts = 2 if conn is not None else 1
+        pre_wakeup_timeout = (
+            min(float(timeout_s), _PRE_WAKEUP_FAST_TIMEOUT_S)
+            if op in _FAST_PRE_WAKEUP_OPS
+            else float(timeout_s)
+        )
         retry_count = 0
         retry_reason = ""
         for idx in range(attempts):
             try:
                 if conn is not None:
-                    res = self._exchange(conn, raw_line, timeout_s)
+                    res = self._exchange(conn, raw_line, pre_wakeup_timeout)
                 else:
-                    res = self._open_and_send(port, raw_line, timeout_s)
+                    res = self._open_and_send(port, raw_line, pre_wakeup_timeout)
                 self._record_epoch(res)
                 return self._annotate_retry(res, count=retry_count, reason=retry_reason)
-            except (OSError, ProtocolError):
+            except (OSError, ProtocolError) as exc:
                 conn = None
+                is_timeout = isinstance(exc, TimeoutError) or (
+                    isinstance(exc, ProtocolError) and exc.code == "ERR_SOCKET_TIMEOUT"
+                )
+                if is_timeout:
+                    break
                 if idx == 0 and attempts == 2:
                     retry_count = 1
                     retry_reason = "stale_keepalive_reconnect"

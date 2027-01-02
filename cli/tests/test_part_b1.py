@@ -455,11 +455,13 @@ def test_synthesize_deeplink_uris_from_manifest_and_dumpsys() -> None:
         "myapp://open/catdroid.jpg",
         "mailto:support@example.comtest",
         "catdroid://open/secret/test",
+        "market://catdroid",
     ]
-    # Non-VIEW resolver filters and host-less schemes never produce candidates.
+    # Non-VIEW resolver filters never produce candidates; scheme-only rows synthesize after
+    # host/ssp candidates so explicit deep links are not crowded out under limit.
     assert not any("ping" in v for v in values)
-    assert not any(v.startswith("market://") for v in values)
-    assert uris[-1]["component"].endswith("/.DumpLink")
+    assert uris[-2]["component"].endswith("/.DumpLink")
+    assert uris[-1]["component"].endswith("/.NoHost")
 
     limited = synthesize_deeplink_uris(_surface_data(), limit=2)
     assert [u["uri"] for u in limited] == values[:2]
@@ -516,7 +518,7 @@ def test_deeplink_probe_resolves_without_launch() -> None:
     assert res["ok"] is True
     assert res["outcome"] == "allowed"
     assert res["target_pkg"] == DUMP_AUTHORITIES
-    assert res["count"] == 6
+    assert res["count"] == 7
     data = res["data"]
     assert data["target_pkg"] == DUMP_AUTHORITIES
     assert data["launch"] is False
@@ -524,7 +526,7 @@ def test_deeplink_probe_resolves_without_launch() -> None:
 
     assert session.calls[0][0] == "surface"
     resolves = [c for c in session.calls if c[0] == "vis_resolve"]
-    assert len(resolves) == 6
+    assert len(resolves) == 7
     for _, kwargs in resolves:
         assert kwargs["kind"] == "activity"
         assert kwargs["action"] == VIEW_ACTION
@@ -545,7 +547,7 @@ def test_deeplink_probe_with_launch_records_outcomes() -> None:
     res = session.deeplink_probe(DUMP_AUTHORITIES, launch=True, limit=25, observe=True)
     assert res["data"]["launch"] is True
     launches = [c for c in session.calls if c[0] == "activity_start"]
-    assert len(launches) == 6
+    assert len(launches) == 7
     for _, kwargs in launches:
         assert kwargs["intent"]["action"] == VIEW_ACTION
         assert kwargs["intent"]["package"] == DUMP_AUTHORITIES
