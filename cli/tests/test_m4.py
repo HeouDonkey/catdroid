@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import select
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -516,9 +515,6 @@ def test_format_tool_error_shape() -> None:
 
 
 def _launch_command() -> list[str]:
-    uv = shutil.which("uv")
-    if uv:
-        return [uv, "run", "catdroid", "mcp"]
     return [sys.executable, "-m", "catdroid.cli.main", "mcp"]
 
 

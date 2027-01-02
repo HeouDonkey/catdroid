@@ -856,3 +856,145 @@ def test_p1_format_tool_error_cleans_pydantic_validation_error() -> None:
         assert "errors.pydantic.dev" not in msg
         assert "Value error," not in msg
         assert "process_name" in msg
+
+
+def test_p1_perm_reset_skips_implicit_fixed_runtime_permissions_and_reports_clean(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CATDROID_PERM_LEASE_FILE", str(tmp_path / "leases.json"))
+
+    revoked_calls: list[str] = []
+    granted: set[str] = {
+        "android.permission.INTERNET",
+        "android.permission.CAMERA",
+        "android.permission.ACCESS_LOCAL_NETWORK",
+        "android.permission.FAKE_SYS_FIXED",
+        "android.permission.FAKE_POLICY_FIXED",
+        "android.permission.FAKE_DEFAULT_GRANT",
+    }
+    declared = sorted(granted)
+    dangerous_catalog = [
+        "android.permission.CAMERA",
+        "android.permission.ACCESS_LOCAL_NETWORK",
+        "android.permission.FAKE_SYS_FIXED",
+        "android.permission.FAKE_POLICY_FIXED",
+        "android.permission.FAKE_DEFAULT_GRANT",
+    ]
+    runtime_flags = {
+        "android.permission.CAMERA": {"granted": True, "flags": ["USER_SET"]},
+        "android.permission.ACCESS_LOCAL_NETWORK": {
+            "granted": True,
+            "flags": ["REVOKE_WHEN_REQUESTED", "USER_SENSITIVE_WHEN_GRANTED", "USER_SENSITIVE_WHEN_DENIED"],
+        },
+        "android.permission.FAKE_SYS_FIXED": {"granted": True, "flags": ["SYSTEM_FIXED"]},
+        "android.permission.FAKE_POLICY_FIXED": {"granted": True, "flags": ["POLICY_FIXED"]},
+        "android.permission.FAKE_DEFAULT_GRANT": {"granted": True, "flags": ["GRANTED_BY_DEFAULT"]},
+    }
+
+    class _FakeAdb:
+        serial = "SER_API37_RESET"
+        user_id = None
+
+        def is_package_installed(self, pkg: str) -> bool:
+            return True
+
+        def list_dangerous_permissions(self) -> list[str]:
+            return list(dangerous_catalog)
+
+        def get_runtime_permissions(self, pkg: str) -> dict[str, dict[str, Any]]:
+            return dict(runtime_flags)
+
+        def pm_revoke(self, pkg: str, perm: str) -> dict[str, Any]:
+            revoked_calls.append(perm)
+            granted.discard(perm)
+            return {"ok": True, "permission": perm, "status": "revoked"}
+
+        def appops_get(self, pkg: str) -> dict[str, str]:
+            return {}
+
+        def sdk_int(self) -> int:
+            return 37
+
+    class _FakeAgent:
+        def request(self, op: str, params: dict[str, Any], timeout_s: float = 10.0) -> dict[str, Any]:
+            assert op == "env.info"
+            return {
+                "ok": True,
+                "outcome": "allowed",
+                "epoch": "ep1",
+                "pid": 2001,
+                "data": {
+                    "requested_permissions": declared,
+                    "granted_permissions": sorted(granted),
+                    "sdk_int": 37,
+                },
+            }
+
+    sess = object.__new__(CatDroidSession)
+    sess.adb = _FakeAdb()  # type: ignore[assignment]
+    sess.agent = _FakeAgent()  # type: ignore[assignment]
+    sess.serial = "SER_API37_RESET"
+    sess.alias = "permbox"
+    sess.pkg = "dev.catdroid.agent.permbox"
+    sess.user_id = None
+    sess.timeout_s = 5.0
+    sess._pkg_explicit = True
+
+    res = sess.perm_reset()
+    assert res["ok"] is True
+    assert res["outcome"] == "allowed"
+    assert res["data"]["environment_clean"] is True
+    assert revoked_calls == ["android.permission.CAMERA"]
+    assert res["data"]["revoked"] == ["android.permission.CAMERA"]
+    assert res["data"]["residual_dangerous"] == []
+    assert res["data"]["residual_appops"] == []
+    assert res["data"]["kept_normal_permissions"] == ["android.permission.INTERNET"]
+    assert res["data"]["kept_implicit_permissions"] == [
+        "android.permission.ACCESS_LOCAL_NETWORK",
+        "android.permission.FAKE_DEFAULT_GRANT",
+        "android.permission.FAKE_POLICY_FIXED",
+        "android.permission.FAKE_SYS_FIXED",
+    ]
+
+    # Graceful fallback when adb stub does not expose get_runtime_permissions
+    class _MinimalAdb:
+        serial = "SER_MINIMAL"
+        user_id = None
+
+        def is_package_installed(self, pkg: str) -> bool:
+            return True
+
+        def list_dangerous_permissions(self) -> list[str]:
+            return ["android.permission.CAMERA"]
+
+        def pm_revoke(self, pkg: str, perm: str) -> dict[str, Any]:
+            return {"ok": True, "permission": perm, "status": "revoked"}
+
+        def appops_get(self, pkg: str) -> dict[str, str]:
+            return {}
+
+    sess2 = object.__new__(CatDroidSession)
+    sess2.adb = _MinimalAdb()  # type: ignore[assignment]
+    sess2.agent = type(
+        "_A",
+        (),
+        {
+            "request": lambda self, op, params, timeout_s=10.0: {
+                "ok": True,
+                "outcome": "allowed",
+                "epoch": "ep2",
+                "pid": 2002,
+                "data": {"requested_permissions": ["android.permission.INTERNET"], "granted_permissions": ["android.permission.INTERNET"]},
+            }
+        },
+    )()  # type: ignore[assignment]
+    sess2.serial = "SER_MINIMAL"
+    sess2.alias = "default"
+    sess2.pkg = "dev.catdroid.agent"
+    sess2.user_id = None
+    sess2.timeout_s = 5.0
+    sess2._pkg_explicit = True
+    res2 = sess2.perm_reset()
+    assert res2["ok"] is True
+    assert res2["data"]["environment_clean"] is True
+    assert res2["data"]["kept_implicit_permissions"] == []
